@@ -123,7 +123,21 @@ pub(crate) fn set_mode(_file: &File, _mode: u32) -> io::Result<()> {
 
 /// Makes a created, renamed or removed directory entry survive a crash.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
+    if cfg!(unix) { sync_opened(&File::open(dir)?) } else { Ok(()) }
+}
+
+pub(crate) fn sync_opened(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.get() {
+        return Err(io::Error::other("injected directory sync failure"));
+    }
+    dir.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes every directory sync of this thread fail, like a disk error.
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {

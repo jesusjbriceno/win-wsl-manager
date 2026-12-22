@@ -40,11 +40,10 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 - A directory that still contains something when its execution is rolled back is kept, and stays even if it becomes empty later.
 - An interrupted execution whose root no longer exists blocks its state directory.
 - After a crash right after creating a directory, that directory may stay, empty, after rollback.
-- Only Linux keeps parent directories pinned while writing; elsewhere one swapped for a link at that moment could be followed.
 - Every parent directory must be readable; otherwise the step fails without writing.
 - Blocks use LF line endings, also in files that use CRLF.
 - ACLs, extended attributes, group and timestamps are not preserved.
-- Tested on Linux only. Windows builds do not restrict the state directory's permissions yet.
+- It only runs on Linux, that is, inside WSL. Elsewhere `Workspace::open` fails with `unsupported-platform` and creates nothing.
 - Backups may contain private data and are never deleted automatically.
 - The lock covers one state directory, so callers must use one per distro. Its final location is still open (D7).
 - Only files are covered. Packages, services and restarts belong to later gates.
@@ -93,11 +92,10 @@ Estados finales: `done`, `partial`, `cancelled`, `rolled-back` y `rollback-incom
 - Una carpeta que todavía contiene algo cuando se revierte su ejecución se conserva, aunque después quede vacía.
 - Una ejecución interrumpida cuya raíz ya no existe bloquea su carpeta de estado.
 - Tras un corte justo después de crear una carpeta, esta puede quedar vacía después de revertir.
-- Solo en Linux se mantienen fijadas las carpetas superiores al escribir; en otros sistemas se podría seguir una sustituida por un enlace en ese momento.
 - Todas las carpetas superiores deben tener permiso de lectura; si no, el paso falla sin escribir.
 - Los bloques usan finales de línea LF, también en archivos con CRLF.
 - No se conservan ACL, atributos extendidos, grupo ni fechas.
-- Solo se ha probado en Linux. En Windows todavía no se restringen los permisos de la carpeta de estado.
+- Solo funciona en Linux, es decir, dentro de WSL. En otros sistemas `Workspace::open` falla con `unsupported-platform` y no crea nada.
 - Las copias pueden contener datos privados y nunca se borran automáticamente.
 - El bloqueo cubre una carpeta de estado, así que se debe usar una por distro. Su ubicación final sigue abierta (D7).
 - Solo cubre archivos. Los paquetes, servicios y reinicios corresponden a fases posteriores.

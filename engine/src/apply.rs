@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::store::{
-    create_private, mode_of, now_ms, set_mode, sha256_hex, sync_dir, Journal, Result, Store, StoreError,
+    create_private, mode_of, now_ms, set_mode, sha256_hex, sync_dir, sync_opened, Journal, Result, Store, StoreError,
 };
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -233,8 +233,8 @@ struct Run {
     rolling_back: bool,
 }
 
-/// A located path. Its existing parents stay open and, on Linux, the path goes through the last
-/// one, so replacing a directory with a link in the meantime cannot redirect a write.
+/// A located path. Its existing parents stay open and the path goes through the last one, so
+/// replacing a directory with a link in the meantime cannot redirect a write.
 struct Place {
     path: PathBuf,
     dirs: Vec<fs::File>,
@@ -242,7 +242,7 @@ struct Place {
 
 impl Place {
     /// Pins the directory at `path`, which must still be the one described by `seen`.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn enter(&mut self, seen: &fs::Metadata) -> Result<()> {
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
         let dir = fs::File::open(&self.path)?;
@@ -250,21 +250,20 @@ impl Place {
         if !seen.is_dir() || (held.dev(), held.ino()) != (seen.dev(), seen.ino()) {
             return Err(StoreError::new("unsafe-path", "a directory was replaced"));
         }
-        if cfg!(target_os = "linux") {
-            self.path = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
-        }
+        self.path = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
         self.dirs.push(dir);
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    /// Never reached, because `Workspace::open` refuses these systems; fails closed anyway.
+    #[cfg(not(target_os = "linux"))]
     fn enter(&mut self, _: &fs::Metadata) -> Result<()> {
-        Ok(())
+        Err(StoreError::new("unsupported-platform", "directories cannot be pinned here"))
     }
 
     /// Makes entries created, replaced or removed along the path survive a crash.
     fn sync(&self) -> Result<()> {
-        self.dirs.iter().try_for_each(|dir| Ok(dir.sync_all()?))
+        self.dirs.iter().try_for_each(|dir| Ok(sync_opened(dir)?))
     }
 }
 
@@ -282,7 +281,15 @@ pub struct Workspace {
 
 impl Workspace {
     /// `root` bounds every write; `state` holds private backups and the journal.
+    /// Only available on Linux, where parent directories can be pinned while writing.
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
+        Self::open_on(std::env::consts::OS, root, state)
+    }
+
+    fn open_on(os: &str, root: &Path, state: &Path) -> Result<Self> {
+        if os != "linux" {
+            return Err(StoreError::new("unsupported-platform", "files can only be changed from Linux (WSL)"));
+        }
         if !root.is_absolute() {
             return Err(StoreError::new("invalid-path", "root must be absolute"));
         }
@@ -930,4 +937,82 @@ fn merge_block(data: &[u8], id: &str, body: &str) -> Result<Vec<u8>> {
         return Err(StoreError::new("block-edited", "managed block was edited by hand"));
     }
     Ok([&data[..start], block.as_bytes(), &data[end + close.len()..]].concat())
+}
+
+/// Conditions that cannot be provoked through the public interface.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::store::FAIL_DIR_SYNC;
+
+    struct Temp(PathBuf);
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn workspace(name: &str) -> (Temp, Workspace) {
+        let base = std::env::temp_dir().join(format!("wwm-sync-{}-{name}", std::process::id()));
+        fs::create_dir_all(base.join("home")).unwrap();
+        let ws = Workspace::open(&base.join("home"), &base.join("state")).unwrap();
+        (Temp(base), ws)
+    }
+
+    /// Applies one new file; directory syncs start failing at `event`.
+    fn apply_failing_at(ws: &Workspace, target: &str, event: Event) -> Outcome {
+        let steps = [FileStep::file("a", target, b"a", 0o644)];
+        let authorization = ws.preview(&steps).unwrap().authorize(&[]).unwrap();
+        ws.apply(&steps, &authorization, &Cancel::default(), &mut |seen| {
+            if *seen == event {
+                FAIL_DIR_SYNC.set(true);
+            }
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn other_systems_are_refused_before_creating_anything() {
+        let (base, _) = workspace("platform");
+        for os in ["windows", "macos", "freebsd"] {
+            let state = base.0.join(os);
+            let error = Workspace::open_on(os, &base.0.join("home"), &state).err().unwrap();
+            assert_eq!((error.code, state.exists()), ("unsupported-platform", false));
+        }
+    }
+
+    #[test]
+    fn a_write_is_done_only_after_its_directory_is_synced() {
+        let (base, ws) = workspace("write");
+        let failed = apply_failing_at(&ws, "a", Event::Staged("a".into()));
+        let run = failed.run.unwrap();
+        assert_eq!(failed.state, RunState::Partial);
+        assert_eq!(fs::read(base.0.join("home/a")).unwrap(), b"a");
+        assert_eq!(ws.resume(&run, &Cancel::default(), &mut |_| {}).unwrap().state, RunState::Partial);
+        FAIL_DIR_SYNC.set(false);
+        assert_eq!(ws.resume(&run, &Cancel::default(), &mut |_| {}).unwrap().state, RunState::Done);
+    }
+
+    #[test]
+    fn a_rollback_is_done_only_after_its_directory_is_synced() {
+        let (base, ws) = workspace("rollback");
+        let run = apply_failing_at(&ws, "a", Event::Written("a".into())).run.unwrap();
+        for _ in 0..2 {
+            assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RollbackIncomplete);
+            assert!(!base.0.join("home/a").exists());
+        }
+        FAIL_DIR_SYNC.set(false);
+        assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RolledBack);
+    }
+
+    #[test]
+    fn a_directory_is_removed_even_if_its_creation_was_not_synced() {
+        let (base, ws) = workspace("directory");
+        let failed = apply_failing_at(&ws, "new/a", Event::Started("a".into()));
+        FAIL_DIR_SYNC.set(false);
+        assert!(base.0.join("home/new").is_dir());
+        assert_eq!(ws.rollback(&failed.run.unwrap(), &mut |_| {}).unwrap().state, RunState::RolledBack);
+        assert!(!base.0.join("home/new").exists());
+    }
 }
