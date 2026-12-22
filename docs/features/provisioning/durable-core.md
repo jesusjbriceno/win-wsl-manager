@@ -40,6 +40,7 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 - A directory that still contains something when its execution is rolled back is kept, and stays even if it becomes empty later.
 - An interrupted execution whose root no longer exists blocks its state directory.
 - After a crash, or a failure to write the journal, right after creating a directory, that directory may stay, empty, after rollback.
+- If the state directory is created inside one that is writable but not readable, the first use fails and later ones cannot make sure its entry reached the disk.
 - Every parent directory must be readable; otherwise the step fails without writing.
 - Blocks use LF line endings, also in files that use CRLF.
 - ACLs, extended attributes, group and timestamps are not preserved.
@@ -92,6 +93,7 @@ Estados finales: `done`, `partial`, `cancelled`, `rolled-back` y `rollback-incom
 - Una carpeta que todavía contiene algo cuando se revierte su ejecución se conserva, aunque después quede vacía.
 - Una ejecución interrumpida cuya raíz ya no existe bloquea su carpeta de estado.
 - Tras un corte, o un fallo al escribir el registro, justo después de crear una carpeta, esta puede quedar vacía después de revertir.
+- Si la carpeta de estado se crea dentro de otra con permiso de escritura pero no de lectura, el primer uso falla y los siguientes no pueden asegurar que su entrada llegó al disco.
 - Todas las carpetas superiores deben tener permiso de lectura; si no, el paso falla sin escribir.
 - Los bloques usan finales de línea LF, también en archivos con CRLF.
 - No se conservan ACL, atributos extendidos, grupo ni fechas.

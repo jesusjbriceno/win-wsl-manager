@@ -1085,4 +1085,16 @@ mod tests {
         mode(0o755);
         assert!(opened.is_ok());
     }
+
+    #[test]
+    fn a_denied_sync_of_a_new_state_directory_is_reported() {
+        let (base, _) = workspace("denied");
+        let locked = base.0.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let mode = |bits| fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(bits)).unwrap();
+        mode(0o333);
+        let opened = Workspace::open(&base.0.join("home"), &locked.join("state"));
+        mode(0o755);
+        assert_eq!(opened.err().map(|e| e.code), Some("io"));
+    }
 }
