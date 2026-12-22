@@ -631,7 +631,7 @@ impl Workspace {
         &self,
         id: &str,
         index: usize,
-        path: &Path,
+        path: &Place,
         content: &[u8],
         entry: &Entry,
         expected: &Option<Entry>,
@@ -650,18 +650,19 @@ impl Workspace {
                 return Err(external_change());
             }
             if expected.is_some() {
-                fs::rename(&temp, path)?;
+                fs::rename(&temp, &**path)?;
                 *swapped = true;
             } else {
                 // Unlike a rename, a link fails if the target appeared in the meantime.
-                fs::hard_link(&temp, path).map_err(|e| match e.kind() {
+                fs::hard_link(&temp, &**path).map_err(|e| match e.kind() {
                     ErrorKind::AlreadyExists => external_change(),
                     _ => e.into(),
                 })?;
                 *swapped = true;
                 fs::remove_file(&temp)?;
             }
-            Ok(sync_dir(parent(path)?)?)
+            // The whole chain: an earlier attempt may have created a directory without syncing it.
+            path.sync()
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -943,7 +944,8 @@ fn merge_block(data: &[u8], id: &str, body: &str) -> Result<Vec<u8>> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::store::FAIL_DIR_SYNC;
+    use crate::store::{FAIL_DIR_SYNC, SYNCED_DIRS};
+    use std::os::unix::fs::MetadataExt;
 
     struct Temp(PathBuf);
 
@@ -1014,5 +1016,30 @@ mod tests {
         assert!(base.0.join("home/new").is_dir());
         assert_eq!(ws.rollback(&failed.run.unwrap(), &mut |_| {}).unwrap().state, RunState::RolledBack);
         assert!(!base.0.join("home/new").exists());
+    }
+
+    #[test]
+    fn a_resumed_write_syncs_the_directories_left_unsynced() {
+        let (base, ws) = workspace("chain");
+        let run = apply_failing_at(&ws, "new/a", Event::Started("a".into())).run.unwrap();
+        FAIL_DIR_SYNC.set(false);
+        SYNCED_DIRS.take();
+        assert_eq!(ws.resume(&run, &Cancel::default(), &mut |_| {}).unwrap().state, RunState::Done);
+        let synced = SYNCED_DIRS.take();
+        for dir in ["home", "home/new"] {
+            assert!(synced.contains(&fs::metadata(base.0.join(dir)).unwrap().ino()), "{dir} was not synced");
+        }
+    }
+
+    #[test]
+    fn a_directory_removal_is_done_only_after_it_is_synced() {
+        let (base, ws) = workspace("removal");
+        let run = apply_failing_at(&ws, "new/a", Event::Started("a".into())).run.unwrap();
+        for _ in 0..2 {
+            assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RollbackIncomplete);
+            assert!(!base.0.join("home/new").exists());
+        }
+        FAIL_DIR_SYNC.set(false);
+        assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RolledBack);
     }
 }

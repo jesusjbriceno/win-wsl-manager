@@ -131,11 +131,15 @@ pub(crate) fn sync_opened(dir: &File) -> io::Result<()> {
     if FAIL_DIR_SYNC.get() {
         return Err(io::Error::other("injected directory sync failure"));
     }
+    #[cfg(test)]
+    SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(std::os::unix::fs::MetadataExt::ino(&dir.metadata().unwrap())));
     dir.sync_all()
 }
 
 #[cfg(test)]
 thread_local! {
+    /// Inodes of the directories this thread has synced.
+    pub(crate) static SYNCED_DIRS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Makes every directory sync of this thread fail, like a disk error.
     pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
