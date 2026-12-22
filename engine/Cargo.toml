@@ -3,6 +3,7 @@ name = "win-wsl-manager-engine"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "win-wsl-manager-engine"
 
 [lib]
 name = "win_wsl_manager_engine"
@@ -11,3 +12,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "win-wsl-manager-engine"
 path = "src/main.rs"
+
+[[bin]]
+name = "wwm-plan"
+path = "src/bin/wwm-plan.rs"

@@ -1,3 +1,5 @@
+pub mod plan;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
