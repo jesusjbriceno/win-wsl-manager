@@ -37,6 +37,8 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 
 - An edit landing between the last check and the replacement or removal of an existing file (normally microseconds) can be lost. Creating a new file does not have this gap.
 - After a crash right after a write, a file you restored by hand to its original content looks unwritten, so resuming writes it again.
+- A directory that still contains something when its execution is rolled back is kept, and stays even if it becomes empty later.
+- An interrupted execution whose root no longer exists blocks its state directory.
 - Blocks use LF line endings, also in files that use CRLF.
 - ACLs, extended attributes, group and timestamps are not preserved.
 - Tested on Linux only. Windows builds do not restrict the state directory's permissions yet.
@@ -85,6 +87,8 @@ Estados finales: `done`, `partial`, `cancelled`, `rolled-back` y `rollback-incom
 
 - Se puede perder una edición que ocurra entre la última comprobación y el reemplazo o borrado de un archivo existente (normalmente microsegundos). Al crear un archivo nuevo no existe ese hueco.
 - Tras un corte justo después de una escritura, un archivo que hayas devuelto a mano a su contenido original parece no escrito, así que al reanudar se vuelve a escribir.
+- Una carpeta que todavía contiene algo cuando se revierte su ejecución se conserva, aunque después quede vacía.
+- Una ejecución interrumpida cuya raíz ya no existe bloquea su carpeta de estado.
 - Los bloques usan finales de línea LF, también en archivos con CRLF.
 - No se conservan ACL, atributos extendidos, grupo ni fechas.
 - Solo se ha probado en Linux. En Windows todavía no se restringen los permisos de la carpeta de estado.

@@ -665,3 +665,35 @@ fn execution_order_survives_a_clock_going_back() {
     let run = apply(&ws, &steps(), &mut |_| {}).unwrap().run.unwrap();
     assert!(run.as_str() > "run-9000000000000-1-0", "{run}");
 }
+
+#[test]
+fn a_newer_run_counts_even_if_it_brought_the_original_content_back() {
+    let fixture = Fixture::new();
+    let before = fixture.tree();
+    let ws = fixture.open();
+    let tool = |content: &[u8]| [FileStep::file("tool", "tool.conf", content, 0o600)];
+    let first = apply(&ws, &tool(b"managed\n"), &mut |_| {}).unwrap().run.unwrap();
+    let second = apply(&ws, &tool(b"mine\n"), &mut |_| {}).unwrap().run.unwrap();
+    let outcome = ws.rollback(&first, &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, RunState::RollbackIncomplete);
+    assert_eq!(outcome.problems[0].code, "superseded");
+    ws.rollback(&second, &mut |_| {}).unwrap();
+    assert_eq!(ws.rollback(&first, &mut |_| {}).unwrap().state, RunState::RolledBack);
+    assert_eq!(fixture.tree(), before);
+}
+
+#[test]
+fn a_restored_file_is_not_touched_again_when_its_directory_could_not_be_removed() {
+    let fixture = Fixture::new();
+    let ws = fixture.open();
+    let steps = [FileStep::file("a", "new/a", b"a", 0o644)];
+    let run = apply(&ws, &steps, &mut |_| {}).unwrap().run.unwrap();
+    let home = fixture.home();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+    let outcome = ws.rollback(&run, &mut |_| {}).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((outcome.state, outcome.written), (RunState::RollbackIncomplete, 1));
+    fixture.put("new/a", "a", 0o644);
+    assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().written, 0);
+    assert_eq!(fixture.text("new/a"), "a");
+}

@@ -368,12 +368,16 @@ impl Workspace {
             if !step.touched && step.dirs.is_empty() {
                 continue;
             }
-            match self.restore(id, index, step, &newer, &mut journal) {
-                Ok(changed) => {
-                    written += usize::from(changed);
+            // The file is recorded as restored before its directories, so a retry never redoes it.
+            let result = (|| {
+                if step.touched {
+                    written += usize::from(self.restore(id, index, step, &newer)?);
                     journal.append(&["restored", &index.to_string(), &now_ms().to_string()])?;
-                    observe(&Event::Restored(step.id.clone()));
                 }
+                self.remove_dirs(index, step, &mut journal)
+            })();
+            match result {
+                Ok(()) => observe(&Event::Restored(step.id.clone())),
                 Err(error) => {
                     journal.append(&["failed", &index.to_string(), error.code, &now_ms().to_string()])?;
                     problems.push(self.problem(id, index, step, &error));
@@ -518,25 +522,18 @@ impl Workspace {
         Ok(())
     }
 
-    /// Undoes one step. Returns whether it had to change the file.
-    fn restore(
-        &self,
-        id: &str,
-        index: usize,
-        step: &RunStep,
-        newer: &BTreeSet<String>,
-        journal: &mut Journal,
-    ) -> Result<bool> {
+    /// Undoes one step's write. Returns whether it had to change the file.
+    fn restore(&self, id: &str, index: usize, step: &RunStep, newer: &BTreeSet<String>) -> Result<bool> {
+        if newer.contains(&step.target) {
+            return Err(superseded());
+        }
         let (path, missing) = self.locate(&step.target)?;
         if missing.is_empty() {
             self.clear_temp(id, index, &path)?;
         }
         let current = self.entry(&path)?;
-        let changed = step.touched && current != step.prev;
+        let changed = current != step.prev;
         if changed {
-            if newer.contains(&step.target) {
-                return Err(superseded());
-            }
             if current.as_ref() != Some(&step.next) {
                 return Err(external_change());
             }
@@ -551,18 +548,24 @@ impl Workspace {
                 }
             }
         }
+        Ok(changed)
+    }
+
+    /// Removes the directories a step created, unless something else is still inside.
+    fn remove_dirs(&self, index: usize, step: &RunStep, journal: &mut Journal) -> Result<()> {
+        self.locate(&step.target)?;
         for name in step.dirs.iter().rev() {
             let dir = self.root.join(name);
             match fs::remove_dir(&dir) {
                 Ok(()) => sync_dir(parent(&dir)?)?,
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                // Still in use: keep it, and let a retry look again.
+                // Still in use, so it stays.
                 Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => continue,
                 Err(e) => return Err(e.into()),
             }
             journal.append(&["undir", &index.to_string(), name])?;
         }
-        Ok(changed)
+        Ok(())
     }
 
     /// Writes beside the target, then swaps it in atomically if it still is `expected`.
