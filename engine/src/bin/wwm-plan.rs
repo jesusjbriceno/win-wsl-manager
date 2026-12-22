@@ -28,7 +28,12 @@ Safety / Seguridad:
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Result<Vec<String>, _> =
+        std::env::args_os().skip(1).map(|arg| arg.into_string()).collect();
+    let Ok(args) = args else {
+        eprint!("{HELP}");
+        return ExitCode::from(2);
+    };
     match args.as_slice() {
         [arg] if arg == "--help" || arg == "-h" => {
             print!("{HELP}");

@@ -134,7 +134,7 @@ fn rejects_unrecognized_and_hostile_profile_inputs() {
     }
     let unknown = catalog.resolve_order("does-not-exist").unwrap_err();
     assert_eq!(unknown.code, "unknown-profile");
-    assert!(!unknown.message.contains("does-not-exist") || unknown.code == "unknown-profile");
+    assert!(!unknown.message.contains("does-not-exist"));
 }
 
 #[test]

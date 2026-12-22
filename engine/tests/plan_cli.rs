@@ -56,6 +56,18 @@ fn plan_rejects_invalid_arguments_before_output() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn plan_rejects_non_unicode_arguments_with_usage() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"cli\xff");
+    let output = Command::new(plan_bin()).arg("--profile").arg(bad).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let help = Command::new(plan_bin()).arg("--help").output().unwrap();
+    assert_eq!(output.stderr, help.stdout);
+}
+
 #[test]
 fn plan_prints_read_only_json_for_builtin_profile() {
     let output = Command::new(plan_bin())
