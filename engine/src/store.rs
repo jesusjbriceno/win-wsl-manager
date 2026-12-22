@@ -131,7 +131,7 @@ pub(crate) fn sync_opened(dir: &File) -> io::Result<()> {
     if FAIL_DIR_SYNC.get() {
         return Err(io::Error::other("injected directory sync failure"));
     }
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     SYNCED_DIRS.with_borrow_mut(|dirs| dirs.push(std::os::unix::fs::MetadataExt::ino(&dir.metadata().unwrap())));
     dir.sync_all()
 }
@@ -139,6 +139,7 @@ pub(crate) fn sync_opened(dir: &File) -> io::Result<()> {
 #[cfg(test)]
 thread_local! {
     /// Inodes of the directories this thread has synced.
+    #[cfg(unix)]
     pub(crate) static SYNCED_DIRS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Makes every directory sync of this thread fail, like a disk error.
     pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -186,10 +187,15 @@ impl Store {
         if !dir.is_absolute() {
             return Err(StoreError::new("invalid-path", "state directory must be absolute"));
         }
-        let missing: Vec<_> = dir.ancestors().take_while(|path| !path.exists()).collect();
+        let missing = dir.ancestors().take_while(|path| !path.exists()).count();
         private_dir(dir, true)?;
-        for parent in missing.iter().filter_map(|path| path.parent()) {
-            sync_dir(parent)?;
+        // All of them: an earlier attempt may have created directories without syncing them.
+        for (index, parent) in dir.ancestors().skip(1).enumerate() {
+            match sync_dir(parent) {
+                // Such as a `/home` that users cannot list; nothing was created in it now.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && index >= missing => {}
+                result => result?,
+            }
         }
         let dir = fs::canonicalize(dir)?;
         if mode_of(&fs::metadata(&dir)?) & 0o077 != 0 {

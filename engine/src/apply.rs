@@ -363,6 +363,10 @@ impl Workspace {
         if preview.digest() != authorization.digest {
             return Err(StoreError::new("authorization-stale", "files or changes differ from the authorized preview"));
         }
+        for step in preview.steps.iter().filter(|s| s.action == FileAction::None) {
+            // Already in place, but the attempt that wrote it may have failed before syncing it.
+            self.locate(&step.target).and_then(|(path, _)| path.sync()).map_err(|e| e.at(&step.id))?;
+        }
         let pending: Vec<_> = preview.steps.iter().filter(|s| s.action != FileAction::None).collect();
         if pending.is_empty() {
             return Ok(Outcome { state: RunState::Done, run: None, written: 0, problems: Vec::new() });
@@ -1041,5 +1045,44 @@ mod tests {
         }
         FAIL_DIR_SYNC.set(false);
         assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RolledBack);
+    }
+
+    #[test]
+    fn a_second_apply_syncs_before_reporting_done() {
+        let (base, ws) = workspace("noop");
+        apply_failing_at(&ws, "new/a", Event::Staged("a".into()));
+        let steps = [FileStep::file("a", "new/a", b"a", 0o644)];
+        let authorization = ws.preview(&steps).unwrap().authorize(&[]).unwrap();
+        let again = || ws.apply(&steps, &authorization, &Cancel::default(), &mut |_| {});
+        assert!(again().is_err());
+        FAIL_DIR_SYNC.set(false);
+        SYNCED_DIRS.take();
+        let outcome = again().unwrap();
+        assert_eq!((outcome.state, outcome.run, outcome.written), (RunState::Done, None, 0));
+        assert!(SYNCED_DIRS.take().contains(&fs::metadata(base.0.join("home/new")).unwrap().ino()));
+    }
+
+    #[test]
+    fn a_reopened_state_directory_syncs_what_a_failed_open_did_not() {
+        let (base, _) = workspace("state");
+        let open = || Workspace::open(&base.0.join("home"), &base.0.join("s1/s2"));
+        FAIL_DIR_SYNC.set(true);
+        assert!(open().is_err());
+        FAIL_DIR_SYNC.set(false);
+        SYNCED_DIRS.take();
+        open().unwrap();
+        assert!(SYNCED_DIRS.take().contains(&fs::metadata(&base.0).unwrap().ino()));
+    }
+
+    #[test]
+    fn a_state_directory_below_an_unreadable_one_can_be_opened() {
+        let (base, _) = workspace("unreadable");
+        let locked = base.0.join("locked");
+        fs::create_dir_all(locked.join("user")).unwrap();
+        let mode = |bits| fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(bits)).unwrap();
+        mode(0o111);
+        let opened = Workspace::open(&base.0.join("home"), &locked.join("user/state"));
+        mode(0o755);
+        assert!(opened.is_ok());
     }
 }
