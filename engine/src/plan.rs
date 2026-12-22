@@ -233,9 +233,85 @@ fn valid_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DebianVersion {
+    epoch: u64,
+    upstream: String,
+    revision: String,
+}
+
+impl DebianVersion {
+    fn parse(text: &str) -> Result<Self, PlanError> {
+        let bad = || PlanError::new("invalid-version", "unsupported Debian version syntax");
+        if text.is_empty() || text.contains(char::is_whitespace) { return Err(bad()); }
+        let (epoch, rest) = match text.split_once(':') {
+            Some((epoch, rest)) => {
+                if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) { return Err(bad()); }
+                (epoch.parse().map_err(|_| bad())?, rest)
+            }
+            None => (0, text),
+        };
+        let (upstream, revision) = match rest.rsplit_once('-') {
+            Some((upstream, revision)) => {
+                if revision.is_empty() { return Err(bad()); }
+                (upstream, revision)
+            }
+            None => (rest, ""),
+        };
+        if upstream.is_empty() || !valid_chars(upstream, true) || !valid_chars(revision, false) {
+            return Err(bad());
+        }
+        Ok(Self { epoch, upstream: upstream.to_string(), revision: revision.to_string() })
+    }
+
+    fn compare(&self, other: &Self) -> Ordering {
+        self.epoch.cmp(&other.epoch)
+            .then_with(|| verrev_cmp(&self.upstream, &other.upstream))
+            .then_with(|| verrev_cmp(&self.revision, &other.revision))
+    }
+}
+
+fn valid_chars(text: &str, allow_hyphen: bool) -> bool {
+    text.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'~')
+            || (allow_hyphen && (b == b'-' || b == b':'))
+    })
+}
+
+fn debian_order(c: u8) -> i32 {
+    if c == b'~' { -1 }
+    else if c == 0 || c.is_ascii_digit() { 0 }
+    else if c.is_ascii_alphabetic() { c as i32 }
+    else { c as i32 + 256 }
+}
+
+fn verrev_cmp(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        let mut first_diff = 0i32;
+        while (i < a.len() && !a[i].is_ascii_digit()) || (j < b.len() && !b[j].is_ascii_digit()) {
+            let ac = debian_order(a.get(i).copied().unwrap_or(0));
+            let bc = debian_order(b.get(j).copied().unwrap_or(0));
+            if ac != bc { return ac.cmp(&bc); }
+            i += 1; j += 1;
+        }
+        while i < a.len() && a[i] == b'0' { i += 1; }
+        while j < b.len() && b[j] == b'0' { j += 1; }
+        while i < a.len() && j < b.len() && a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            if first_diff == 0 { first_diff = a[i] as i32 - b[j] as i32; }
+            i += 1; j += 1;
+        }
+        if i < a.len() && a[i].is_ascii_digit() { return Ordering::Greater; }
+        if j < b.len() && b[j].is_ascii_digit() { return Ordering::Less; }
+        if first_diff != 0 { return first_diff.cmp(&0); }
+    }
+    Ordering::Equal
+}
+
 struct Constraint {
     gte: bool,
-    parts: Vec<u64>,
+    version: DebianVersion,
 }
 
 fn parse_constraint(text: &str) -> Result<Constraint, PlanError> {
@@ -250,31 +326,15 @@ fn parse_constraint(text: &str) -> Result<Constraint, PlanError> {
     if rest.is_empty() || rest.starts_with(['>', '<', '!', '~', '^']) {
         return Err(PlanError::new("invalid-constraint", "unsupported version constraint"));
     }
-    let parts = version_parts(rest);
-    if parts.is_empty() {
-        return Err(PlanError::new("invalid-constraint", "version constraint lacks digits"));
-    }
-    Ok(Constraint { gte, parts })
+    let version = DebianVersion::parse(rest)
+        .map_err(|_| PlanError::new("invalid-constraint", "unsupported version constraint"))?;
+    Ok(Constraint { gte, version })
 }
 
-fn version_parts(version: &str) -> Vec<u64> {
-    let base = version.rsplit(':').next().unwrap_or(version);
-    let head = base.split(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap_or("");
-    head.split('.').filter_map(|p| p.parse::<u64>().ok()).collect()
-}
-
-fn satisfies(version: &str, constraint: &Constraint) -> bool {
-    let parts = version_parts(version);
-    if parts.is_empty() { return false; }
-    let len = parts.len().max(constraint.parts.len());
-    let mut order = Ordering::Equal;
-    for index in 0..len {
-        let a = parts.get(index).copied().unwrap_or(0);
-        let b = constraint.parts.get(index).copied().unwrap_or(0);
-        order = a.cmp(&b);
-        if order != Ordering::Equal { break; }
-    }
-    if constraint.gte { order != Ordering::Less } else { order == Ordering::Equal }
+fn satisfies(version: &str, constraint: &Constraint) -> Result<bool, PlanError> {
+    let parsed = DebianVersion::parse(version)?;
+    let order = parsed.compare(&constraint.version);
+    Ok(if constraint.gte { order != Ordering::Less } else { order == Ordering::Equal })
 }
 
 fn check_cycles(
@@ -537,11 +597,17 @@ fn present_eval(def: &ComponentDef, info: &ToolInfo) -> Evaluated {
     if let Some(text) = &def.min_version {
         match parse_constraint(text) {
             Ok(constraint) => match &info.version {
-                Some(version) if satisfies(version, &constraint) => {}
-                Some(version) => {
-                    status = StepStatus::Conflict;
-                    reasons.push(format!("installed version {version} does not satisfy {text}"));
-                }
+                Some(version) => match satisfies(version, &constraint) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        status = StepStatus::Conflict;
+                        reasons.push(format!("installed version {version} does not satisfy {text}"));
+                    }
+                    Err(_) => {
+                        status = StepStatus::Pending;
+                        reasons.push(format!("installed version unsupported for constraint {text}"));
+                    }
+                },
                 None => {
                     status = StepStatus::Pending;
                     reasons.push(format!("installed version not evidenced for constraint {text}"));
@@ -569,8 +635,10 @@ fn absent_eval(def: &ComponentDef) -> Evaluated {
     if def.acceptance.is_none() { reasons.push("unverified recipe: no acceptance evidence".to_string()); }
     if let (Some(pin), Some(text)) = (&def.pin, &def.min_version) {
         if let Ok(constraint) = parse_constraint(text) {
-            if !satisfies(pin, &constraint) {
-                reasons.push(format!("pinned version {pin} does not satisfy {text}"));
+            match satisfies(pin, &constraint) {
+                Ok(true) => {}
+                Ok(false) => reasons.push(format!("pinned version {pin} does not satisfy {text}")),
+                Err(_) => reasons.push(format!("pinned version unsupported for {text}")),
             }
         }
     }

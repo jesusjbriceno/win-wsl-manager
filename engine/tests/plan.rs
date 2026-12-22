@@ -261,6 +261,65 @@ fn version_constraints_are_enforced_and_missing_versions_stay_pending() {
 }
 
 #[test]
+fn debian_epoch_revision_prerelease_comparisons_and_fail_closed() {
+    let cases = [
+        (">= 20.0.0", "20.0.0~rc1", StepStatus::Conflict),
+        (">= 20.0", "20.0~rc1", StepStatus::Conflict),
+        (">= 20.0~rc2", "20.0~rc1", StepStatus::Conflict),
+        (">= 20.0~rc1", "20.0~rc1", StepStatus::PresentCompatible),
+        (">= 1:2.0.0", "1:2.0.0", StepStatus::PresentCompatible),
+        (">= 1:2.0.0", "2.0.0", StepStatus::Conflict),
+        (">= 1:2.0.0", "2:1.0.0", StepStatus::PresentCompatible),
+        (">= 1:2.0", "1:3:0", StepStatus::PresentCompatible),
+        (">= 2.0.0-2", "2.0.0-10", StepStatus::PresentCompatible),
+        (">= 2.0.0-2", "2.0.0-1", StepStatus::Conflict),
+        ("= 2.0.0-1", "2.0.0-1~bpo1", StepStatus::Conflict),
+        (">= 2.0.0~rc1-9", "2.0.0~rc1-10", StepStatus::PresentCompatible),
+    ];
+    for (constraint, version, expected) in cases {
+        let catalog = custom_catalog(
+            &["node"],
+            vec![ComponentDef::tool("node", &[]).with_min_version(constraint)],
+        );
+        let inv = inventory_with(vec![status(
+            "node",
+            Probe::Present(ToolInfo {
+                version: Some(version.to_string()),
+                source: "dpkg:node".to_string(),
+            }),
+        )]);
+        let plan = catalog.plan("test", &inv).unwrap();
+        let node = step(&plan, "node");
+        assert_eq!(node.status, expected, "{version} vs {constraint}");
+    }
+
+    let catalog = custom_catalog(
+        &["node"],
+        vec![ComponentDef::tool("node", &[]).with_min_version(">= 20.0.0")],
+    );
+    let unsupported = inventory_with(vec![status(
+        "node",
+        Probe::Present(ToolInfo {
+            version: Some("20.0 beta".to_string()),
+            source: "dpkg:node".to_string(),
+        }),
+    )]);
+    let plan = catalog.plan("test", &unsupported).unwrap();
+    let node = step(&plan, "node");
+    assert_eq!(node.status, StepStatus::Pending);
+    assert!(!node.ready);
+    assert!(node.reasons.iter().any(|reason| reason.contains("unsupported")));
+    assert_eq!(plan.status, PlanStatus::Pending);
+
+    let bad_constraint = custom_catalog(
+        &["node"],
+        vec![ComponentDef::tool("node", &[]).with_min_version(">= 20.0 beta")],
+    );
+    let error = bad_constraint.plan("test", &unsupported).unwrap_err();
+    assert_eq!(error.code, "invalid-constraint");
+}
+
+#[test]
 fn resolved_pins_and_acceptance_plan_in_dependency_order() {
     let catalog = custom_catalog(
         &["npm"],
