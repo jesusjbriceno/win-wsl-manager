@@ -16,7 +16,7 @@ use crate::store::{
 };
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const JOURNAL_VERSION: &str = "1";
+const JOURNAL_VERSION: &str = "2";
 
 #[derive(Clone)]
 pub enum Change {
@@ -98,6 +98,7 @@ impl fmt::Debug for PreviewStep {
 #[derive(Debug)]
 pub struct Preview {
     pub steps: Vec<PreviewStep>,
+    root: String,
 }
 
 /// Consent for exactly one preview. It stops being valid if any file or change differs.
@@ -118,10 +119,10 @@ impl Preview {
     }
 
     fn digest(&self) -> String {
-        let mut text = String::new();
+        let mut text = self.root.clone();
         for step in &self.steps {
             let next = encode(&Some(step.next.clone()));
-            for field in [&step.id, &step.target, &encode(&step.prev), &next] {
+            for field in [&format!("{:?}", step.action), &step.id, &step.target, &encode(&step.prev), &next] {
                 text.push_str(&format!("{}:{field}", field.len()));
             }
         }
@@ -212,6 +213,8 @@ pub struct RunInfo {
 struct RunStep {
     id: String,
     target: String,
+    /// Hash of the absolute target, to recognise it from overlapping roots.
+    key: String,
     prev: Option<Entry>,
     next: Entry,
     /// The file may hold this execution's write: set when the step starts, cleared once it is
@@ -228,6 +231,48 @@ struct Run {
     steps: Vec<RunStep>,
     state: RunState,
     rolling_back: bool,
+}
+
+/// A located path. Its existing parents stay open and, on Linux, the path goes through the last
+/// one, so replacing a directory with a link in the meantime cannot redirect a write.
+struct Place {
+    path: PathBuf,
+    dirs: Vec<fs::File>,
+}
+
+impl Place {
+    /// Pins the directory at `path`, which must still be the one described by `seen`.
+    #[cfg(unix)]
+    fn enter(&mut self, seen: &fs::Metadata) -> Result<()> {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        let dir = fs::File::open(&self.path)?;
+        let held = dir.metadata()?;
+        if !seen.is_dir() || (held.dev(), held.ino()) != (seen.dev(), seen.ino()) {
+            return Err(StoreError::new("unsafe-path", "a directory was replaced"));
+        }
+        if cfg!(target_os = "linux") {
+            self.path = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
+        }
+        self.dirs.push(dir);
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn enter(&mut self, _: &fs::Metadata) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes entries created, replaced or removed along the path survive a crash.
+    fn sync(&self) -> Result<()> {
+        self.dirs.iter().try_for_each(|dir| Ok(dir.sync_all()?))
+    }
+}
+
+impl std::ops::Deref for Place {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.path
+    }
 }
 
 pub struct Workspace {
@@ -294,7 +339,7 @@ impl Workspace {
                 next,
             });
         }
-        Ok(Preview { steps: out })
+        Ok(Preview { steps: out, root: self.root_hash() })
     }
 
     /// Applies an authorized preview. The first failure stops the execution as `Partial`.
@@ -327,7 +372,8 @@ impl Workspace {
         journal.append(&["begin", JOURNAL_VERSION, &now_ms().to_string(), &authorization.digest, &self.root_hash()])?;
         for step in &pending {
             let next = encode(&Some(step.next.clone()));
-            journal.append(&["plan", &step.id, &step.target, &encode(&step.prev), &next])?;
+            let key = sha256_hex(self.root.join(&step.target).as_os_str().as_encoded_bytes());
+            journal.append(&["plan", &step.id, &step.target, &key, &encode(&step.prev), &next])?;
         }
         journal.append(&["prepared", &now_ms().to_string()])?;
         observe(&Event::Backup);
@@ -413,8 +459,8 @@ impl Workspace {
     fn newer_targets(&self, id: &str) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         for other in self.store.run_ids()?.into_iter().filter(|other| other.as_str() > id) {
-            if let Some(run) = self.load(&other)?.filter(|run| run.root == self.root_hash()) {
-                out.extend(run.steps.into_iter().filter(|step| step.touched).map(|step| step.target));
+            if let Some(run) = self.load(&other)? {
+                out.extend(run.steps.into_iter().filter(|step| step.touched).map(|step| step.key));
             }
         }
         Ok(out)
@@ -473,9 +519,11 @@ impl Workspace {
         self.clear_temp(id, index, &path)?;
         let current = self.entry(&path)?;
         if current.as_ref() == Some(&step.next) {
+            // An earlier attempt may have failed after the write but before syncing it.
+            path.sync()?;
             return Ok(false);
         }
-        if newer.contains(&step.target) {
+        if newer.contains(&step.key) {
             return Err(superseded());
         }
         // Once verified, returning to the old content is also somebody else's edit.
@@ -487,13 +535,15 @@ impl Workspace {
             self.store.read_blob(id, &old_name(index), &prev.hash)?;
         }
         let number = index.to_string();
-        for dir in &missing {
-            journal.append(&["dir", &number, dir])?;
-        }
         journal.append(&["started", &number, &now_ms().to_string()])?;
         observe(&Event::Started(step.id.clone()));
         let mut swapped = false;
         let result = self.create_dirs(&missing, &number, journal).and_then(|()| {
+            // Located again: the parents may have been replaced since the first look.
+            let (path, missing) = self.locate(&step.target)?;
+            if !missing.is_empty() {
+                return Err(external_change());
+            }
             self.write(id, index, &path, &content, &step.next, &step.prev, &mut swapped, &mut || {
                 observe(&Event::Staged(step.id.clone()));
             })
@@ -503,7 +553,7 @@ impl Workspace {
         }
         result?;
         observe(&Event::Written(step.id.clone()));
-        if self.entry(&path)?.as_ref() != Some(&step.next) {
+        if self.entry(&self.locate(&step.target)?.0)?.as_ref() != Some(&step.next) {
             return Err(StoreError::new("verification-failed", "file does not match after writing"));
         }
         Ok(true)
@@ -511,12 +561,10 @@ impl Workspace {
 
     fn create_dirs(&self, dirs: &[String], step: &str, journal: &mut Journal) -> Result<()> {
         for name in dirs {
-            let dir = self.root.join(name);
-            if let Err(error) = fs::create_dir(&dir) {
-                // Not ours: whoever created it in the meantime keeps it.
-                journal.append(&["undir", step, name])?;
-                return Err(error.into());
-            }
+            let (dir, _) = self.locate(name)?;
+            fs::create_dir(&*dir)?;
+            // Recorded only now: a directory that may be someone else's must never be removed.
+            journal.append(&["dir", step, name])?;
             sync_dir(parent(&dir)?)?;
         }
         Ok(())
@@ -524,7 +572,7 @@ impl Workspace {
 
     /// Undoes one step's write. Returns whether it had to change the file.
     fn restore(&self, id: &str, index: usize, step: &RunStep, newer: &BTreeSet<String>) -> Result<bool> {
-        if newer.contains(&step.target) {
+        if newer.contains(&step.key) {
             return Err(superseded());
         }
         let (path, missing) = self.locate(&step.target)?;
@@ -543,11 +591,13 @@ impl Workspace {
                     self.write(id, index, &path, &content, prev, &current, &mut false, &mut || {})?;
                 }
                 None => {
-                    fs::remove_file(&path)?;
+                    fs::remove_file(&*path)?;
                     sync_dir(parent(&path)?)?;
                 }
             }
         }
+        // Also when nothing changed: an earlier attempt may have failed before syncing.
+        path.sync()?;
         Ok(changed)
     }
 
@@ -555,10 +605,10 @@ impl Workspace {
     fn remove_dirs(&self, index: usize, step: &RunStep, journal: &mut Journal) -> Result<()> {
         self.locate(&step.target)?;
         for name in step.dirs.iter().rev() {
-            let dir = self.root.join(name);
-            match fs::remove_dir(&dir) {
+            let (dir, _) = self.locate(name)?;
+            match fs::remove_dir(&*dir) {
                 Ok(()) => sync_dir(parent(&dir)?)?,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => dir.sync()?,
                 // Still in use, so it stays.
                 Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => continue,
                 Err(e) => return Err(e.into()),
@@ -651,24 +701,28 @@ impl Workspace {
     }
 
     /// Absolute target plus its missing parent directories. Refuses to cross symbolic links.
-    fn locate(&self, target: &str) -> Result<(PathBuf, Vec<String>)> {
-        let mut path = self.root.clone();
+    fn locate(&self, target: &str) -> Result<(Place, Vec<String>)> {
+        let mut place = Place { path: self.root.clone(), dirs: Vec::new() };
+        place.enter(&fs::symlink_metadata(&self.root)?)?;
+        let mut relative = PathBuf::new();
         let mut missing = Vec::new();
         if let Some(dir) = Path::new(target).parent() {
             for part in dir.components() {
-                path.push(part);
-                match fs::symlink_metadata(&path) {
-                    Ok(meta) if meta.is_dir() => {}
+                place.path.push(part);
+                relative.push(part);
+                match fs::symlink_metadata(&place.path) {
+                    Ok(_) if !missing.is_empty() => return Err(external_change()),
+                    Ok(meta) if meta.is_dir() => place.enter(&meta)?,
                     Ok(_) => return Err(StoreError::new("unsafe-path", "a parent is not a real directory")),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        let relative = path.strip_prefix(&self.root).ok().and_then(Path::to_str);
-                        missing.push(relative.ok_or_else(corrupt)?.to_string());
+                        missing.push(relative.to_str().ok_or_else(corrupt)?.to_string());
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
         }
-        Ok((self.root.join(target), missing))
+        place.path.extend(Path::new(target).file_name());
+        Ok((place, missing))
     }
 
     fn entry(&self, path: &Path) -> Result<Option<Entry>> {
@@ -748,9 +802,10 @@ impl Workspace {
                     }
                     run.root = root.to_string();
                 }
-                ["plan", step, target, prev, next] if at > 0 && !prepared => run.steps.push(RunStep {
+                ["plan", step, target, key, prev, next] if at > 0 && !prepared => run.steps.push(RunStep {
                     id: step.to_string(),
                     target: target.to_string(),
+                    key: key.to_string(),
                     prev: decode(prev).ok_or_else(corrupt)?,
                     next: decode(next).flatten().ok_or_else(corrupt)?,
                     touched: false,

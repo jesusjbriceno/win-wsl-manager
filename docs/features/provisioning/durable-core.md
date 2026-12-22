@@ -39,6 +39,9 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 - After a crash right after a write, a file you restored by hand to its original content looks unwritten, so resuming writes it again.
 - A directory that still contains something when its execution is rolled back is kept, and stays even if it becomes empty later.
 - An interrupted execution whose root no longer exists blocks its state directory.
+- After a crash right after creating a directory, that directory may stay, empty, after rollback.
+- Only Linux keeps parent directories pinned while writing; elsewhere one swapped for a link at that moment could be followed.
+- Every parent directory must be readable; otherwise the step fails without writing.
 - Blocks use LF line endings, also in files that use CRLF.
 - ACLs, extended attributes, group and timestamps are not preserved.
 - Tested on Linux only. Windows builds do not restrict the state directory's permissions yet.
@@ -89,6 +92,9 @@ Estados finales: `done`, `partial`, `cancelled`, `rolled-back` y `rollback-incom
 - Tras un corte justo después de una escritura, un archivo que hayas devuelto a mano a su contenido original parece no escrito, así que al reanudar se vuelve a escribir.
 - Una carpeta que todavía contiene algo cuando se revierte su ejecución se conserva, aunque después quede vacía.
 - Una ejecución interrumpida cuya raíz ya no existe bloquea su carpeta de estado.
+- Tras un corte justo después de crear una carpeta, esta puede quedar vacía después de revertir.
+- Solo en Linux se mantienen fijadas las carpetas superiores al escribir; en otros sistemas se podría seguir una sustituida por un enlace en ese momento.
+- Todas las carpetas superiores deben tener permiso de lectura; si no, el paso falla sin escribir.
 - Los bloques usan finales de línea LF, también en archivos con CRLF.
 - No se conservan ACL, atributos extendidos, grupo ni fechas.
 - Solo se ha probado en Linux. En Windows todavía no se restringen los permisos de la carpeta de estado.

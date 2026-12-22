@@ -619,13 +619,21 @@ fn a_directory_created_by_someone_else_is_kept() {
     let ws = fixture.open();
     let outcome = apply(&ws, &steps(), &mut |event| {
         if *event == Event::Started("env".into()) {
-            fs::create_dir(fixture.home().join(".config")).unwrap();
+            fs::create_dir_all(fixture.home().join(".config/bash")).unwrap();
         }
     })
     .unwrap();
     assert_eq!(outcome.state, RunState::Partial);
     assert_eq!(ws.rollback(&outcome.run.unwrap(), &mut |_| {}).unwrap().state, RunState::RolledBack);
-    assert!(fixture.home().join(".config").is_dir());
+    assert!(fixture.home().join(".config/bash").is_dir());
+
+    // The same when the process dies before creating them.
+    let fixture = Fixture::new();
+    assert!(crash(&fixture, "apply", 5));
+    fs::create_dir_all(fixture.home().join(".config/bash")).unwrap();
+    let ws = fixture.open();
+    ws.rollback(&ws.runs().unwrap()[0].id, &mut |_| {}).unwrap();
+    assert!(fixture.home().join(".config/bash").is_dir());
 }
 
 #[test]
@@ -696,4 +704,63 @@ fn a_restored_file_is_not_touched_again_when_its_directory_could_not_be_removed(
     fixture.put("new/a", "a", 0o644);
     assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().written, 0);
     assert_eq!(fixture.text("new/a"), "a");
+}
+
+#[test]
+fn an_authorization_cannot_be_relabelled_or_moved_to_another_root() {
+    let tool = [FileStep::file("tool", "tool.conf", b"managed\n", 0o644)];
+    let (fixture, other) = (Fixture::new(), Fixture::new());
+    let before = fixture.tree();
+    let mut relabelled = fixture.open().preview(&tool).unwrap();
+    relabelled.steps[0].action = FileAction::UpdateBlock;
+    let foreign = other.open().preview(&tool).unwrap().authorize(&["tool"]).unwrap();
+    for authorization in [relabelled.authorize(&[]).unwrap(), foreign] {
+        let error = fixture.open().apply(&tool, &authorization, &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert_eq!((error.code, fixture.tree()), ("authorization-stale", before.clone()));
+    }
+}
+
+#[test]
+fn a_parent_swapped_for_a_link_is_not_followed_while_applying() {
+    let fixture = Fixture::new();
+    let (sub, outside) = (fixture.home().join("sub"), fixture.base.join("outside"));
+    fs::create_dir(&sub).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let outcome = apply(&fixture.open(), &[FileStep::file("a", "sub/a", b"a", 0o644)], &mut |event| {
+        if *event == Event::Started("a".into()) {
+            fs::rename(&sub, fixture.base.join("moved")).unwrap();
+            symlink(&outside, &sub).unwrap();
+        }
+    });
+    assert_eq!(outcome.unwrap().problems[0].code, "unsafe-path");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn a_newer_run_under_an_overlapping_root_is_not_undone() {
+    let fixture = Fixture::new();
+    let outer = Workspace::open(&fixture.base, &fixture.base.join("state")).unwrap();
+    let tool = |target| [FileStep::file("tool", target, b"managed\n", 0o644)];
+    let older = apply(&outer, &tool("home/tool.conf"), &mut |_| {}).unwrap().run.unwrap();
+    fixture.put("tool.conf", "mine\n", 0o600);
+    apply(&fixture.open(), &tool("tool.conf"), &mut |_| {}).unwrap();
+    assert_eq!(outer.rollback(&older, &mut |_| {}).unwrap().problems[0].code, "superseded");
+    assert_eq!(fixture.text("tool.conf"), "managed\n");
+}
+
+#[test]
+fn a_parent_swapped_after_staging_keeps_the_write_in_the_pinned_directory() {
+    let fixture = Fixture::new();
+    let (sub, moved, outside) = (fixture.home().join("sub"), fixture.base.join("moved"), fixture.base.join("outside"));
+    fs::create_dir(&sub).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let outcome = apply(&fixture.open(), &[FileStep::file("a", "sub/a", b"a", 0o644)], &mut |event| {
+        if *event == Event::Staged("a".into()) {
+            fs::rename(&sub, &moved).unwrap();
+            symlink(&outside, &sub).unwrap();
+        }
+    });
+    assert_eq!(outcome.unwrap().problems[0].code, "unsafe-path");
+    assert_eq!(fs::read(moved.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
