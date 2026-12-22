@@ -168,7 +168,11 @@ impl Store {
         if !dir.is_absolute() {
             return Err(StoreError::new("invalid-path", "state directory must be absolute"));
         }
+        let missing: Vec<_> = dir.ancestors().take_while(|path| !path.exists()).collect();
         private_dir(dir, true)?;
+        for parent in missing.iter().filter_map(|path| path.parent()) {
+            sync_dir(parent)?;
+        }
         let dir = fs::canonicalize(dir)?;
         if mode_of(&fs::metadata(&dir)?) & 0o077 != 0 {
             return Err(StoreError::new("state-not-private", "state directory is accessible to other users"));
@@ -200,10 +204,13 @@ impl Store {
         }
     }
 
-    /// Creates a new, uniquely named execution folder.
+    /// Creates a new execution folder whose name sorts after all others, even if the clock went back.
     pub(crate) fn create_run(&self) -> Result<String> {
+        let time_of = |id: &String| id.split('-').nth(1)?.parse::<u128>().ok();
+        let last = self.run_ids()?.iter().filter_map(time_of).max().unwrap_or(0);
+        let time = now_ms().max(last + 1);
         for attempt in 0..100 {
-            let id = format!("run-{:013}-{}-{attempt}", now_ms(), std::process::id());
+            let id = format!("run-{time:013}-{}-{attempt}", std::process::id());
             match private_dir(&self.run_dir(&id), false) {
                 Ok(()) => {
                     sync_dir(&self.dir.join("runs"))?;
@@ -254,6 +261,8 @@ impl Store {
 #[derive(Debug)]
 pub struct Journal {
     file: File,
+    /// A failed append may leave half a line; writing after it would damage the journal.
+    broken: bool,
 }
 
 impl Journal {
@@ -262,7 +271,7 @@ impl Journal {
         if let Some(parent) = path.parent() {
             sync_dir(parent)?;
         }
-        Ok(Self { file })
+        Ok(Self { file, broken: false })
     }
 
     /// Reads all records. An unfinished last line is what a crash leaves behind, so it is
@@ -277,14 +286,20 @@ impl Journal {
         let file = OpenOptions::new().append(true).open(path)?;
         file.set_len(valid)?;
         file.sync_all()?;
-        Ok(Self { file })
+        Ok(Self { file, broken: false })
     }
 
     pub fn append(&mut self, fields: &[&str]) -> Result<()> {
         let body = fields.iter().map(|field| escape(field)).collect::<Vec<_>>().join("\t");
         let line = format!("{body}\t{}\n", &sha256_hex(body.as_bytes())[..16]);
+        if self.broken {
+            return Err(StoreError::new("journal-unwritable", "an earlier journal write failed"));
+        }
+        self.broken = true;
         self.file.write_all(line.as_bytes())?;
-        Ok(self.file.sync_all()?)
+        self.file.sync_all()?;
+        self.broken = false;
+        Ok(())
     }
 
     fn parse(path: &Path) -> Result<(Vec<Vec<String>>, u64)> {
@@ -321,4 +336,17 @@ fn unescape(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_appended_after_a_failed_write() {
+        let mut journal = Journal { file: File::open("/dev/null").unwrap(), broken: false };
+        assert_eq!(journal.append(&["a"]).unwrap_err().code, "io");
+        journal.file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        assert_eq!(journal.append(&["b"]).unwrap_err().code, "journal-unwritable");
+    }
 }

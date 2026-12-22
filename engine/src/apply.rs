@@ -3,7 +3,7 @@
 //! Flow: `preview` → `authorize` → `apply`, then `resume` or `rollback` if needed. Every write is
 //! backed up and journaled first, and a file edited by someone else is never overwritten.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -20,9 +20,10 @@ const JOURNAL_VERSION: &str = "1";
 
 #[derive(Clone)]
 pub enum Change {
-    /// The whole file. Replacing an existing one needs explicit authorization.
+    /// The whole file, with exactly these permissions. Replacing an existing one needs explicit authorization.
     File { content: Vec<u8>, mode: u32 },
-    /// A marked block inside a text file that uses `#` comments; the rest is preserved.
+    /// A marked block inside a text file that uses `#` comments; the rest, including the
+    /// permissions, is preserved.
     Block { id: String, body: String },
 }
 
@@ -80,6 +81,9 @@ pub struct PreviewStep {
     /// Current content (`None` when absent) and resulting content, for showing a diff.
     pub before: Option<Vec<u8>>,
     pub after: Vec<u8>,
+    /// Unix permissions before and after (0 on other systems).
+    pub before_mode: Option<u32>,
+    pub after_mode: u32,
     prev: Option<Entry>,
     next: Entry,
 }
@@ -210,13 +214,17 @@ struct RunStep {
     target: String,
     prev: Option<Entry>,
     next: Entry,
-    started: bool,
+    /// The file may hold this execution's write: set when the step starts, cleared once it is
+    /// known that nothing was written or that it was restored.
+    touched: bool,
     verified: bool,
-    /// Directories that did not exist when the step started, outermost first.
+    /// Directories this step created and has not removed yet, outermost first.
     dirs: Vec<String>,
 }
 
 struct Run {
+    /// Hash of the root path the execution belongs to.
+    root: String,
     steps: Vec<RunStep>,
     state: RunState,
     rolling_back: bool,
@@ -261,15 +269,30 @@ impl Workspace {
             if after.len() as u64 > MAX_FILE_BYTES {
                 return Err(StoreError::new("too-large", "file is over 16 MiB").at(&step.id));
             }
-            let default_mode = if cfg!(unix) { new_mode } else { 0 };
-            let next = Entry { hash: sha256_hex(&after), mode: prev.as_ref().map_or(default_mode, |p| p.mode) };
+            let mode = match (&prev, &step.change) {
+                (Some(prev), Change::Block { .. }) => prev.mode,
+                _ if cfg!(unix) => new_mode,
+                _ => 0,
+            };
+            let next = Entry { hash: sha256_hex(&after), mode };
+            let before_mode = prev.as_ref().map(|p| p.mode);
             let action = match (&prev, &step.change) {
                 (None, _) => FileAction::Create,
                 (Some(prev), _) if *prev == next => FileAction::None,
                 (Some(_), Change::Block { .. }) => FileAction::UpdateBlock,
                 (Some(_), Change::File { .. }) => FileAction::Replace,
             };
-            out.push(PreviewStep { id: step.id.clone(), target: step.target.clone(), action, before, after, prev, next });
+            out.push(PreviewStep {
+                id: step.id.clone(),
+                target: step.target.clone(),
+                action,
+                before,
+                after,
+                before_mode,
+                after_mode: mode,
+                prev,
+                next,
+            });
         }
         Ok(Preview { steps: out })
     }
@@ -283,9 +306,7 @@ impl Workspace {
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
         let _lock = self.store.lock()?;
-        if let Some(run) = self.runs()?.into_iter().find(|run| run.state == RunState::Interrupted) {
-            return Err(StoreError::new("unfinished-run", format!("resume or roll back {} first", run.id)));
-        }
+        self.check_unfinished(None)?;
         let preview = self.preview(steps)?;
         if preview.digest() != authorization.digest {
             return Err(StoreError::new("authorization-stale", "files or changes differ from the authorized preview"));
@@ -303,7 +324,7 @@ impl Workspace {
             self.store.write_blob(&id, &new_name(index), &step.after)?;
         }
         let mut journal = Journal::create(&self.journal_path(&id))?;
-        journal.append(&["begin", JOURNAL_VERSION, &now_ms().to_string(), &authorization.digest])?;
+        journal.append(&["begin", JOURNAL_VERSION, &now_ms().to_string(), &authorization.digest, &self.root_hash()])?;
         for step in &pending {
             let next = encode(&Some(step.next.clone()));
             journal.append(&["plan", &step.id, &step.target, &encode(&step.prev), &next])?;
@@ -318,6 +339,7 @@ impl Workspace {
     pub fn resume(&self, id: &str, cancel: &Cancel, observe: &mut dyn FnMut(&Event)) -> Result<Outcome> {
         let _lock = self.store.lock()?;
         let run = self.find(id)?;
+        self.check_unfinished(Some(id))?;
         if run.rolling_back {
             return Err(StoreError::new("not-resumable", "a rollback has already started"));
         }
@@ -334,14 +356,19 @@ impl Workspace {
     pub fn rollback(&self, id: &str, observe: &mut dyn FnMut(&Event)) -> Result<Outcome> {
         let _lock = self.store.lock()?;
         let run = self.find(id)?;
+        self.check_unfinished(Some(id))?;
         if run.state == RunState::RolledBack {
             return Err(StoreError::new("already-rolled-back", "the execution was already rolled back"));
         }
+        let newer = self.newer_targets(id)?;
         let mut journal = Journal::reopen(&self.journal_path(id))?;
         journal.append(&["rollback", &now_ms().to_string()])?;
         let (mut written, mut problems) = (0, Vec::new());
-        for (index, step) in run.steps.iter().enumerate().rev().filter(|(_, step)| step.started) {
-            match self.restore(id, index, step) {
+        for (index, step) in run.steps.iter().enumerate().rev() {
+            if !step.touched && step.dirs.is_empty() {
+                continue;
+            }
+            match self.restore(id, index, step, &newer, &mut journal) {
                 Ok(changed) => {
                     written += usize::from(changed);
                     journal.append(&["restored", &index.to_string(), &now_ms().to_string()])?;
@@ -369,6 +396,30 @@ impl Workspace {
         Ok(out)
     }
 
+    /// An interrupted execution must be settled before any other one changes files.
+    fn check_unfinished(&self, except: Option<&str>) -> Result<()> {
+        let unfinished = |run: &RunInfo| run.state == RunState::Interrupted && Some(run.id.as_str()) != except;
+        match self.runs()?.into_iter().find(unfinished) {
+            Some(run) => Err(StoreError::new("unfinished-run", format!("resume or roll back {} first", run.id))),
+            None => Ok(()),
+        }
+    }
+
+    /// Targets now holding the work of executions newer than `id`, which `id` must not change.
+    fn newer_targets(&self, id: &str) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for other in self.store.run_ids()?.into_iter().filter(|other| other.as_str() > id) {
+            if let Some(run) = self.load(&other)?.filter(|run| run.root == self.root_hash()) {
+                out.extend(run.steps.into_iter().filter(|step| step.touched).map(|step| step.target));
+            }
+        }
+        Ok(out)
+    }
+
+    fn root_hash(&self) -> String {
+        sha256_hex(self.root.as_os_str().as_encoded_bytes())
+    }
+
     fn execute(
         &self,
         id: &str,
@@ -377,13 +428,14 @@ impl Workspace {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
+        let newer = self.newer_targets(id)?;
         let (mut state, mut written, mut problems) = (RunState::Done, 0, Vec::new());
         for (index, step) in run.steps.iter().enumerate() {
             if cancel.is_cancelled() {
                 state = RunState::Cancelled;
                 break;
             }
-            match self.advance(id, index, step, &mut journal, observe) {
+            match self.advance(id, index, step, &newer, &mut journal, observe) {
                 Ok(changed) => {
                     written += usize::from(changed);
                     if !step.verified {
@@ -409,6 +461,7 @@ impl Workspace {
         id: &str,
         index: usize,
         step: &RunStep,
+        newer: &BTreeSet<String>,
         journal: &mut Journal,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<bool> {
@@ -417,6 +470,9 @@ impl Workspace {
         let current = self.entry(&path)?;
         if current.as_ref() == Some(&step.next) {
             return Ok(false);
+        }
+        if newer.contains(&step.target) {
+            return Err(superseded());
         }
         // Once verified, returning to the old content is also somebody else's edit.
         if current != step.prev || step.verified {
@@ -432,14 +488,16 @@ impl Workspace {
         }
         journal.append(&["started", &number, &now_ms().to_string()])?;
         observe(&Event::Started(step.id.clone()));
-        for dir in &missing {
-            let dir = self.root.join(dir);
-            fs::create_dir(&dir)?;
-            sync_dir(parent(&dir)?)?;
+        let mut swapped = false;
+        let result = self.create_dirs(&missing, &number, journal).and_then(|()| {
+            self.write(id, index, &path, &content, &step.next, &step.prev, &mut swapped, &mut || {
+                observe(&Event::Staged(step.id.clone()));
+            })
+        });
+        if result.is_err() && !swapped {
+            journal.append(&["untouched", &number])?;
         }
-        self.write(id, index, &path, &content, &step.next, &step.prev, &mut || {
-            observe(&Event::Staged(step.id.clone()));
-        })?;
+        result?;
         observe(&Event::Written(step.id.clone()));
         if self.entry(&path)?.as_ref() != Some(&step.next) {
             return Err(StoreError::new("verification-failed", "file does not match after writing"));
@@ -447,22 +505,45 @@ impl Workspace {
         Ok(true)
     }
 
+    fn create_dirs(&self, dirs: &[String], step: &str, journal: &mut Journal) -> Result<()> {
+        for name in dirs {
+            let dir = self.root.join(name);
+            if let Err(error) = fs::create_dir(&dir) {
+                // Not ours: whoever created it in the meantime keeps it.
+                journal.append(&["undir", step, name])?;
+                return Err(error.into());
+            }
+            sync_dir(parent(&dir)?)?;
+        }
+        Ok(())
+    }
+
     /// Undoes one step. Returns whether it had to change the file.
-    fn restore(&self, id: &str, index: usize, step: &RunStep) -> Result<bool> {
+    fn restore(
+        &self,
+        id: &str,
+        index: usize,
+        step: &RunStep,
+        newer: &BTreeSet<String>,
+        journal: &mut Journal,
+    ) -> Result<bool> {
         let (path, missing) = self.locate(&step.target)?;
         if missing.is_empty() {
             self.clear_temp(id, index, &path)?;
         }
         let current = self.entry(&path)?;
-        let changed = current != step.prev;
+        let changed = step.touched && current != step.prev;
         if changed {
+            if newer.contains(&step.target) {
+                return Err(superseded());
+            }
             if current.as_ref() != Some(&step.next) {
                 return Err(external_change());
             }
             match &step.prev {
                 Some(prev) => {
                     let content = self.store.read_blob(id, &old_name(index), &prev.hash)?;
-                    self.write(id, index, &path, &content, prev, &current, &mut || {})?;
+                    self.write(id, index, &path, &content, prev, &current, &mut false, &mut || {})?;
                 }
                 None => {
                     fs::remove_file(&path)?;
@@ -470,14 +551,16 @@ impl Workspace {
                 }
             }
         }
-        for dir in step.dirs.iter().rev() {
-            let dir = self.root.join(dir);
+        for name in step.dirs.iter().rev() {
+            let dir = self.root.join(name);
             match fs::remove_dir(&dir) {
                 Ok(()) => sync_dir(parent(&dir)?)?,
-                // Someone else's files are inside, or it is already gone.
-                Err(e) if matches!(e.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                // Still in use: keep it, and let a retry look again.
+                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => continue,
                 Err(e) => return Err(e.into()),
             }
+            journal.append(&["undir", &index.to_string(), name])?;
         }
         Ok(changed)
     }
@@ -492,6 +575,7 @@ impl Workspace {
         content: &[u8],
         entry: &Entry,
         expected: &Option<Entry>,
+        swapped: &mut bool,
         staged: &mut dyn FnMut(),
     ) -> Result<()> {
         let temp = temp_path(id, index, path)?;
@@ -507,12 +591,14 @@ impl Workspace {
             }
             if expected.is_some() {
                 fs::rename(&temp, path)?;
+                *swapped = true;
             } else {
                 // Unlike a rename, a link fails if the target appeared in the meantime.
                 fs::hard_link(&temp, path).map_err(|e| match e.kind() {
                     ErrorKind::AlreadyExists => external_change(),
                     _ => e.into(),
                 })?;
+                *swapped = true;
                 fs::remove_file(&temp)?;
             }
             Ok(sync_dir(parent(path)?)?)
@@ -630,7 +716,11 @@ impl Workspace {
     fn find(&self, id: &str) -> Result<Run> {
         let known = self.store.run_ids()?.iter().any(|run| run == id);
         let run = if known { self.load(id)? } else { None };
-        run.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))
+        let run = run.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
+        if run.root != self.root_hash() {
+            return Err(StoreError::new("wrong-root", "the execution belongs to another root"));
+        }
+        Ok(run)
     }
 
     /// Replays a journal. `None` means it never finished preparing, so no target was touched.
@@ -641,34 +731,48 @@ impl Workspace {
             Err(e) => return Err(e.into()),
             Ok(_) => Journal::read(&path)?,
         };
-        let mut run = Run { steps: Vec::new(), state: RunState::Interrupted, rolling_back: false };
+        let mut run = Run { root: String::new(), steps: Vec::new(), state: RunState::Interrupted, rolling_back: false };
         let mut prepared = false;
-        let mut dirs: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         for (at, record) in records.iter().enumerate() {
             let fields: Vec<&str> = record.iter().map(String::as_str).collect();
             let index = |text: &str| {
                 text.parse::<usize>().ok().filter(|i| *i < run.steps.len()).ok_or_else(corrupt)
             };
             match fields.as_slice() {
-                ["begin", version, ..] if at == 0 => {
+                ["begin", version, _, _, root] if at == 0 => {
                     if *version != JOURNAL_VERSION {
                         return Err(StoreError::new("journal-version", "journal was written by another version"));
                     }
+                    run.root = root.to_string();
                 }
                 ["plan", step, target, prev, next] if at > 0 && !prepared => run.steps.push(RunStep {
                     id: step.to_string(),
                     target: target.to_string(),
                     prev: decode(prev).ok_or_else(corrupt)?,
                     next: decode(next).flatten().ok_or_else(corrupt)?,
-                    started: false,
+                    touched: false,
                     verified: false,
                     dirs: Vec::new(),
                 }),
                 ["prepared", _] => prepared = true,
-                ["dir", step, dir] => dirs.entry(index(step)?).or_default().push(dir.to_string()),
+                ["dir", step, dir] => {
+                    let step = index(step)?;
+                    let dirs = &mut run.steps[step].dirs;
+                    if !dirs.iter().any(|known| known == dir) {
+                        dirs.push(dir.to_string());
+                    }
+                }
+                ["undir", step, dir] => {
+                    let step = index(step)?;
+                    run.steps[step].dirs.retain(|known| known != dir);
+                }
                 ["started", step, _] => {
                     let step = index(step)?;
-                    run.steps[step].started = true;
+                    run.steps[step].touched = true;
+                }
+                ["untouched", step] | ["restored", step, _] => {
+                    let step = index(step)?;
+                    run.steps[step].touched = false;
                 }
                 ["verified", step, _] => {
                     let step = index(step)?;
@@ -679,15 +783,12 @@ impl Workspace {
                     run.state = RunState::Interrupted;
                     run.rolling_back = true;
                 }
-                ["failed", step, _, _] | ["restored", step, _] => {
+                ["failed", step, _, _] => {
                     index(step)?;
                 }
                 ["end", state, _] => run.state = RunState::parse(state).ok_or_else(corrupt)?,
                 _ => return Err(corrupt()),
             }
-        }
-        for (step, dirs) in dirs {
-            run.steps[step].dirs = dirs;
         }
         Ok(prepared.then_some(run))
     }
@@ -699,6 +800,10 @@ fn corrupt() -> StoreError {
 
 fn external_change() -> StoreError {
     StoreError::new("external-change", "file changed outside this execution")
+}
+
+fn superseded() -> StoreError {
+    StoreError::new("superseded", "a newer execution changed this file; roll that one back first")
 }
 
 fn old_name(index: usize) -> String {

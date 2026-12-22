@@ -25,7 +25,9 @@ Authorization comes before backup, as in Volume II §15.5.
 | Second run | If everything already matches, nothing is written and no execution is recorded. |
 | External edits | Checked before every write and kept: `external-change` is reported, with the path of the original copy if there was one. |
 | Managed blocks | Only the marked block changes. A block edited by hand gives `block-edited`; damaged markers give `block-malformed`. |
-| Rollback | Undoes only its own steps, newest first. Conflicts give `rollback-incomplete`; it can be retried once they are settled. |
+| Permissions | A whole file gets exactly the requested permissions; the preview shows them before and after. A block keeps the file's. |
+| Rollback | Undoes only what that execution wrote, newest step first. Conflicts give `rollback-incomplete`; a retry covers only what is left. |
+| Several executions | A file changed by a newer execution gives `superseded`: roll back the newer one first. An execution can only be used with its own root (`wrong-root`). |
 | Lock | One per state directory. A second operation fails with `locked`; it does not wait or kill anything. |
 | Paths | Absolute paths, `..`, symbolic links, hard-linked, read-only or other users' files are refused. |
 
@@ -33,7 +35,9 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 
 ## Limits
 
-- An edit landing between the last check and the atomic replacement of an existing file (normally microseconds) can be lost. Creating a new file does not have this gap.
+- An edit landing between the last check and the replacement or removal of an existing file (normally microseconds) can be lost. Creating a new file does not have this gap.
+- After a crash right after a write, a file you restored by hand to its original content looks unwritten, so resuming writes it again.
+- Blocks use LF line endings, also in files that use CRLF.
 - ACLs, extended attributes, group and timestamps are not preserved.
 - Tested on Linux only. Windows builds do not restrict the state directory's permissions yet.
 - Backups may contain private data and are never deleted automatically.
@@ -69,7 +73,9 @@ La autorización va antes de la copia, como en el Volumen II §15.5.
 | Segunda ejecución | Si todo coincide, no se escribe nada ni se registra una ejecución. |
 | Ediciones externas | Se comprueban antes de cada escritura y se conservan: se informa `external-change`, con la ruta de la copia original si la había. |
 | Bloques gestionados | Solo cambia el bloque marcado. Un bloque editado a mano da `block-edited`; unas marcas dañadas dan `block-malformed`. |
-| Reversión | Deshace solo sus propios pasos, del último al primero. Los conflictos dan `rollback-incomplete`; se puede reintentar al resolverlos. |
+| Permisos | Un archivo entero recibe exactamente los permisos pedidos; la vista previa muestra los de antes y después. Un bloque conserva los del archivo. |
+| Reversión | Deshace solo lo que escribió esa ejecución, del último paso al primero. Los conflictos dan `rollback-incomplete`; un reintento solo cubre lo pendiente. |
+| Varias ejecuciones | Un archivo cambiado por una ejecución más nueva da `superseded`: primero hay que revertir la más nueva. Una ejecución solo sirve con su propia raíz (`wrong-root`). |
 | Bloqueo | Uno por carpeta de estado. Una segunda operación falla con `locked`; no espera ni cierra ningún proceso. |
 | Rutas | Se rechazan rutas absolutas, `..`, enlaces simbólicos y archivos con varios enlaces físicos, de solo lectura o de otros usuarios. |
 
@@ -77,7 +83,9 @@ Estados finales: `done`, `partial`, `cancelled`, `rolled-back` y `rollback-incom
 
 ## Límites
 
-- Se puede perder una edición que ocurra entre la última comprobación y el reemplazo atómico de un archivo existente (normalmente microsegundos). Al crear un archivo nuevo no existe ese hueco.
+- Se puede perder una edición que ocurra entre la última comprobación y el reemplazo o borrado de un archivo existente (normalmente microsegundos). Al crear un archivo nuevo no existe ese hueco.
+- Tras un corte justo después de una escritura, un archivo que hayas devuelto a mano a su contenido original parece no escrito, así que al reanudar se vuelve a escribir.
+- Los bloques usan finales de línea LF, también en archivos con CRLF.
 - No se conservan ACL, atributos extendidos, grupo ni fechas.
 - Solo se ha probado en Linux. En Windows todavía no se restringen los permisos de la carpeta de estado.
 - Las copias pueden contener datos privados y nunca se borran automáticamente.

@@ -96,10 +96,11 @@ fn assert_applied(fixture: &Fixture) {
     assert_eq!(bashrc.matches("source ~/.config/bash/devtop.bash\n").count(), 1);
     assert_eq!(fixture.text(".config/bash/devtop.bash"), "export EDITOR=nvim\n");
     assert_eq!(fixture.text("tool.conf"), "managed\n");
-    // Existing files keep their permissions, and no temporary file is left.
+    // Blocks keep the file's permissions, whole files get the requested ones, and no temporary
+    // file is left.
     let tree = fixture.tree();
     assert_eq!(tree[&fixture.home().join(".bashrc")].0 & 0o7777, 0o640);
-    assert_eq!(tree[&fixture.home().join("tool.conf")].0 & 0o7777, 0o600);
+    assert_eq!(tree[&fixture.home().join("tool.conf")].0 & 0o7777, 0o644);
     assert_eq!(tree[&fixture.home().join(".config/bash/devtop.bash")].0 & 0o7777, 0o644);
     assert_eq!(tree.len(), 5);
 }
@@ -518,4 +519,149 @@ fn only_one_operation_runs_at_a_time() {
     assert_eq!(fixture.tree(), before);
     drop(held);
     assert_eq!(apply(&ws, &steps(), &mut |_| {}).unwrap().state, RunState::Done);
+}
+
+#[test]
+fn whole_files_get_the_requested_permissions() {
+    let fixture = Fixture::new();
+    fixture.put("tool.conf", "token\n", 0o644);
+    let before = fixture.tree();
+    let ws = fixture.open();
+    let steps = [FileStep::file("tool", "tool.conf", b"token\n", 0o600)];
+    assert_eq!(ws.preview(&steps).unwrap().steps[0].action, FileAction::Replace);
+    let run = apply(&ws, &steps, &mut |_| {}).unwrap().run.unwrap();
+    assert_eq!(fs::metadata(fixture.home().join("tool.conf")).unwrap().mode() & 0o7777, 0o600);
+    ws.rollback(&run, &mut |_| {}).unwrap();
+    assert_eq!(fixture.tree(), before);
+}
+
+#[test]
+fn rolling_back_a_failed_run_keeps_what_a_newer_one_wrote() {
+    let fixture = Fixture::new();
+    let ws = fixture.open();
+    let home = fixture.home();
+    let lock_down = |mode| fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+    let failed = apply(&ws, &steps(), &mut |event| {
+        if *event == Event::Backup {
+            lock_down(0o500);
+        }
+    })
+    .unwrap();
+    lock_down(0o755);
+    assert_eq!((failed.state, failed.written), (RunState::Partial, 0));
+    apply(&ws, &steps(), &mut |_| {}).unwrap();
+    let outcome = ws.rollback(&failed.run.unwrap(), &mut |_| {}).unwrap();
+    assert_eq!((outcome.state, outcome.written), (RunState::RolledBack, 0));
+    assert_applied(&fixture);
+}
+
+#[test]
+fn an_older_run_cannot_undo_or_redo_over_a_newer_one() {
+    let fixture = Fixture::new();
+    let before = fixture.tree();
+    let ws = fixture.open();
+    let tool = [FileStep::file("tool", "tool.conf", b"managed\n", 0o644)];
+    let first = apply(&ws, &tool, &mut |_| {}).unwrap().run.unwrap();
+    fixture.put("tool.conf", "mine\n", 0o600);
+    let second = apply(&ws, &tool, &mut |_| {}).unwrap().run.unwrap();
+
+    let outcome = ws.rollback(&first, &mut |_| {}).unwrap();
+    assert_eq!((outcome.state, outcome.written), (RunState::RollbackIncomplete, 0));
+    assert_eq!(outcome.problems[0].code, "superseded");
+    assert_eq!(fixture.text("tool.conf"), "managed\n");
+    // Newest first works.
+    assert_eq!(ws.rollback(&second, &mut |_| {}).unwrap().state, RunState::RolledBack);
+    assert_eq!(ws.rollback(&first, &mut |_| {}).unwrap().state, RunState::RolledBack);
+    assert_eq!(fixture.tree(), before);
+
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let cancelled = apply_with(&ws, &tool, &cancel, &mut |_| {}).unwrap().run.unwrap();
+    apply(&ws, &tool, &mut |_| {}).unwrap();
+    fixture.put("tool.conf", "mine\n", 0o600);
+    let outcome = ws.resume(&cancelled, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!((outcome.state, outcome.problems[0].code), (RunState::Partial, "superseded"));
+    assert_eq!(fixture.text("tool.conf"), "mine\n");
+}
+
+#[test]
+fn retrying_a_rollback_skips_restored_steps() {
+    let fixture = Fixture::new();
+    let ws = fixture.open();
+    let run = apply(&ws, &steps(), &mut |_| {}).unwrap().run.unwrap();
+    fixture.put("tool.conf", "edited\n", 0o600);
+    assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RollbackIncomplete);
+    fs::create_dir_all(fixture.home().join(".config/bash")).unwrap();
+    fixture.put(".config/bash/devtop.bash", "export EDITOR=nvim\n", 0o644);
+    fixture.put("tool.conf", "mine\n", 0o600);
+    let outcome = ws.rollback(&run, &mut |_| {}).unwrap();
+    assert_eq!((outcome.state, outcome.written), (RunState::RolledBack, 0));
+    assert_eq!(fixture.text(".config/bash/devtop.bash"), "export EDITOR=nvim\n");
+}
+
+#[test]
+fn retrying_a_rollback_removes_directories_that_were_still_in_use() {
+    let fixture = Fixture::new();
+    let before = fixture.tree();
+    let ws = fixture.open();
+    let steps = [FileStep::file("a", "new/a", b"a", 0o644), FileStep::file("b", "new/b", b"b", 0o644)];
+    let run = apply(&ws, &steps, &mut |_| {}).unwrap().run.unwrap();
+    fixture.put("new/b", "edited", 0o644);
+    assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RollbackIncomplete);
+    fs::remove_file(fixture.home().join("new/b")).unwrap();
+    assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().state, RunState::RolledBack);
+    assert_eq!(fixture.tree(), before);
+}
+
+#[test]
+fn a_directory_created_by_someone_else_is_kept() {
+    let fixture = Fixture::new();
+    let ws = fixture.open();
+    let outcome = apply(&ws, &steps(), &mut |event| {
+        if *event == Event::Started("env".into()) {
+            fs::create_dir(fixture.home().join(".config")).unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!(outcome.state, RunState::Partial);
+    assert_eq!(ws.rollback(&outcome.run.unwrap(), &mut |_| {}).unwrap().state, RunState::RolledBack);
+    assert!(fixture.home().join(".config").is_dir());
+}
+
+#[test]
+fn a_run_belongs_to_its_root() {
+    let fixture = Fixture::new();
+    let run = apply(&fixture.open(), &steps(), &mut |_| {}).unwrap().run.unwrap();
+    let other = fixture.base.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("tool.conf"), "managed\n").unwrap();
+    fs::set_permissions(other.join("tool.conf"), fs::Permissions::from_mode(0o644)).unwrap();
+    let ws = Workspace::open(&other, &fixture.base.join("state")).unwrap();
+    assert_eq!(ws.rollback(&run, &mut |_| {}).map(|o| o.state).unwrap_err().code, "wrong-root");
+    assert_eq!(ws.resume(&run, &Cancel::default(), &mut |_| {}).unwrap_err().code, "wrong-root");
+    assert_eq!(fs::read(other.join("tool.conf")).unwrap(), b"managed\n");
+}
+
+#[test]
+fn an_interrupted_run_blocks_every_other_operation() {
+    let fixture = Fixture::new();
+    let ws = fixture.open();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let older = apply_with(&ws, &steps(), &cancel, &mut |_| {}).unwrap().run.unwrap();
+    assert!(crash(&fixture, "apply", 5));
+    let before = fixture.tree();
+    assert_eq!(ws.resume(&older, &Cancel::default(), &mut |_| {}).map(|o| o.state).unwrap_err().code, "unfinished-run");
+    assert_eq!(ws.rollback(&older, &mut |_| {}).map(|o| o.state).unwrap_err().code, "unfinished-run");
+    assert_eq!(fixture.tree(), before);
+}
+
+/// "Newer" must not depend on the clock, which can go backwards.
+#[test]
+fn execution_order_survives_a_clock_going_back() {
+    let fixture = Fixture::new();
+    let ws = fixture.open();
+    fs::create_dir(fixture.base.join("state/runs/run-9000000000000-1-0")).unwrap();
+    let run = apply(&ws, &steps(), &mut |_| {}).unwrap().run.unwrap();
+    assert!(run.as_str() > "run-9000000000000-1-0", "{run}");
 }
