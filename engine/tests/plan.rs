@@ -320,6 +320,39 @@ fn debian_epoch_revision_prerelease_comparisons_and_fail_closed() {
 }
 
 #[test]
+fn versions_without_a_leading_digit_never_satisfy_a_constraint() {
+    for version in ["unknown", "v20.1.0", "1:unknown", "~20.0", ".20"] {
+        for constraint in [">= 20.0", "= 20.0"] {
+            let catalog = custom_catalog(
+                &["node"],
+                vec![ComponentDef::tool("node", &[]).with_min_version(constraint)],
+            );
+            let inv = inventory_with(vec![status(
+                "node",
+                Probe::Present(ToolInfo {
+                    version: Some(version.to_string()),
+                    source: "dpkg:node".to_string(),
+                }),
+            )]);
+            let plan = catalog.plan("test", &inv).unwrap();
+            let node = step(&plan, "node");
+            assert_eq!(node.status, StepStatus::Pending, "{version} vs {constraint}");
+            assert!(!node.ready);
+            assert_eq!(plan.status, PlanStatus::Pending);
+        }
+    }
+
+    for constraint in ["unknown", ">= unknown", "= v20", ">= 1:unknown"] {
+        let catalog = custom_catalog(
+            &["node"],
+            vec![ComponentDef::tool("node", &[]).with_min_version(constraint)],
+        );
+        let error = catalog.plan("test", &inventory_with(vec![])).unwrap_err();
+        assert_eq!(error.code, "invalid-constraint", "{constraint}");
+    }
+}
+
+#[test]
 fn resolved_pins_and_acceptance_plan_in_dependency_order() {
     let catalog = custom_catalog(
         &["npm"],

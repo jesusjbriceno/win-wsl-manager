@@ -258,7 +258,8 @@ impl DebianVersion {
             }
             None => (rest, ""),
         };
-        if upstream.is_empty() || !valid_chars(upstream, true) || !valid_chars(revision, false) {
+        // Text such as "unknown" would otherwise sort above every numeric version.
+        if !upstream.starts_with(|c: char| c.is_ascii_digit()) || !valid_chars(upstream, true) || !valid_chars(revision, false) {
             return Err(bad());
         }
         Ok(Self { epoch, upstream: upstream.to_string(), revision: revision.to_string() })
