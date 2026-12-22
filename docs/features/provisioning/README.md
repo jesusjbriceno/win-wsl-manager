@@ -48,6 +48,7 @@ status: draft
 | [`traceability.md`](traceability.md) | Single bilingual matrix: §§0–17 + normative scope → proposed recipe → output/file → acceptance test → manual state / actual repo / validation |
 | [`architecture.md`](architecture.md) | Proposed Rust boundaries, state machine, failure/recovery, trust/authorization, acceptance gates (grounded in manual §§15–17, not code) |
 | [`gaps-and-decisions.md`](gaps-and-decisions.md) | Actual-vs-proposed gaps, contradictions, safe resolution, open decisions, staged first vertical slice |
+| [`durable-core.md`](durable-core.md) | Implemented G2 library: flow, guarantees and limits |
 | [`verification.md`](verification.md) | Reproducible checks, read ranges, limitations, S1–S3 coverage |
 
 ## Español
@@ -82,4 +83,5 @@ status: draft
 | [`traceability.md`](traceability.md) | Matriz bilingüe única: §§0–17 + alcance normativo → receta propuesta → salida/archivo → prueba de aceptación → estado manual / repo actual / validación |
 | [`architecture.md`](architecture.md) | Límites Rust propuestos, máquina de estados, fallo/recuperación, confianza/autorización, puertas de aceptación (basado en el manual §§15–17, no en código) |
 | [`gaps-and-decisions.md`](gaps-and-decisions.md) | Diferencias real-vs-propuesto, contradicciones, resolución segura, decisiones abiertas, primer corte vertical por etapas |
+| [`durable-core.md`](durable-core.md#núcleo-durable-g2) | Biblioteca G2 implementada: flujo, garantías y límites |
 | [`verification.md`](verification.md) | Comprobaciones reproducibles, rangos leídos, limitaciones, cobertura de S1–S3 |

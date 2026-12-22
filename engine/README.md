@@ -1,6 +1,6 @@
 # Provisioning engine core — read-only inventory and dry-run profile planner
 
-A standalone, dependency-free Rust crate that inspects a Windows host through WSL interop, reports installed development tools from safe OS metadata, and resolves built-in profiles into a read-only differential dry-run plan. It never installs, writes, elevates, starts a stopped distro, loads configs, reads secrets, executes discovered tools, or executes plan steps.
+A standalone, dependency-free Rust crate that inspects a Windows host through WSL interop, reports installed development tools from safe OS metadata, and resolves built-in profiles into a read-only differential dry-run plan. A separate library module ([durable core](../docs/features/provisioning/durable-core.md)) applies recoverable file changes; no command uses it yet. The commands never install, write, elevate, start a stopped distro, load configs, read secrets, execute discovered tools, or execute plan steps.
 
 ## Quick path
 
@@ -45,11 +45,11 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 | Resolution | Strict profile/component IDs (lowercase ASCII, digits, hyphen), deterministic dependency closure, dedup, dependency-first order, and rejection of cycles, missing dependencies, and unrecognized/hostile input before probing. |
 | Differential plan | Presence is `present`, `absent`, `unknown`, or `not-probed`; status is `present-compatible`, `planned`, `pending`, `conflict`, `unsupported`, or `blocked`. Unknown never becomes absent; absent components with unresolved pins or missing acceptance evidence stay `pending`; version constraints are enforced when a catalog supplies evidenced constraints (missing version evidence stays `pending`); WSL1 is a `conflict`; unready dependencies mark descendants `blocked`. |
 | Output safety | Plan JSON is deterministic, read-only (`mode: "dry-run"`, `readOnly: true`), escapes inventory metadata, contains no executable commands/argv, writes nothing, and reads no secrets. |
-| Tests | 33 tests: 16 existing inventory/parser/CLI tests plus 17 public planner/CLI tests covering profile order/dedup, cycle/missing-dependency rejection, hostile input, differential presence, version constraints, resolved-pin planning, blocked descendants, unsupported modules, WSL1 handling, JSON escaping, bilingual help, and unchanged `detect` CLI. |
+| Tests | 58 tests: 25 for the durable core, 16 existing inventory/parser/CLI tests and 17 public planner/CLI tests covering profile order/dedup, cycle/missing-dependency rejection, hostile input, differential presence, version constraints, resolved-pin planning, blocked descendants, unsupported modules, WSL1 handling, JSON escaping, bilingual help, and unchanged `detect` CLI. |
 
 ### Safety and limits
 
-- The crate is read-only and deliberately narrow: no installs, mutations, elevation, manual examples, config loading, credential access, arbitrary binary discovery, or executing plan steps.
+- The commands are read-only and deliberately narrow: no installs, mutations, elevation, manual examples, config loading, credential access, arbitrary binary discovery, or executing plan steps.
 - Windows interop assumes the fixed system drive path `/mnt/c`. Other mount layouts are reported as `Unknown`, not guessed.
 - Per-user installations (NVM, `~/.dotnet`, `~/.local/bin`, custom `/opt`) and non-Debian package databases are not inspected. Tools found only there stay `Unknown` when package metadata is unavailable, or `Absent` only when the inspected trusted sources succeeded and confirmed absence.
 - Built-in recipes carry no invented release pins, hashes, or acceptance evidence; absent components therefore stay `pending` until a catalog provides resolved pins and acceptance evidence. Built-in tool components declare no tool version minima because the repository has no accepted version evidence; the resolver enforces constraints when supplied (tested) and enforces the evidenced WSL2 requirement.
@@ -68,7 +68,7 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 
 ## Next step
 
-This is the G1 dry-run planner slice only. Durable backup/journal/lock/progress, authorization, mutation/installers, and mutation acceptance remain separate gates and are intentionally out of scope here.
+Connect the planner to the durable core (G2) and provision WSL2 and the distro (G3). Installers and their acceptance remain separate gates.
 
 ---
 
@@ -76,7 +76,7 @@ This is the G1 dry-run planner slice only. Durable backup/journal/lock/progress,
 
 # Núcleo del motor de aprovisionamiento — inventario de solo lectura y planificador dry-run
 
-Crate Rust independiente y sin dependencias que inspecciona un host Windows mediante la interoperabilidad de WSL, informa las herramientas de desarrollo instaladas a partir de metadatos seguros del sistema operativo y resuelve perfiles integrados en un plan dry-run diferencial de solo lectura. Nunca instala, escribe, eleva privilegios, arranca distros detenidas, carga configuraciones, lee secretos, ejecuta herramientas detectadas ni ejecuta pasos del plan.
+Crate Rust independiente y sin dependencias que inspecciona un host Windows mediante la interoperabilidad de WSL, informa las herramientas de desarrollo instaladas a partir de metadatos seguros del sistema operativo y resuelve perfiles integrados en un plan dry-run diferencial de solo lectura. Un módulo de biblioteca aparte ([núcleo durable](../docs/features/provisioning/durable-core.md#núcleo-durable-g2)) aplica cambios de archivos recuperables; ningún comando lo usa todavía. Los comandos nunca instalan, escriben, elevan privilegios, arrancan distros detenidas, cargan configuraciones, leen secretos, ejecutan herramientas detectadas ni ejecutan pasos del plan.
 
 ### Ruta rápida
 
@@ -121,11 +121,11 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 | Resolución | IDs estrictos de perfil/componente (ASCII minúscula, dígitos, guion), cierre de dependencias determinista, deduplicación, orden con dependencias primero y rechazo de ciclos, dependencias ausentes y entrada no reconocida/hostil antes de sondear. |
 | Plan diferencial | La presencia es `present`, `absent`, `unknown` o `not-probed`; el estado es `present-compatible`, `planned`, `pending`, `conflict`, `unsupported` o `blocked`. Lo desconocido nunca se convierte en ausente; los componentes ausentes con pins sin resolver o sin evidencia de aceptación quedan `pending`; las restricciones de versión se aplican cuando el catálogo aporta restricciones evidenciadas (sin versión evidenciada queda `pending`); WSL1 es `conflict`; dependencias no listas marcan descendientes como `blocked`. |
 | Seguridad de salida | El JSON del plan es determinista, de solo lectura (`mode: "dry-run"`, `readOnly: true`), escapa metadatos del inventario, no contiene comandos/argv ejecutables, no escribe nada y no lee secretos. |
-| Pruebas | 33 pruebas: 16 existentes de inventario/parsers/CLI más 17 públicas de planificador/CLI que cubren orden/deduplicación de perfiles, rechazo de ciclos/dependencias ausentes, entrada hostil, presencia diferencial, restricciones de versión, plan con pins resueltos, descendientes bloqueados, módulos no soportados, WSL1, escape JSON, ayuda bilingüe y CLI `detect` sin cambios. |
+| Pruebas | 58 pruebas: 25 del núcleo durable, 16 existentes de inventario/parsers/CLI y 17 públicas de planificador/CLI que cubren orden/deduplicación de perfiles, rechazo de ciclos/dependencias ausentes, entrada hostil, presencia diferencial, restricciones de versión, plan con pins resueltos, descendientes bloqueados, módulos no soportados, WSL1, escape JSON, ayuda bilingüe y CLI `detect` sin cambios. |
 
 ### Seguridad y límites
 
-- El crate es de solo lectura y deliberadamente acotado: sin instalaciones, mutaciones, elevación, ejemplos manuales, carga de configuraciones, acceso a credenciales, descubrimiento de binarios arbitrarios ni ejecución de pasos del plan.
+- Los comandos son de solo lectura y deliberadamente acotados: sin instalaciones, mutaciones, elevación, ejemplos manuales, carga de configuraciones, acceso a credenciales, descubrimiento de binarios arbitrarios ni ejecución de pasos del plan.
 - La interoperabilidad Windows asume la ruta fija `/mnt/c`. Otras distribuciones de montajes se reportan como `Unknown`, sin adivinar.
 - No se inspeccionan instalaciones por usuario (NVM, `~/.dotnet`, `~/.local/bin`, `/opt` personalizado) ni bases de paquetes que no sean Debian. Las herramientas presentes solo allí quedan como `Unknown` cuando faltan metadatos de paquetes, o como `Absent` solo cuando las fuentes confiables inspeccionadas tuvieron éxito y confirmaron la ausencia.
 - Las recetas integradas no llevan pins, hashes ni evidencia de aceptación inventados; por eso los componentes ausentes quedan `pending` hasta que un catálogo aporte pins resueltos y evidencia de aceptación. Las herramientas integradas no declaran versiones mínimas porque el repositorio no tiene evidencia de versiones aceptadas; el resolutor aplica restricciones cuando se aportan (probado) y aplica el requisito evidenciado de WSL2.
@@ -144,4 +144,4 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 
 ### Siguiente paso
 
-Este es solo el corte G1 del planificador dry-run. El núcleo durable (backup/journal/lock/progreso), la autorización, la mutación/instaladores y la aceptación de mutaciones siguen siendo puertas separadas y quedan fuera de alcance a propósito.
+Conectar el planificador con el núcleo durable (G2) y aprovisionar WSL2 y la distro (G3). Los instaladores y su aceptación siguen siendo puertas separadas.
