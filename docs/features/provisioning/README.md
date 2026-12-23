@@ -49,6 +49,7 @@ status: draft
 | [`architecture.md`](architecture.md) | Proposed Rust boundaries, state machine, failure/recovery, trust/authorization, acceptance gates (grounded in manual §§15–17, not code) |
 | [`gaps-and-decisions.md`](gaps-and-decisions.md) | Actual-vs-proposed gaps, contradictions, safe resolution, open decisions, staged first vertical slice |
 | [`durable-core.md`](durable-core.md) | Implemented G2 library: flow, guarantees and limits |
+| [`wsl-provisioning.md`](wsl-provisioning.md) | G3 preview: steps for WSL2 and a new distro, and how Windows steps will be recorded |
 | [`verification.md`](verification.md) | Reproducible checks, read ranges, limitations, S1–S3 coverage |
 
 ## Español
@@ -84,4 +85,5 @@ status: draft
 | [`architecture.md`](architecture.md) | Límites Rust propuestos, máquina de estados, fallo/recuperación, confianza/autorización, puertas de aceptación (basado en el manual §§15–17, no en código) |
 | [`gaps-and-decisions.md`](gaps-and-decisions.md) | Diferencias real-vs-propuesto, contradicciones, resolución segura, decisiones abiertas, primer corte vertical por etapas |
 | [`durable-core.md`](durable-core.md#núcleo-durable-g2) | Biblioteca G2 implementada: flujo, garantías y límites |
+| [`wsl-provisioning.md`](wsl-provisioning.md#wsl2-y-distro-g3) | Vista previa de G3: pasos para WSL2 y una distro nueva, y cómo se registrarán los pasos de Windows |
 | [`verification.md`](verification.md) | Comprobaciones reproducibles, rangos leídos, limitaciones, cobertura de S1–S3 |

@@ -48,7 +48,7 @@ Actual: an uncommitted single-crate Rust demo (`win-wsl-manager-demo`) serves em
 | D4 | Catalog/profile format | JSON schema v1 from §15.4 as files under `profiles/`/`catalog/` vs compiled constants; versioning/signing strategy |
 | D5 | Elevation mechanism | Windows UAC helper/process API design; Linux sudo interactive flow without password capture |
 | D6 | Credential storage | Which OS credential store/provider and Git helper integration; redaction scope and test vectors |
-| D7 | Lock/journal location | Exact Known Folders/XDG resolution and whether resolved locks are shareable templates or local-only state |
+| D7 | Lock/journal location | Exact Known Folders/XDG resolution and whether resolved locks are shareable templates or local-only state. Windows steps get their own journal on the Windows side ([G3](wsl-provisioning.md)) |
 | D8 | §14 first module | Which of SQL/HTTP/Docker/Kubernetes/languages is first; whether demo `containers` option stays visible as pending |
 | D9 | `docs/11` reconciliation | Owner decides whether to update Spanish summary/order and add links from repo README (outside allowed surface) |
 | D10 | Acceptance environment | Windows 11 VM availability, existing-machine test data, redacted evidence storage/location |
@@ -98,7 +98,7 @@ Actual: demo Rust de un solo crate sin commit (`win-wsl-manager-demo`) que sirve
 | D4 | Formato de catálogo/perfiles | JSON schema v1 de §15.4 como archivos en `profiles/`/`catalog/` vs constantes compiladas; estrategia de versionado/firma |
 | D5 | Mecanismo de elevación | Diseño de helper UAC/API de procesos en Windows; flujo sudo interactivo en Linux sin capturar contraseña |
 | D6 | Almacén de credenciales | Proveedor del almacén del SO y helper de Git; alcance de redacción y vectores de prueba |
-| D7 | Ubicación de lock/journal | Resolución exacta Known Folders/XDG y si locks resueltos son plantillas compartibles o estado solo local |
+| D7 | Ubicación de lock/journal | Resolución exacta Known Folders/XDG y si locks resueltos son plantillas compartibles o estado solo local. Los pasos de Windows tienen su propio registro en Windows ([G3](wsl-provisioning.md#wsl2-y-distro-g3)) |
 | D8 | Primer módulo §14 | Cuál de SQL/HTTP/Docker/Kubernetes/lenguajes va primero; si la opción demo `containers` sigue visible como pendiente |
 | D9 | Reconciliación de `docs/11` | El propietario decide si actualiza resumen/orden en español y añade enlaces desde README (fuera de la superficie permitida) |
 | D10 | Entorno de aceptación | Disponibilidad de VM Windows 11, datos de prueba en equipo existente, ubicación de evidencia redactada |

@@ -970,7 +970,7 @@ fn find_all(data: &[u8], needle: &[u8]) -> Vec<usize> {
 
 /// Inserts the block at the end, or updates it in place. The start marker stores a hash of the
 /// body, so a block edited by hand is reported instead of overwritten.
-fn merge_block(data: &[u8], id: &str, body: &str) -> Result<Vec<u8>> {
+pub(crate) fn merge_block(data: &[u8], id: &str, body: &str) -> Result<Vec<u8>> {
     let mut body = body.to_string();
     if !body.is_empty() && !body.ends_with('\n') {
         body.push('\n');

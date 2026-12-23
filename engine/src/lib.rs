@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod plan;
+pub mod provision;
 pub mod store;
 
 use std::collections::BTreeMap;

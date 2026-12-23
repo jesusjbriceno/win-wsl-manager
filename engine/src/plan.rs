@@ -11,7 +11,7 @@ pub struct PlanError {
 }
 
 impl PlanError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self { code: code.to_string(), message: message.into() }
     }
 }
@@ -205,7 +205,7 @@ impl Plan {
     }
 }
 
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     let mut out = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -219,7 +219,7 @@ fn quote(value: &str) -> String {
     out
 }
 
-fn quote_list(values: &[String]) -> String {
+pub(crate) fn quote_list(values: &[String]) -> String {
     format!("[{}]", values.iter().map(|v| quote(v)).collect::<Vec<_>>().join(","))
 }
 

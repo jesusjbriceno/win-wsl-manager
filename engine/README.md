@@ -23,7 +23,13 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
    cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --help
    ```
 
-4. Run the focused public tests and fixtures:
+4. Preview the steps for WSL2 and a new distro, without running any ([details](../docs/features/provisioning/wsl-provisioning.md)):
+
+   ```bash
+   cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --profile wsl-base --new-distro wwm-lab
+   ```
+
+5. Run the focused public tests and fixtures:
 
    ```bash
    cargo test --offline --manifest-path engine/Cargo.toml
@@ -40,12 +46,12 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 | Running distro | `WSL_DISTRO_NAME` identifies the current distro; its WSL version is matched against the verbose list. |
 | Tools | Fixed catalog matched against Debian/Ubuntu `/var/lib/dpkg/status` metadata and fixed executables under `/usr/bin`, `/bin`, `/usr/local/bin`. Only metadata/path presence is read; discovered binaries are never executed. |
 | Bounded probes | Fixed argv and fixed trusted paths, 5 s WSL / 10 s PowerShell timeouts, 64 KiB command output cap, 16 MiB metadata read cap, process killed on timeout, no shell concatenation. |
-| CLI | Existing `win-wsl-manager-engine` CLI is unchanged: `detect` prints JSON; `--help`/`-h` prints bilingual usage; invalid arguments exit `2` with usage on stderr. `wwm-plan --profile <name>` prints dry-run JSON; `wwm-plan --help` prints bilingual usage; invalid arguments, unknown profiles, and hostile profile text exit `2` with usage on stderr before any probe. `Cargo default-run` remains `win-wsl-manager-engine`. |
+| CLI | Existing `win-wsl-manager-engine` CLI is unchanged: `detect` prints JSON; `--help`/`-h` prints bilingual usage; invalid arguments exit `2` with usage on stderr. `wwm-plan --profile <name>` prints dry-run JSON; adding `--new-distro <distro>` prints the G3 steps instead; `wwm-plan --help` prints bilingual usage; invalid arguments, unknown profiles, and hostile profile text exit `2` with usage on stderr before any probe. `Cargo default-run` remains `win-wsl-manager-engine`. |
 | Profiles | Built-in `wsl-base`, `cli`, and `devtop`; `cli` extends `wsl-base`, `devtop` extends `cli`. Includes base tools, CLI tools, language probes, and explicit unsupported `devtop` terminal/editor modules (`nerd-font`, `ghostty`, `gentle-shell-gpui`, `opencode`, `nvim-portable`, `nvim-devtop`). |
 | Resolution | Strict profile/component IDs (lowercase ASCII, digits, hyphen), deterministic dependency closure, dedup, dependency-first order, and rejection of cycles, missing dependencies, and unrecognized/hostile input before probing. |
 | Differential plan | Presence is `present`, `absent`, `unknown`, or `not-probed`; status is `present-compatible`, `planned`, `pending`, `conflict`, `unsupported`, or `blocked`. Unknown never becomes absent; absent components with unresolved pins or missing acceptance evidence stay `pending`; version constraints are enforced when a catalog supplies evidenced constraints (missing version evidence stays `pending`); WSL1 is a `conflict`; unready dependencies mark descendants `blocked`. |
-| Output safety | Plan JSON is deterministic, read-only (`mode: "dry-run"`, `readOnly: true`), escapes inventory metadata, contains no executable commands/argv, writes nothing, and reads no secrets. |
-| Tests | 88 tests: 55 for the durable core, 16 existing inventory/parser/CLI tests and 17 public planner/CLI tests covering profile order/dedup, cycle/missing-dependency rejection, hostile input, differential presence, version constraints, resolved-pin planning, blocked descendants, unsupported modules, WSL1 handling, JSON escaping, bilingual help, and unchanged `detect` CLI. |
+| Output safety | Profile plan JSON is deterministic, read-only (`mode: "dry-run"`, `readOnly: true`), escapes inventory metadata, contains no executable commands/argv, writes nothing, and reads no secrets. The `--new-distro` JSON does show the exact commands, but nothing can run them (`executable: false`). |
+| Tests | 102 tests: 55 for the durable core, 13 for the G3 preview, 16 existing inventory/parser/CLI tests and 18 public planner/CLI tests covering profile order/dedup, cycle/missing-dependency rejection, hostile input, differential presence, version constraints, resolved-pin planning, blocked descendants, unsupported modules, WSL1 handling, JSON escaping, bilingual help, and unchanged `detect` CLI. |
 
 ### Safety and limits
 
@@ -54,7 +60,7 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 - Per-user installations (NVM, `~/.dotnet`, `~/.local/bin`, custom `/opt`) and non-Debian package databases are not inspected. Tools found only there stay `Unknown` when package metadata is unavailable, or `Absent` only when the inspected trusted sources succeeded and confirmed absence.
 - Built-in recipes carry no invented release pins, hashes, or acceptance evidence; absent components therefore stay `pending` until a catalog provides resolved pins and acceptance evidence. Built-in tool components declare no tool version minima because the repository has no accepted version evidence; the resolver enforces constraints when supplied (tested) and enforces the evidenced WSL2 requirement.
 - `devtop` lists representative unsupported terminal/editor modules honestly instead of claiming them installable. Optional profiles/modules from §1.2/§14 are not auto-included.
-- The inventory and plan intentionally emit no usernames, home paths, environment dumps, configs, secrets, or commands. Tool versions come only from package metadata, not by running each tool.
+- The inventory and profile plan intentionally emit no usernames, home paths, environment dumps, configs, secrets, or commands. Tool versions come only from package metadata, not by running each tool.
 - Tool status and plan states are detection aids, not acceptance proof; verification still requires the recipe acceptance flow.
 
 ## Checklist
@@ -68,7 +74,7 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 
 ## Next step
 
-Connect the planner to the durable core (G2) and provision WSL2 and the distro (G3). Installers and their acceptance remain separate gates.
+Build the host journal and the executor for G3, then try them on a new, disposable distro. Installers and their acceptance remain separate gates.
 
 ---
 
@@ -99,7 +105,13 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
    cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --help
    ```
 
-4. Ejecuta las pruebas públicas enfocadas y los fixtures:
+4. Muestra los pasos para WSL2 y una distro nueva, sin ejecutar ninguno ([detalles](../docs/features/provisioning/wsl-provisioning.md#wsl2-y-distro-g3)):
+
+   ```bash
+   cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --profile wsl-base --new-distro wwm-lab
+   ```
+
+5. Ejecuta las pruebas públicas enfocadas y los fixtures:
 
    ```bash
    cargo test --offline --manifest-path engine/Cargo.toml
@@ -116,12 +128,12 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 | Distro en ejecución | `WSL_DISTRO_NAME` identifica la distro actual; su versión WSL se empareja con la lista verbose. |
 | Herramientas | Catálogo fijo contrastado con metadatos de `/var/lib/dpkg/status` en Debian/Ubuntu y ejecutables fijos en `/usr/bin`, `/bin`, `/usr/local/bin`. Solo se leen metadatos/presencia de rutas; nunca se ejecutan binarios detectados. |
 | Sondas acotadas | argv fijo y rutas fijas confiables, tiempos máximos de 5 s para WSL / 10 s para PowerShell, límite de 64 KiB de salida de comando, límite de 16 MiB de lectura de metadatos, proceso terminado al agotar tiempo y sin concatenación de shell. |
-| CLI | La CLI existente `win-wsl-manager-engine` no cambia: `detect` imprime JSON; `--help`/`-h` muestra ayuda bilingüe; argumentos inválidos salen con código `2` y la ayuda por stderr. `wwm-plan --profile <nombre>` imprime JSON dry-run; `wwm-plan --help` muestra ayuda bilingüe; argumentos inválidos, perfiles desconocidos y texto hostil salen con código `2` y la ayuda por stderr antes de sondear. `default-run` de Cargo sigue siendo `win-wsl-manager-engine`. |
+| CLI | La CLI existente `win-wsl-manager-engine` no cambia: `detect` imprime JSON; `--help`/`-h` muestra ayuda bilingüe; argumentos inválidos salen con código `2` y la ayuda por stderr. `wwm-plan --profile <nombre>` imprime JSON dry-run; si se añade `--new-distro <distro>`, imprime en su lugar los pasos de G3; `wwm-plan --help` muestra ayuda bilingüe; argumentos inválidos, perfiles desconocidos y texto hostil salen con código `2` y la ayuda por stderr antes de sondear. `default-run` de Cargo sigue siendo `win-wsl-manager-engine`. |
 | Perfiles | Integrados `wsl-base`, `cli` y `devtop`; `cli` extiende `wsl-base` y `devtop` extiende `cli`. Incluye herramientas base, herramientas CLI, sondas de lenguajes y módulos explícitos no soportados de terminal/editor en `devtop` (`nerd-font`, `ghostty`, `gentle-shell-gpui`, `opencode`, `nvim-portable`, `nvim-devtop`). |
 | Resolución | IDs estrictos de perfil/componente (ASCII minúscula, dígitos, guion), cierre de dependencias determinista, deduplicación, orden con dependencias primero y rechazo de ciclos, dependencias ausentes y entrada no reconocida/hostil antes de sondear. |
 | Plan diferencial | La presencia es `present`, `absent`, `unknown` o `not-probed`; el estado es `present-compatible`, `planned`, `pending`, `conflict`, `unsupported` o `blocked`. Lo desconocido nunca se convierte en ausente; los componentes ausentes con pins sin resolver o sin evidencia de aceptación quedan `pending`; las restricciones de versión se aplican cuando el catálogo aporta restricciones evidenciadas (sin versión evidenciada queda `pending`); WSL1 es `conflict`; dependencias no listas marcan descendientes como `blocked`. |
-| Seguridad de salida | El JSON del plan es determinista, de solo lectura (`mode: "dry-run"`, `readOnly: true`), escapa metadatos del inventario, no contiene comandos/argv ejecutables, no escribe nada y no lee secretos. |
-| Pruebas | 88 pruebas: 55 del núcleo durable, 16 existentes de inventario/parsers/CLI y 17 públicas de planificador/CLI que cubren orden/deduplicación de perfiles, rechazo de ciclos/dependencias ausentes, entrada hostil, presencia diferencial, restricciones de versión, plan con pins resueltos, descendientes bloqueados, módulos no soportados, WSL1, escape JSON, ayuda bilingüe y CLI `detect` sin cambios. |
+| Seguridad de salida | El JSON del plan de perfil es determinista, de solo lectura (`mode: "dry-run"`, `readOnly: true`), escapa metadatos del inventario, no contiene comandos/argv ejecutables, no escribe nada y no lee secretos. El JSON de `--new-distro` sí muestra los comandos exactos, pero nada puede ejecutarlos (`executable: false`). |
+| Pruebas | 102 pruebas: 55 del núcleo durable, 13 de la vista previa de G3, 16 existentes de inventario/parsers/CLI y 18 públicas de planificador/CLI que cubren orden/deduplicación de perfiles, rechazo de ciclos/dependencias ausentes, entrada hostil, presencia diferencial, restricciones de versión, plan con pins resueltos, descendientes bloqueados, módulos no soportados, WSL1, escape JSON, ayuda bilingüe y CLI `detect` sin cambios. |
 
 ### Seguridad y límites
 
@@ -130,7 +142,7 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 - No se inspeccionan instalaciones por usuario (NVM, `~/.dotnet`, `~/.local/bin`, `/opt` personalizado) ni bases de paquetes que no sean Debian. Las herramientas presentes solo allí quedan como `Unknown` cuando faltan metadatos de paquetes, o como `Absent` solo cuando las fuentes confiables inspeccionadas tuvieron éxito y confirmaron la ausencia.
 - Las recetas integradas no llevan pins, hashes ni evidencia de aceptación inventados; por eso los componentes ausentes quedan `pending` hasta que un catálogo aporte pins resueltos y evidencia de aceptación. Las herramientas integradas no declaran versiones mínimas porque el repositorio no tiene evidencia de versiones aceptadas; el resolutor aplica restricciones cuando se aportan (probado) y aplica el requisito evidenciado de WSL2.
 - `devtop` enumera módulos representativos no soportados de terminal/editor con honestidad en lugar de afirmar que son instalables. Los perfiles/módulos opcionales de §1.2/§14 no se incluyen automáticamente.
-- El inventario y el plan no emiten usuarios, rutas personales, volcados de entorno, configuraciones, secretos ni comandos. Las versiones de herramientas provienen solo de metadatos de paquetes, no de ejecutar cada herramienta.
+- El inventario y el plan de perfil no emiten usuarios, rutas personales, volcados de entorno, configuraciones, secretos ni comandos. Las versiones de herramientas provienen solo de metadatos de paquetes, no de ejecutar cada herramienta.
 - El estado de las herramientas y del plan es una ayuda de detección, no una prueba de aceptación; la verificación sigue requiriendo el flujo de aceptación de la receta.
 
 ### Lista de comprobación
@@ -144,4 +156,4 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 
 ### Siguiente paso
 
-Conectar el planificador con el núcleo durable (G2) y aprovisionar WSL2 y la distro (G3). Los instaladores y su aceptación siguen siendo puertas separadas.
+Construir el registro de Windows y el ejecutor de G3, y después probarlos en una distro nueva y desechable. Los instaladores y su aceptación siguen siendo puertas separadas.

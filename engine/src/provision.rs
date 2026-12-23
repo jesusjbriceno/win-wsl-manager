@@ -1,0 +1,401 @@
+//! Preview of what preparing WSL2 and a new distro (G3) would do. Nothing here runs a step.
+//!
+//! Changes inside the distro are `FileStep`s for the durable core. Windows steps cannot be undone
+//! by restoring bytes, so they belong to a separate host journal, kept on the Windows side.
+
+use std::time::Duration;
+
+use crate::apply::{merge_block, Change, FileStep};
+use crate::plan::{quote, quote_list, Catalog, PlanError};
+use crate::store::sha256_hex;
+use crate::{decode_windows_text, Inventory, Probe, SystemProbe, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT};
+
+/// The only release with reference recipes.
+pub const RELEASE: &str = "Ubuntu-26.04";
+const WSL: &str = r"C:\Windows\System32\wsl.exe";
+/// First Windows build where `wsl --install` exists.
+const MIN_WINDOWS_BUILD: u32 = 19041;
+/// The online list is downloaded.
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Parts of G3 left out of this plan, with the reason.
+const EXCLUDED: [(&str, &str); 2] = [
+    ("wsl-resources", ".wslconfig is shared by every distro and applying it stops them all; it needs its own consent"),
+    ("distro-backup", "a new distro has nothing to back up; the existing ones are not touched"),
+];
+/// What must exist before any plan can be executed.
+const MISSING: [&str; 2] = ["host journal and executor", "delivery of the engine into the new distro"];
+
+/// What the installed WSL can do, beyond the general inventory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFacts {
+    /// `wsl --install` accepts a name, a version and not launching the distro.
+    pub named_install: Probe<bool>,
+    pub release_offered: Probe<bool>,
+}
+
+/// Read-only: asks `wsl.exe` for its help and its online list.
+pub fn probe_host<S: SystemProbe + ?Sized>(system: &S) -> HostFacts {
+    let run = |args: &[&str], timeout| match system.run_bounded(WSL_EXE, args, timeout, MAX_COMMAND_BYTES) {
+        Ok(output) if output.timed_out || output.truncated => Err("incomplete output".to_string()),
+        Ok(output) => Ok((output.exit_code, decode_windows_text(&output.stdout))),
+        Err(error) => Err(error),
+    };
+    // `--help` exits with 255 even when it works, so only its text counts.
+    let named_install = match run(&["--help"], WSL_TIMEOUT) {
+        Ok((_, text)) => install_options(&text),
+        Err(error) => Probe::Unknown(error),
+    };
+    let release_offered = match run(&["--list", "--online"], ONLINE_TIMEOUT) {
+        Ok((Some(0), text)) if !text.trim().is_empty() => {
+            Probe::Present(text.lines().any(|line| line.split_whitespace().next() == Some(RELEASE)))
+        }
+        Ok((code, _)) => Probe::Unknown(format!("no online list (exit code {code:?})")),
+        Err(error) => Probe::Unknown(error),
+    };
+    HostFacts { named_install, release_offered }
+}
+
+/// Option names are not translated. Only the `--install` section counts: others reuse the names.
+fn install_options(help: &str) -> Probe<bool> {
+    let first = |line: &str| line.split_whitespace().next().unwrap_or("").trim_end_matches(',').to_string();
+    let mut lines = help.lines().map(first).skip_while(|word| word != "--install");
+    if lines.next().is_none() {
+        return Probe::Unknown("no --install section in the WSL help".to_string());
+    }
+    let options: Vec<String> = lines.take_while(|word| word != "--manage" && word != "--mount").collect();
+    Probe::Present(["--name", "--no-launch", "--version"].iter().all(|o| options.iter().any(|x| x == o)))
+}
+
+/// What to do with the new distro's `/etc/wsl.conf`, once its content is known.
+#[derive(Clone)]
+pub enum WslConf {
+    /// systemd is already enabled: nothing is written.
+    Keep,
+    Change(FileStep),
+    /// There is a `[boot]` section with another intent: a person decides.
+    Review,
+}
+
+pub fn wsl_conf(current: Option<&str>) -> WslConf {
+    let (mut section, mut boot, mut values) = (String::new(), false, Vec::new());
+    for line in current.unwrap_or_default().lines() {
+        let line = line.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+        if line.starts_with('[') {
+            let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) else { return WslConf::Review };
+            section = name.trim().to_string();
+            boot |= section == "boot";
+        } else if let (true, Some((key, value))) = (section == "boot", line.split_once('=')) {
+            if key.trim() == "systemd" {
+                values.push(value.trim().to_string());
+            }
+        }
+    }
+    if !boot {
+        WslConf::Change(FileStep::block("wsl-conf", "etc/wsl.conf", "wsl-boot", "[boot]\nsystemd=true\n"))
+    } else if !values.is_empty() && values.iter().all(|value| value == "true") {
+        WslConf::Keep
+    } else {
+        WslConf::Review
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+/// A read-only command and what it must show. `command` is empty when no single command applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub command: Vec<String>,
+    pub expect: String,
+}
+
+/// A managed block the durable core would write inside the distro, exactly as it would look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub id: &'static str,
+    pub summary: String,
+    /// Windows program and arguments; empty when the step runs none.
+    pub command: Vec<String>,
+    pub file: Option<FileChange>,
+    pub condition: Option<&'static str>,
+    /// The user types in a visible window.
+    pub interactive: bool,
+    pub needs_admin: bool,
+    pub may_restart_windows: bool,
+    pub verify: Vec<Check>,
+    pub undo: String,
+}
+
+impl Step {
+    fn new(id: &'static str, summary: String, command: Vec<String>, undo: &str) -> Self {
+        Self {
+            id,
+            summary,
+            command,
+            file: None,
+            condition: None,
+            interactive: false,
+            needs_admin: false,
+            may_restart_windows: false,
+            verify: Vec::new(),
+            undo: undo.to_string(),
+        }
+    }
+
+    fn check(mut self, args: &[&str], expect: String) -> Self {
+        self.verify.push(Check { command: wsl(args), expect });
+        self
+    }
+
+    fn recorded_by(&self) -> &'static str {
+        if self.file.is_some() { "durable-core" } else { "host-journal" }
+    }
+
+    fn to_json(&self) -> String {
+        let file = self.file.as_ref().map_or("null".to_string(), |f| {
+            format!("{{\"path\":{},\"text\":{}}}", quote(&f.path), quote(&f.text))
+        });
+        let verify: Vec<_> = self
+            .verify
+            .iter()
+            .map(|c| format!("{{\"command\":{},\"expect\":{}}}", quote_list(&c.command), quote(&c.expect)))
+            .collect();
+        format!(
+            "{{\"id\":{},\"summary\":{},\"recordedBy\":{},\"command\":{},\"file\":{file},\"condition\":{},\"interactive\":{},\"needsAdmin\":{},\"mayRestartWindows\":{},\"verify\":[{}],\"undo\":{}}}",
+            quote(self.id), quote(&self.summary), quote(self.recorded_by()), quote_list(&self.command),
+            self.condition.map_or("null".to_string(), quote), self.interactive, self.needs_admin,
+            self.may_restart_windows, verify.join(","), quote(&self.undo)
+        )
+    }
+}
+
+fn wsl(args: &[&str]) -> Vec<String> {
+    [WSL].iter().chain(args).map(|s| s.to_string()).collect()
+}
+
+/// The exact G3 plan. It has either problems or steps, never both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preparation {
+    pub profile: String,
+    pub distro: String,
+    pub problems: Vec<Problem>,
+    pub steps: Vec<Step>,
+    /// Detection must run again after these steps, before planning the rest.
+    pub replan: bool,
+    /// Components of the profile for later gates. They are not inspected: the distro is new.
+    pub later: Vec<String>,
+}
+
+impl Preparation {
+    fn steps_json(&self) -> String {
+        format!("[{}]", self.steps.iter().map(Step::to_json).collect::<Vec<_>>().join(","))
+    }
+
+    /// Changes whenever anything shown to the user changes, so consent can be tied to it.
+    pub fn plan_id(&self) -> String {
+        let fields = [quote(&self.profile), quote(&self.distro), self.steps_json(), self.replan.to_string()];
+        sha256_hex(fields.join("\n").as_bytes())
+    }
+
+    pub fn to_json(&self) -> String {
+        let problems: Vec<_> = self
+            .problems
+            .iter()
+            .map(|p| format!("{{\"code\":{},\"detail\":{}}}", quote(p.code), quote(&p.detail)))
+            .collect();
+        let excluded: Vec<_> =
+            EXCLUDED.iter().map(|(id, why)| format!("{{\"id\":{},\"reason\":{}}}", quote(id), quote(why))).collect();
+        format!(
+            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":false,\"missing\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{},\"problems\":[{}],\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
+            quote_list(&MISSING.map(String::from)), quote(&self.profile), quote(&self.distro), quote(RELEASE),
+            quote(if self.problems.is_empty() { "ready" } else { "blocked" }), quote(&self.plan_id()),
+            problems.join(","), self.steps_json(), self.replan, excluded.join(","), quote_list(&self.later)
+        )
+    }
+}
+
+/// Names are passed as one argument, but options and path-like names are refused anyway.
+pub fn valid_distro_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Plans a new distro called `name`. An existing one is never a target.
+pub fn prepare(
+    catalog: &Catalog,
+    profile: &str,
+    inventory: &Inventory,
+    facts: &HostFacts,
+    name: &str,
+) -> Result<Preparation, PlanError> {
+    if !valid_distro_name(name) {
+        return Err(PlanError::new("invalid-distro-name", "use letters, digits, '.', '_' or '-', up to 64"));
+    }
+    let mut later = catalog.resolve_order(profile)?;
+    if !later.iter().any(|id| id == "wsl2") {
+        return Err(PlanError::new("profile-without-wsl", "the profile does not need WSL2"));
+    }
+    later.retain(|id| id != "wsl2");
+
+    let mut out = Preparation {
+        profile: profile.to_string(),
+        distro: name.to_string(),
+        problems: Vec::new(),
+        steps: Vec::new(),
+        replan: false,
+        later,
+    };
+    match plan_steps(inventory, facts, name) {
+        Ok((steps, replan)) => (out.steps, out.replan) = (steps, replan),
+        Err(problems) => out.problems = problems,
+    }
+    Ok(out)
+}
+
+fn plan_steps(inventory: &Inventory, facts: &HostFacts, name: &str) -> Result<(Vec<Step>, bool), Vec<Problem>> {
+    let problem = |code, detail: &str| Problem { code, detail: detail.to_string() };
+    let info = match &inventory.wsl {
+        Probe::Present(info) => info,
+        Probe::Unknown(reason) => return Err(vec![problem("wsl-unknown", reason)]),
+        Probe::Absent => {
+            let build = match &inventory.windows_host {
+                Probe::Present(host) => host.build.split('.').next().and_then(|b| b.parse::<u32>().ok()),
+                _ => None,
+            };
+            return match build {
+                None => Err(vec![problem("windows-unknown", "the Windows build could not be read")]),
+                Some(build) if build < MIN_WINDOWS_BUILD => {
+                    Err(vec![problem("windows-too-old", "WSL needs Windows build 19041 or later")])
+                }
+                Some(_) => Ok((vec![install_platform()], true)),
+            };
+        }
+    };
+
+    let mut problems = Vec::new();
+    let mut default = None;
+    match &info.distros {
+        // The running distro must be in the list; otherwise the list cannot rule out a name clash.
+        Probe::Present(list)
+            if !list.is_empty()
+                && !matches!(&inventory.running_distro, Probe::Present(running)
+                    if !list.iter().any(|d| d.name.eq_ignore_ascii_case(&running.name))) =>
+        {
+            if list.iter().any(|d| d.name.eq_ignore_ascii_case(name)) {
+                problems.push(problem("distro-exists", "that name is already in use; existing distros are never changed"));
+            }
+            default = list.iter().find(|d| d.is_default).map(|d| d.name.clone());
+        }
+        _ => problems.push(problem("distro-list-unknown", "the installed distros could not be listed reliably")),
+    }
+    // Without WSL2 already working, installing a distro could ask for administrator rights.
+    if !matches!(&inventory.running_distro, Probe::Present(d) if d.wsl_version == Probe::Present(WslVersion::V2)) {
+        problems.push(problem("wsl2-unproven", "the current distro does not show that WSL2 works on this computer"));
+    }
+    match &facts.named_install {
+        Probe::Present(true) => {}
+        Probe::Present(false) => problems.push(problem(
+            "wsl-too-old",
+            "this WSL cannot install a named distro; updating it affects every distro, so it is not planned",
+        )),
+        _ => problems.push(problem("wsl-options-unknown", "the WSL install options could not be read")),
+    }
+    match &facts.release_offered {
+        Probe::Present(true) => {}
+        Probe::Present(false) => problems.push(problem("release-not-offered", "WSL does not offer the release here")),
+        _ => problems.push(problem("release-unknown", "the online list could not be read")),
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let WslConf::Change(FileStep { target, change: Change::Block { id, body }, .. }) = wsl_conf(None) else {
+        return Err(vec![problem("internal", "no planned block for /etc/wsl.conf")]);
+    };
+    let text = merge_block(b"", &id, &body).map_err(|e| vec![problem("internal", e.code)])?;
+    Ok((distro_steps(name, default, format!("/{target}"), String::from_utf8_lossy(&text).into_owned()), false))
+}
+
+fn install_platform() -> Step {
+    let mut step = Step::new(
+        "wsl2",
+        "Install WSL without a distro".to_string(),
+        wsl(&["--install", "--no-distribution"]),
+        "Not undone automatically: Windows features may be used by other programs",
+    )
+    .check(&["--version"], "a WSL version, after restarting Windows if it asks for it".to_string());
+    step.needs_admin = true;
+    step.may_restart_windows = true;
+    step
+}
+
+fn distro_steps(name: &str, default: Option<String>, path: String, text: String) -> Vec<Step> {
+    let inside = |args: &[&'static str]| -> Vec<String> {
+        wsl(&[&["--distribution", name, "--user", "root", "--exec"], args].concat())
+    };
+    let listed = match default {
+        Some(default) => format!("{name} exists with version 2, and the default distro is still {default}"),
+        None => format!("{name} exists with version 2"),
+    };
+    let mut user = Step::new(
+        "linux-user",
+        "First start: you choose the Linux user and password in a visible window, then type exit".to_string(),
+        wsl(&["--distribution", name]),
+        "Removed together with the distro",
+    )
+    .check(&["--distribution", name, "--exec", "/usr/bin/id", "-u"], "a number other than 0 (not root)".to_string())
+    .check(&["--distribution", name, "--exec", "/usr/bin/cat", "/etc/os-release"], "VERSION_ID=\"26.04\"".to_string());
+    user.interactive = true;
+
+    let mut conf = Step::new(
+        "wsl-conf",
+        "Enable systemd in the new distro's /etc/wsl.conf".to_string(),
+        Vec::new(),
+        "The durable core removes only this block",
+    );
+    conf.file = Some(FileChange { path, text });
+    conf.condition = Some(
+        "Decided by reading the file once the distro exists: nothing is written if systemd is already enabled, and a [boot] section with another intent is left for review",
+    );
+    conf.verify.push(Check {
+        command: inside(&["/usr/bin/cat", "/etc/wsl.conf"]),
+        expect: "[boot] with systemd=true".to_string(),
+    });
+
+    let mut restart = Step::new(
+        "distro-restart",
+        "Stop only the new distro so that it reads /etc/wsl.conf again".to_string(),
+        wsl(&["--terminate", name]),
+        "Nothing to undo",
+    );
+    restart.condition = Some("Only if wsl-conf wrote the file");
+    restart.verify.push(Check {
+        command: inside(&["/usr/bin/ps", "-p", "1", "-o", "comm="]),
+        expect: "systemd".to_string(),
+    });
+
+    vec![
+        Step::new("wsl2", "WSL is already installed: nothing to do".to_string(), Vec::new(), "Nothing to undo"),
+        Step::new(
+            "distro",
+            format!("Download {RELEASE} and register it as {name}, without starting it"),
+            wsl(&["--install", RELEASE, "--name", name, "--no-launch", "--version", "2"]),
+            &format!("{WSL} --unregister {name}: deletes the distro and everything in it. It always asks first, and only for the distro whose identifier this run recorded"),
+        )
+        .check(&["--list", "--verbose"], listed),
+        user,
+        conf,
+        restart,
+    ]
+}

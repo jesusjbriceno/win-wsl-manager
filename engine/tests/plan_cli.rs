@@ -24,6 +24,7 @@ fn plan_help_is_bilingual_and_lists_profiles() {
         "Español",
         "Read-only",
         "Solo lectura",
+        "--new-distro",
     ] {
         assert!(stdout.contains(needle), "missing help text: {needle}");
     }
@@ -43,6 +44,11 @@ fn plan_rejects_invalid_arguments_before_output() {
         vec!["--profile=cli"],
         vec!["--bogus"],
         vec!["cli"],
+        vec!["--profile", "wsl-base", "--new-distro"],
+        vec!["--profile", "wsl-base", "--new-distro", "x;rm -rf /"],
+        vec!["--profile", "wsl-base", "--new-distro", "--unregister"],
+        vec!["--profile", "nope", "--new-distro", "wwm-lab"],
+        vec!["--new-distro", "wwm-lab"],
     ];
     for args in cases {
         let output = Command::new(plan_bin()).args(&args).output().unwrap();
@@ -99,4 +105,18 @@ fn existing_detect_binary_help_still_works() {
     assert!(stdout.contains("detect"));
     assert!(stdout.contains("English"));
     assert!(stdout.contains("Español"));
+}
+
+#[test]
+fn new_distro_preview_prints_steps_without_running_them() {
+    let output = Command::new(plan_bin())
+        .args(["--profile", "wsl-base", "--new-distro", "wwm-cli-test"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for needle in ["\"mode\":\"dry-run\"", "\"executable\":false", "\"distro\":\"wwm-cli-test\"", "\"steps\":["] {
+        assert!(stdout.contains(needle), "missing {needle}\n{stdout}");
+    }
 }

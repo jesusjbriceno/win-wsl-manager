@@ -1,0 +1,283 @@
+use std::cell::RefCell;
+use std::time::Duration;
+
+use win_wsl_manager_engine::plan::Catalog;
+use win_wsl_manager_engine::provision::*;
+use win_wsl_manager_engine::*;
+
+const HELP: &str = "    --install [Distro] [Options...]\n        Opciones:\n            --name <Name>\n            --no-launch, -n\n            --version <Version>\n\n    --manage <Distro> <Options...>\n";
+const ONLINE: &str = "Lista de distribuciones.\nInstalar con \"wsl.exe --install <Distro>\".\n\nNAME            FRIENDLY NAME\nUbuntu          Ubuntu\nUbuntu-26.04    Ubuntu 26.04 LTS\n";
+
+fn distro(name: &str, is_default: bool) -> WslDistro {
+    WslDistro { name: name.into(), state: "Running".into(), is_default, version: WslVersion::V2 }
+}
+
+fn inventory(distros: Probe<Vec<WslDistro>>) -> Inventory {
+    Inventory {
+        platform: PlatformInfo { os: "linux".into(), in_wsl: Probe::Present(true) },
+        windows_host: host("26100.1"),
+        wsl: Probe::Present(WslInfo { version: Probe::Present("3.0.5.0".into()), distros }),
+        running_distro: Probe::Present(RunningDistro {
+            name: "Ubuntu-26.04".into(),
+            wsl_version: Probe::Present(WslVersion::V2),
+        }),
+        tools: Probe::Present(Vec::new()),
+    }
+}
+
+fn host(build: &str) -> Probe<WindowsHost> {
+    Probe::Present(WindowsHost {
+        product_name: "Windows".into(),
+        edition: None,
+        display_version: None,
+        build: build.into(),
+        architecture: None,
+    })
+}
+
+fn devtop() -> Inventory {
+    inventory(Probe::Present(vec![distro("Ubuntu-26.04", true)]))
+}
+
+fn facts() -> HostFacts {
+    HostFacts { named_install: Probe::Present(true), release_offered: Probe::Present(true) }
+}
+
+fn prepared(inventory: &Inventory, facts: &HostFacts, name: &str) -> Preparation {
+    prepare(&Catalog::builtin(), "wsl-base", inventory, facts, name).unwrap()
+}
+
+fn codes(p: &Preparation) -> Vec<&str> {
+    p.problems.iter().map(|p| p.code).collect()
+}
+
+fn command<'a>(p: &'a Preparation, id: &str) -> &'a [String] {
+    &p.steps.iter().find(|s| s.id == id).unwrap().command
+}
+
+#[test]
+fn a_ready_host_gets_the_exact_ordered_steps() {
+    let p = prepared(&devtop(), &facts(), "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    let ids: Vec<_> = p.steps.iter().map(|s| s.id).collect();
+    assert_eq!(ids, ["wsl2", "distro", "linux-user", "wsl-conf", "distro-restart"]);
+    assert!(command(&p, "wsl2").is_empty(), "WSL is already installed");
+    let wsl = r"C:\Windows\System32\wsl.exe";
+    assert_eq!(
+        command(&p, "distro"),
+        [wsl, "--install", "Ubuntu-26.04", "--name", "wwm-lab", "--no-launch", "--version", "2"]
+    );
+    let undo = &p.steps[1].undo;
+    assert!(undo.starts_with(&format!("{wsl} --unregister wwm-lab: ")), "{undo}");
+    assert_eq!(command(&p, "linux-user"), [wsl, "--distribution", "wwm-lab"]);
+    assert_eq!(command(&p, "distro-restart"), [wsl, "--terminate", "wwm-lab"]);
+    assert!(p.steps.iter().all(|s| !s.needs_admin && !s.may_restart_windows));
+    assert_eq!(p.later, ["bash", "git", "curl", "wget"]);
+}
+
+#[test]
+fn every_command_names_only_the_new_distro_and_none_is_global_or_destructive() {
+    let p = prepared(&devtop(), &facts(), "wwm-lab");
+    for step in &p.steps {
+        let checks = step.verify.iter().map(|c| &c.command);
+        for argv in checks.chain([&step.command]).filter(|c| !c.is_empty()) {
+            for banned in ["--shutdown", "--unregister", "--update", "--set-default", "--set-default-version", "--import"] {
+                assert!(!argv.iter().any(|a| a == banned), "{} uses {banned}", step.id);
+            }
+            if argv[1] != "--install" {
+                assert!(!argv.iter().any(|a| a == "Ubuntu-26.04"), "{} touches DevTop", step.id);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_existing_name_is_refused_in_any_letter_case() {
+    for name in ["Ubuntu-26.04", "ubuntu-26.04"] {
+        let p = prepared(&devtop(), &facts(), name);
+        assert_eq!(codes(&p), ["distro-exists"]);
+        assert!(p.steps.is_empty());
+    }
+}
+
+#[test]
+fn an_untrustworthy_distro_list_blocks_everything() {
+    let lists = [
+        Probe::Unknown("timed out".into()),
+        Probe::Absent,
+        Probe::Present(Vec::new()),
+        Probe::Present(vec![distro("Other", true)]),
+    ];
+    for list in lists {
+        let p = prepared(&inventory(list), &facts(), "wwm-lab");
+        assert_eq!(codes(&p), ["distro-list-unknown"]);
+        assert!(p.steps.is_empty());
+    }
+}
+
+#[test]
+fn missing_or_unknown_host_facts_block() {
+    let cases = [
+        (Probe::Present(false), Probe::Present(true), "wsl-too-old"),
+        (Probe::Unknown("x".into()), Probe::Present(true), "wsl-options-unknown"),
+        (Probe::Present(true), Probe::Present(false), "release-not-offered"),
+        (Probe::Present(true), Probe::Unknown("offline".into()), "release-unknown"),
+    ];
+    for (named_install, release_offered, code) in cases {
+        let p = prepared(&devtop(), &HostFacts { named_install, release_offered }, "wwm-lab");
+        assert_eq!(codes(&p), [code]);
+        assert!(p.steps.is_empty());
+    }
+}
+
+/// Installing would ask for administrator rights if the WSL2 platform were not enabled.
+#[test]
+fn wsl2_must_be_proven_by_the_running_distro() {
+    let mut inv = devtop();
+    for version in [Probe::Present(WslVersion::V1), Probe::Unknown("x".into())] {
+        inv.running_distro = Probe::Present(RunningDistro { name: "Ubuntu-26.04".into(), wsl_version: version });
+        assert_eq!(codes(&prepared(&inv, &facts(), "wwm-lab")), ["wsl2-unproven"]);
+    }
+    inv.running_distro = Probe::Unknown("WSL_DISTRO_NAME is not set".into());
+    assert_eq!(codes(&prepared(&inv, &facts(), "wwm-lab")), ["wsl2-unproven"]);
+}
+
+#[test]
+fn absent_wsl_plans_only_the_platform_and_then_a_new_plan() {
+    let mut inv = devtop();
+    inv.wsl = Probe::Absent;
+    inv.running_distro = Probe::Absent;
+    let p = prepared(&inv, &facts(), "wwm-lab");
+    assert_eq!(p.steps.len(), 1);
+    assert_eq!(command(&p, "wsl2")[1..], ["--install", "--no-distribution"]);
+    assert!(p.steps[0].needs_admin && p.steps[0].may_restart_windows);
+    assert!(p.replan);
+
+    inv.windows_host = host("19040.1");
+    assert_eq!(codes(&prepared(&inv, &facts(), "wwm-lab")), ["windows-too-old"]);
+    inv.windows_host = Probe::Unknown("no interop".into());
+    assert_eq!(codes(&prepared(&inv, &facts(), "wwm-lab")), ["windows-unknown"]);
+    inv.wsl = Probe::Unknown("timed out".into());
+    assert_eq!(codes(&prepared(&inv, &facts(), "wwm-lab")), ["wsl-unknown"]);
+}
+
+#[test]
+fn names_and_profiles_are_validated() {
+    let long = "a".repeat(65);
+    for name in ["", "-d", ".", "a b", "a;b", "a/b", "ñ", "a\n", long.as_str()] {
+        let error = prepare(&Catalog::builtin(), "wsl-base", &devtop(), &facts(), name).unwrap_err();
+        assert_eq!(error.code, "invalid-distro-name", "{name:?}");
+    }
+    let error = prepare(&Catalog::builtin(), "nope", &devtop(), &facts(), "wwm-lab").unwrap_err();
+    assert_eq!(error.code, "unknown-profile");
+}
+
+#[test]
+fn wsl_conf_is_kept_changed_or_left_for_review() {
+    let same = |text: &str| assert!(matches!(wsl_conf(Some(text)), WslConf::Keep), "{text}");
+    same("[boot]\nsystemd=true\n");
+    same("# x\n[Boot] # c\r\n SystemD = True # why\r\n[user]\ndefault=a\n");
+    for text in ["[boot]\nsystemd=false\n", "[boot]\ncommand=x\n", "[boot]\nsystemd=true\n[boot]\nsystemd=false\n", "[boot\nsystemd=true\n"] {
+        assert!(matches!(wsl_conf(Some(text)), WslConf::Review), "{text}");
+    }
+    for text in [None, Some(""), Some("[user]\ndefault=a\n"), Some("# [boot]\n[user]\nsystemd=true\n")] {
+        assert!(matches!(wsl_conf(text), WslConf::Change(_)), "{text:?}");
+    }
+}
+
+#[test]
+fn json_is_a_preview_with_the_record_of_each_step() {
+    let p = prepared(&devtop(), &facts(), "wwm-lab");
+    let json = p.to_json();
+    for needle in [
+        "\"mode\":\"dry-run\"", "\"readOnly\":true", "\"executable\":false", "\"status\":\"ready\"",
+        "\"distro\":\"wwm-lab\"", "\"recordedBy\":\"host-journal\"", "\"recordedBy\":\"durable-core\"",
+        "/etc/wsl.conf", "systemd=true", "\"id\":\"wsl-resources\"", "\"id\":\"distro-backup\"",
+    ] {
+        assert!(json.contains(needle), "missing {needle}\n{json}");
+    }
+    assert_eq!(p.plan_id(), prepared(&devtop(), &facts(), "wwm-lab").plan_id());
+    assert_ne!(p.plan_id(), prepared(&devtop(), &facts(), "wwm-lab2").plan_id());
+    let blocked = prepared(&devtop(), &facts(), "Ubuntu-26.04").to_json();
+    assert!(blocked.contains("\"status\":\"blocked\"") && blocked.contains("\"steps\":[]"));
+}
+
+struct Fake {
+    help: Result<CommandOutput, String>,
+    online: Result<CommandOutput, String>,
+    commands: RefCell<Vec<String>>,
+}
+
+impl SystemProbe for Fake {
+    fn os(&self) -> String { "linux".into() }
+    fn env_var(&self, _: &str) -> Option<String> { None }
+    fn file_exists(&self, _: &str) -> Result<bool, String> { Ok(true) }
+    fn read_text_bounded(&self, _: &str, _: usize) -> Result<String, String> { Err("unexpected read".into()) }
+    fn run_bounded(&self, program: &str, args: &[&str], _: Duration, _: usize) -> Result<CommandOutput, String> {
+        self.commands.borrow_mut().push(format!("{program} {}", args.join(" ")));
+        if args == ["--help"] { self.help.clone() } else { self.online.clone() }
+    }
+}
+
+fn output(text: &str, exit_code: i32) -> Result<CommandOutput, String> {
+    let stdout = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    Ok(CommandOutput { exit_code: Some(exit_code), stdout, stderr: Vec::new(), timed_out: false, truncated: false })
+}
+
+fn probe(help: Result<CommandOutput, String>, online: Result<CommandOutput, String>) -> (HostFacts, Vec<String>) {
+    let fake = Fake { help, online, commands: RefCell::default() };
+    let facts = probe_host(&fake);
+    (facts, fake.commands.into_inner())
+}
+
+#[test]
+fn host_probes_are_read_only_and_accept_the_help_exit_code() {
+    let (found, commands) = probe(output(HELP, 255), output(ONLINE, 0));
+    assert_eq!(found, facts());
+    assert_eq!(commands, [format!("{WSL_EXE} --help"), format!("{WSL_EXE} --list --online")]);
+}
+
+#[test]
+fn host_probes_do_not_guess() {
+    // `--name` also belongs to `--mount`, and the release must be a whole name.
+    let mount = "--install [Distro]\n --no-launch\n --version <Version>\n--manage <Distro>\n--mount <Disk>\n --name <Name>\n";
+    let (found, _) = probe(output(mount, 0), output("NAME  FRIENDLY\nUbuntu-26.04-beta  Beta\n", 0));
+    assert_eq!(found.named_install, Probe::Present(false));
+    assert_eq!(found.release_offered, Probe::Present(false));
+    for bad in [output("", 1), output("no install section", 0), Err("spawn".into())] {
+        assert!(matches!(probe(bad.clone(), output(ONLINE, 0)).0.named_install, Probe::Unknown(_)));
+        let online = if matches!(&bad, Ok(o) if o.exit_code == Some(0)) { output("", 0) } else { bad };
+        assert!(matches!(probe(output(HELP, 0), online).0.release_offered, Probe::Unknown(_)));
+    }
+}
+
+/// The planned file step goes through the real durable core, on a temporary root.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_planned_file_step_is_applied_and_undone_by_the_durable_core() {
+    use win_wsl_manager_engine::apply::{Cancel, FileAction, RunState, Workspace};
+    let base = std::env::temp_dir().join(format!("wwm-provision-{}", std::process::id()));
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    let conf = root.join("etc/wsl.conf");
+    let original = "[user]\ndefault=a\n";
+    std::fs::write(&conf, original).unwrap();
+
+    let WslConf::Change(step) = wsl_conf(Some(original)) else { panic!("a change is expected") };
+    let steps = [step];
+    let workspace = Workspace::open(&root, &base.join("state")).unwrap();
+    let preview = workspace.preview(&steps).unwrap();
+    assert_eq!(preview.steps[0].action, FileAction::UpdateBlock);
+    let shown = prepared(&devtop(), &facts(), "wwm-lab");
+    let shown = shown.steps.iter().find_map(|s| s.file.as_ref()).unwrap();
+    assert_eq!(preview.steps[0].after, format!("{original}{}", shown.text).into_bytes());
+
+    let consent = preview.authorize(&[]).unwrap();
+    let done = workspace.apply(&steps, &consent, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!((done.state, done.written), (RunState::Done, 1));
+    assert!(matches!(wsl_conf(Some(&std::fs::read_to_string(&conf).unwrap())), WslConf::Keep));
+    let undone = workspace.rollback(&done.run.unwrap(), &mut |_| {}).unwrap();
+    assert_eq!(undone.state, RunState::RolledBack);
+    assert_eq!(std::fs::read_to_string(&conf).unwrap(), original);
+    std::fs::remove_dir_all(&base).unwrap();
+}
