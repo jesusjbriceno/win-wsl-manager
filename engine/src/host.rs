@@ -521,9 +521,10 @@ impl Executor {
         let steps = exec_steps(&preparation.steps);
         let id = self.store.create_run()?;
         let mut journal = Journal::create(&self.journal_path(&id))?;
-        self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)?;
+        self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)
+            .map_err(|error| named(&id, error))?;
         let data = self.load(&id)?.ok_or_else(corrupt)?;
-        self.execute(host, &id, data, journal, guest, cancel, observe)
+        self.execute(host, &id, data, journal, guest, cancel, observe).map_err(|error| named(&id, error))
     }
 
     /// Continues an interrupted, partial, cancelled, pending-restart or uncertain run from its
@@ -557,7 +558,7 @@ impl Executor {
         }
         let mut journal = Journal::reopen(&self.journal_path(run))?;
         journal.append(&["resume", &now_ms().to_string()])?;
-        self.execute(host, run, data, journal, guest, cancel, observe)
+        self.execute(host, run, data, journal, guest, cancel, observe).map_err(|error| named(run, error))
     }
 
     /// Describes exactly what would be deleted. Only for the owned distro, still under the same
@@ -749,7 +750,7 @@ impl Executor {
                     state = stop.state;
                     break;
                 }
-                Err(error) => return Err(named(id, error)),
+                Err(error) => return Err(error),
             }
         }
         // Stopping without a reliable look at the distros cannot rule out one nobody claimed.
@@ -1156,6 +1157,10 @@ impl Executor {
 
     /// Replays a journal. `None` means it never finished preparing, so no command was run.
     fn load(&self, id: &str) -> Result<Option<RunData>> {
+        // The name comes from the user and becomes a path.
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Ok(None);
+        }
         let path = self.journal_path(id);
         let records = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

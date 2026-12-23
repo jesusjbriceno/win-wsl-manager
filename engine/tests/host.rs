@@ -606,6 +606,22 @@ fn sending_a_program_that_is_never_read_stops_at_the_time_limit() {
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
+/// A copied journal outside the runs folder must not be able to offer a deletion.
+#[test]
+fn a_run_name_cannot_leave_the_runs_folder() {
+    let (temp, fake) = Fake::new("run-path");
+    let state = temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    let outside = temp.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::copy(journal_path(&state, &run), outside.join("journal")).unwrap();
+    for name in [outside.to_str().unwrap(), "../../outside", "", ".", "..\\x"] {
+        assert_eq!(executor.removal(&fake, name).unwrap_err().code, "unknown-run", "{name}");
+        assert_eq!(executor.close(name).unwrap_err().code, "unknown-run", "{name}");
+    }
+}
+
 #[test]
 fn a_damaged_journal_is_named() {
     let (temp, fake) = Fake::new("damaged-named");

@@ -32,7 +32,7 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 5. `wwm-run --profile <name> --new-distro <distro> --plan <planId>` runs that plan (**it changes WSL**); `--list`, `--resume`, `--close` and `--remove` manage its executions.
 6. `wwm-guest <distro>` runs inside a distro and answers one line (`kept`, `applied <run-id>`, `review`, `error <code>`); it refuses a different distro than `WSL_DISTRO_NAME` before touching anything.
 
-6. Run the focused public tests and fixtures:
+7. Run the focused public tests and fixtures:
 
    ```bash
    cargo test --offline --manifest-path engine/Cargo.toml
@@ -54,10 +54,10 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 | Resolution | Strict profile/component IDs (lowercase ASCII, digits, hyphen), deterministic dependency closure, dedup, dependency-first order, and rejection of cycles, missing dependencies, and unrecognized/hostile input before probing. |
 | Differential plan | Presence is `present`, `absent`, `unknown`, or `not-probed`; status is `present-compatible`, `planned`, `pending`, `conflict`, `unsupported`, or `blocked`. Unknown never becomes absent; absent components with unresolved pins or missing acceptance evidence stay `pending`; version constraints are enforced when a catalog supplies evidenced constraints (missing version evidence stays `pending`); WSL1 is a `conflict`; unready dependencies mark descendants `blocked`. |
 | Output safety | Profile plan JSON is deterministic, read-only (`mode: "dry-run"`, `readOnly: true`), escapes inventory metadata, contains no executable commands/argv, writes nothing, and reads no secrets. The `--new-distro` JSON does show the exact commands (both guest commands included), but nothing can run them (`executable: false`). |
-| Host backend (`src/host.rs`) | `Host` trait: registry query (one constant read-only PowerShell script over `HKCU...Lxss`), attached runs without timeout, bounded read-only runs, runs with bytes on stdin. `RealHost` is a field-level backend: the plan's program paths are translated and any other program is refused; arguments are always an array, never a shell. |
+| Host backend (`src/host.rs`) | `Host` trait: registry query (one constant read-only PowerShell script over `HKCU...Lxss`), attached runs without timeout, read-only runs and runs with bytes on stdin, both with a time limit. `RealHost` is a field-level backend: the plan's program paths are translated and any other program is refused; arguments are always an array, never a shell. |
 | Executor (`src/host.rs`) | Runs one consented `planId` behind a `Store`-backed journal: replans with fresh detection, refuses stale consent or blocked plans, records steps/commands/exit codes/consent/results (never output), owns the created distro by GUID before any check, and stops at the first failed check. States: `done`, `partial`, `cancelled`, `interrupted`, `uncertain`, `pending-restart`, `removal-incomplete`, `removed`, `closed`; `resume`, `close` and the removal flow recover. See the [feature doc](../docs/features/provisioning/wsl-provisioning.md#the-executor). |
 | Guest (`src/guest.rs`) | `wwm-guest` runs inside the new distro as root, refuses a name mismatch before opening anything, settles its own interrupted durable-core run, and answers one fixed line; a `review` answer stops the run as `partial` without writing. |
-| Tests | 173 tests: 55 for the durable core, 15 for the G3 preview, 10 for the guest program, 54 for the executor and `wwm-run` against a simulated `wsl.exe`, 5 unit tests of the executor, and the earlier inventory/parser/CLI and planner/CLI suites. |
+| Tests | 174 tests: 55 for the durable core, 15 for the G3 preview, 10 for the guest program, 55 for the executor and `wwm-run` against a simulated `wsl.exe`, 5 unit tests of the executor, and the earlier inventory/parser/CLI and planner/CLI suites. |
 
 ### Safety and limits
 
@@ -82,7 +82,7 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 
 ## Next step
 
-Agree with the user how the plan-runner command should work, then try the executor on a new, disposable distro (T4). Installers and their acceptance remain separate gates.
+Build the Windows version, then try the executor on a new, disposable distro (T4). Installers and their acceptance remain separate gates.
 
 ---
 
@@ -122,7 +122,7 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 5. `wwm-run --profile <nombre> --new-distro <distro> --plan <planId>` ejecuta ese plan (**modifica WSL**); `--list`, `--resume`, `--close` y `--remove` gestionan sus ejecuciones.
 6. `wwm-guest <distro>` corre dentro de una distro y responde una línea (`kept`, `applied <id>`, `review`, `error <código>`); se niega a correr en una distro distinta de `WSL_DISTRO_NAME` antes de tocar nada.
 
-6. Ejecuta las pruebas públicas enfocadas y los fixtures:
+7. Ejecuta las pruebas públicas enfocadas y los fixtures:
 
    ```bash
    cargo test --offline --manifest-path engine/Cargo.toml
@@ -147,7 +147,7 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 | Backend de host (`src/host.rs`) | Trait `Host`: consulta al registro (un guion de PowerShell constante y de solo lectura sobre `HKCU...Lxss`), ejecuciones acopladas a la terminal sin límite de tiempo, ejecuciones de solo lectura y ejecuciones con bytes por stdin, ambas con límite de tiempo. `RealHost` es un backend configurable por campos: traduce las rutas de los programas del plan y se niega ante cualquier otro; los argumentos van siempre como matriz, nunca por shell. |
 | Ejecutor (`src/host.rs`) | Ejecuta un `planId` consentido sobre un diario respaldado por `Store`: replanifica con detección nueva, rechaza consentimiento obsoleto o planes bloqueados, anota pasos/comandos/códigos de salida/consentimiento/resultados (nunca salida), toma la propiedad de la distro creada por GUID antes de cualquier comprobación y se detiene en la primera comprobación que falla. Estados: `done`, `partial`, `cancelled`, `interrupted`, `uncertain`, `pending-restart`, `removal-incomplete`, `removed`, `closed`; `resume`, `close` y el flujo de eliminación lo recuperan. Véase el [documento de la función](../docs/features/provisioning/wsl-provisioning.md#el-ejecutor). |
 | Invitado (`src/guest.rs`) | `wwm-guest` corre dentro de la distro nueva como root, se niega ante un nombre que no coincide antes de abrir nada, cierra su propia ejecución durable interrumpida y responde una línea fija; una respuesta `review` detiene la ejecución como `partial` sin escribir. |
-| Pruebas | 173 pruebas: 55 del núcleo durable, 15 de la vista previa de G3, 10 del programa invitado, 54 del ejecutor y `wwm-run` contra un `wsl.exe` simulado, 5 unitarias del ejecutor y las suites anteriores de inventario/parsers/CLI y planificador/CLI. |
+| Pruebas | 174 pruebas: 55 del núcleo durable, 15 de la vista previa de G3, 10 del programa invitado, 55 del ejecutor y `wwm-run` contra un `wsl.exe` simulado, 5 unitarias del ejecutor y las suites anteriores de inventario/parsers/CLI y planificador/CLI. |
 
 ### Seguridad y límites
 
@@ -172,4 +172,4 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 
 ### Siguiente paso
 
-Acordar con el usuario cómo debe funcionar el comando plan-runner y después probar el ejecutor en una distro nueva y desechable (T4). Los instaladores y su aceptación siguen siendo puertas separadas.
+Preparar la versión para Windows y después probar el ejecutor en una distro nueva y desechable (T4). Los instaladores y su aceptación siguen siendo puertas separadas.
