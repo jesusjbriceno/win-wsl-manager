@@ -1,0 +1,1442 @@
+//! The host executor and `RealHost`, tested only against a simulated `wsl.exe`: a small state
+//! machine with registered distros (GUIDs), a default distro, per-distro Linux state, queued
+//! failures and a log of every command. Nothing here reaches a real `wsl.exe`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use win_wsl_manager_engine::apply::Cancel;
+use win_wsl_manager_engine::guest;
+use win_wsl_manager_engine::host::{Executor, Event, Host, RealHost, Registered, Removal, RunState};
+use win_wsl_manager_engine::plan::Catalog;
+use win_wsl_manager_engine::provision::{prepare, probe_host};
+use win_wsl_manager_engine::store::{sha256_hex, Journal, Store, StoreError};
+use win_wsl_manager_engine::{detect_with, CommandOutput, SystemProbe, POWERSHELL_EXE, WSL_EXE};
+
+const DEVTOP: &str = "Ubuntu-26.04";
+const LAB: &str = "wwm-lab";
+const GUEST: &[u8] = b"wwm-guest program";
+const HELP: &str = "    --install [Distro] [Options...]\n        Opciones:\n            --name <Name>\n            --no-launch, -n\n            --version <Version>\n\n    --manage <Distro> <Options...>\n";
+const ONLINE: &str = "Lista de distribuciones.\n\nNAME            FRIENDLY NAME\nUbuntu          Ubuntu\nUbuntu-26.04    Ubuntu 26.04 LTS\n";
+const WINDOWS_PROBE: &str = "product_name=Windows 11 Pro\nbuild=19045.1000\n";
+const OS_RELEASE: &str = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nVERSION_ID=\"26.04\"\n";
+
+/// What the simulated user does in the first-start window.
+#[derive(Clone, Copy, PartialEq)]
+enum Window {
+    CreateUser(u32),
+    ExitRoot,
+}
+
+struct Inner {
+    os: &'static str,
+    version_ok: Cell<bool>,
+    wsl_installed: Cell<bool>,
+    registry: RefCell<Vec<(String, String)>>,
+    default: RefCell<String>,
+    registry_error: RefCell<Option<String>>,
+    fails: RefCell<VecDeque<&'static str>>,
+    windows: RefCell<VecDeque<Window>>,
+    create_on_fail: Cell<bool>,
+    garbage_answer: Cell<bool>,
+    /// Conf content written when the distro is registered (None: no file).
+    preenabled_conf: RefCell<Option<String>>,
+    /// Names present in the registry but missing from `--list` (a glitch the plan must catch).
+    hidden: RefCell<BTreeSet<String>>,
+    /// Names in `--list` but missing from the registry (the opposite glitch).
+    ghosts: RefCell<BTreeSet<String>>,
+    /// Another distro takes the name right after the guest program is delivered.
+    swap_after_delivery: Cell<bool>,
+    uid: RefCell<BTreeMap<String, u32>>,
+    terminated: RefCell<BTreeSet<String>>,
+    delivered: RefCell<BTreeMap<String, Vec<u8>>>,
+    log: RefCell<Vec<String>>,
+    next_guid: Cell<u32>,
+    base: PathBuf,
+    /// WSL_DISTRO_NAME as the engine's host reports it.
+    env_distro: RefCell<String>,
+}
+
+#[derive(Clone)]
+struct Fake(Rc<Inner>);
+
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Fake {
+    /// `os` is "linux" (the engine inside WSL, WSL installed) or "windows" (the future Windows
+    /// engine, WSL not installed yet, so the plan starts with the platform step).
+    fn new(name: &str) -> (Temp, Fake) {
+        let base = std::env::temp_dir().join(format!("wwm-exec-{}-{name}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let base: PathBuf = base;
+        let devtop_guid = "aaaaaaaa-0001-0002-0003-000000000001".to_string();
+        let inner = Inner {
+            os: "linux",
+            version_ok: Cell::new(true),
+            wsl_installed: Cell::new(true),
+            registry: RefCell::new(vec![(devtop_guid.clone(), DEVTOP.to_string())]),
+            default: RefCell::new(devtop_guid),
+            registry_error: RefCell::new(None),
+            fails: RefCell::default(),
+            windows: RefCell::default(),
+            create_on_fail: Cell::new(false),
+            garbage_answer: Cell::new(false),
+            preenabled_conf: RefCell::new(None),
+            hidden: RefCell::default(),
+            ghosts: RefCell::default(),
+            swap_after_delivery: Cell::new(false),
+            uid: RefCell::new(BTreeMap::from([(DEVTOP.to_string(), 1000)])),
+            terminated: RefCell::default(),
+            delivered: RefCell::default(),
+            log: RefCell::default(),
+            next_guid: Cell::new(2),
+            base: base.clone(),
+            env_distro: RefCell::new(DEVTOP.to_string()),
+        };
+        (Temp(base), Fake(Rc::new(inner)))
+    }
+
+    fn wsl_commands(&self) -> Vec<String> {
+        self.0.log.borrow().iter().filter(|line| !line.starts_with("registry")).cloned().collect()
+    }
+
+    fn registry_reads(&self) -> usize {
+        self.0.log.borrow().iter().filter(|line| line.starts_with("registry")).count()
+    }
+
+    fn fail_next(&self, command: &'static str) {
+        self.0.fails.borrow_mut().push_back(command);
+    }
+
+    fn pop_fail(&self, command: &str) -> bool {
+        let mut fails = self.0.fails.borrow_mut();
+        fails.front().copied() == Some(command) && {
+            fails.pop_front();
+            true
+        }
+    }
+
+    fn distro_root(&self, name: &str) -> PathBuf {
+        self.0.base.join("fs").join(name)
+    }
+
+    fn g2_state(&self, name: &str) -> PathBuf {
+        self.0.base.join("g2").join(name)
+    }
+
+    fn register(&self, name: &str) -> String {
+        let g = self.0.next_guid.get();
+        self.0.next_guid.set(g + 1);
+        let guid = format!("aaaaaaaa-{:04x}-{:04x}-{:04x}-{:012x}", g, g, g, g);
+        self.0.registry.borrow_mut().push((guid.clone(), name.to_string()));
+        fs::create_dir_all(self.distro_root(name).join("etc")).unwrap();
+        fs::write(self.distro_root(name).join("etc/os-release"), OS_RELEASE).unwrap();
+        if let Some(conf) = self.0.preenabled_conf.borrow().clone() {
+            fs::write(self.distro_root(name).join("etc/wsl.conf"), conf).unwrap();
+        }
+        self.0.uid.borrow_mut().insert(name.to_string(), 0);
+        guid
+    }
+
+    fn unregister(&self, name: &str) {
+        self.0.registry.borrow_mut().retain(|(_, known)| known != name);
+        self.0.uid.borrow_mut().remove(name);
+        let _ = fs::remove_dir_all(self.distro_root(name));
+        let _ = fs::remove_dir_all(self.g2_state(name));
+    }
+
+    /// The user reuses the name for another distro: same name, different identifier.
+    fn rename_to_new_guid(&self, name: &str) {
+        self.unregister(name);
+        self.register(name);
+    }
+
+    fn conf_of(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.distro_root(name).join("etc/wsl.conf")).ok()
+    }
+
+    fn systemd_enabled(&self, name: &str) -> bool {
+        self.conf_of(name).is_some_and(|text| text.contains("[boot]\nsystemd=true"))
+    }
+
+    fn out(&self, code: i32, text: &str) -> CommandOutput {
+        CommandOutput {
+            exit_code: Some(code),
+            stdout: text.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            timed_out: false,
+            truncated: false,
+        }
+    }
+
+    fn list_verbose(&self) -> String {
+        let registry = self.0.registry.borrow();
+        let default = self.0.default.borrow().clone();
+        let mut out = String::from("  NAME             STATE           VERSION\n");
+        let hidden = self.0.hidden.borrow();
+        for (guid, name) in registry.iter() {
+            if hidden.contains(name) {
+                continue;
+            }
+            let mark = if *guid == default { "*" } else { " " };
+            out.push_str(&format!("{:>2} {} {:<15} {}\n", mark, name, "Stopped", "2"));
+        }
+        out
+    }
+
+    fn wsl(&self, args: &[String], stdin: Option<&[u8]>, mode: &str) -> CommandOutput {
+        self.0.log.borrow_mut().push(format!("{mode} {}", args.join(" ")));
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        match a.as_slice() {
+            ["--version"] => {
+                if self.0.version_ok.get() {
+                    self.out(0, "WSL version: 3.0.5.0\n")
+                } else {
+                    self.out(1, "")
+                }
+            }
+            ["--list", "--verbose"] => self.out(0, &self.list_verbose()),
+            ["--list", "--online"] => self.out(0, ONLINE),
+            ["--help"] => {
+                if self.0.wsl_installed.get() {
+                    self.out(0, HELP)
+                } else {
+                    self.out(1, "")
+                }
+            }
+            ["--install", "--no-distribution"] => {
+                self.0.wsl_installed.set(true);
+                if self.pop_fail("platform") {
+                    self.out(1, "")
+                } else {
+                    self.out(0, "")
+                }
+            }
+            ["--install", "Ubuntu-26.04", "--name", name, "--no-launch", "--version", "2"] => {
+                let failed = self.pop_fail("distro");
+                if failed && !self.0.create_on_fail.get() {
+                    return self.out(1, "");
+                }
+                let _guid = self.register(name);
+                if failed {
+                    self.out(1, "")
+                } else {
+                    self.out(0, "")
+                }
+            }
+            ["--distribution", name] => {
+                let window = self.0.windows.borrow_mut().pop_front().unwrap_or(Window::CreateUser(1000));
+                if let Window::CreateUser(uid) = window {
+                    self.0.uid.borrow_mut().insert(name.to_string(), uid);
+                }
+                self.out(0, "")
+            }
+            ["--distribution", name, rest @ ..] => {
+                let rest: Vec<String> = rest.iter().map(|arg| arg.to_string()).collect();
+                self.exec(name, &rest, stdin)
+            }
+            ["--terminate", name] => {
+                self.0.terminated.borrow_mut().insert(name.to_string());
+                self.out(0, "")
+            }
+            ["--unregister", name] => {
+                if self.pop_fail("unregister") {
+                    self.out(1, "")
+                } else {
+                    self.unregister(name);
+                    self.out(0, "")
+                }
+            }
+            _ => self.out(1, ""),
+        }
+    }
+
+    /// `--distribution <name> [--user root] --exec <program> <args...>`
+    fn exec(&self, name: &str, rest: &[String], stdin: Option<&[u8]>) -> CommandOutput {
+        let a: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let Some(at) = a.iter().position(|part| *part == "--exec") else { return self.out(1, "") };
+        let (program, args) = (a[at + 1], &a[at + 2..]);
+        let root = self.distro_root(name);
+        match (program, args) {
+            ("/usr/bin/id", ["-u"]) => {
+                let uid = self.0.uid.borrow().get(name).copied().unwrap_or(0);
+                self.out(0, &format!("{uid}\n"))
+            }
+            ("/usr/bin/cat", [path]) => match fs::read_to_string(root.join(path.strip_prefix('/').unwrap_or(path))) {
+                Ok(text) => self.out(0, &text),
+                Err(_) => self.out(1, ""),
+            },
+            ("/usr/bin/ps", ["-p", "1", "-o", "comm="]) => {
+                let systemd = self.0.terminated.borrow().contains(name) && self.systemd_enabled(name);
+                self.out(0, if systemd { "systemd\n" } else { "init\n" })
+            }
+            ("/usr/bin/install", ["-D", "-m", "0755", "/dev/stdin", path]) => {
+                if self.pop_fail("delivery") {
+                    return self.out(1, "");
+                }
+                let bytes = stdin.unwrap_or_default().to_vec();
+                let target = root.join(path.strip_prefix('/').unwrap_or(path));
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, &bytes).unwrap();
+                self.0.delivered.borrow_mut().insert(name.to_string(), bytes);
+                if self.0.swap_after_delivery.get() {
+                    self.rename_to_new_guid(name);
+                }
+                self.out(0, "")
+            }
+            (guest::GUEST_INSTALL_PATH, [arg]) => {
+                if self.0.garbage_answer.get() {
+                    return self.out(0, "hello, I am not the guest\n");
+                }
+                // The real guest program runs inside the simulated distro.
+                let answer = guest::run(arg, Some(name), &root, &self.g2_state(name));
+                self.out(answer.exit_code() as i32, &format!("{}\n", answer.line()))
+            }
+            _ => self.out(1, ""),
+        }
+    }
+}
+
+impl SystemProbe for Fake {
+    fn os(&self) -> String {
+        self.0.os.to_string()
+    }
+
+    fn env_var(&self, key: &str) -> Option<String> {
+        (key == "WSL_DISTRO_NAME").then(|| self.0.env_distro.borrow().clone())
+    }
+
+    fn file_exists(&self, path: &str) -> Result<bool, String> {
+        Ok(match path {
+            WSL_EXE => self.0.wsl_installed.get(),
+            POWERSHELL_EXE => true,
+            _ => false,
+        })
+    }
+
+    fn read_text_bounded(&self, path: &str, _: usize) -> Result<String, String> {
+        if path == "/proc/version" && self.0.os == "linux" {
+            Ok("Linux version 5.15.0-microsoft-standard-WSL2\n".to_string())
+        } else {
+            Err("no such file".to_string())
+        }
+    }
+
+    fn run_bounded(&self, program: &str, args: &[&str], _: Duration, _: usize) -> Result<CommandOutput, String> {
+        match program {
+            WSL_EXE => {
+                let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+                Ok(self.wsl(&args, None, "readonly"))
+            }
+            POWERSHELL_EXE => Ok(self.out(0, WINDOWS_PROBE)),
+            _ => Err(format!("refused program {program}")),
+        }
+    }
+}
+
+impl Host for Fake {
+    fn registered(&self) -> Result<Vec<Registered>, String> {
+        self.0.log.borrow_mut().push("registry".to_string());
+        if let Some(error) = self.0.registry_error.borrow().clone() {
+            return Err(error);
+        }
+        Ok(self
+            .0
+            .registry
+            .borrow()
+            .iter()
+            .filter(|(_, name)| !self.0.ghosts.borrow().contains(name))
+            .map(|(guid, name)| Registered { guid: guid.clone(), name: name.clone() })
+            .collect())
+    }
+
+    fn run_attached(&self, args: &[String]) -> Result<CommandOutput, String> {
+        Ok(self.wsl(args, None, "attached"))
+    }
+
+    fn run_read_only(&self, args: &[String], _: Duration) -> Result<CommandOutput, String> {
+        Ok(self.wsl(args, None, "readonly"))
+    }
+
+    fn run_stdin(&self, args: &[String], stdin: &[u8]) -> Result<CommandOutput, String> {
+        Ok(self.wsl(args, Some(stdin), "stdin"))
+    }
+}
+
+fn consented_plan_id(host: &Fake, name: &str) -> String {
+    let inventory = detect_with(host);
+    let facts = probe_host(host);
+    prepare(&Catalog::builtin(), "wsl-base", &inventory, &facts, name).unwrap().plan_id()
+}
+
+fn outcome(result: std::result::Result<win_wsl_manager_engine::host::Outcome, StoreError>) -> win_wsl_manager_engine::host::Outcome {
+    result.unwrap()
+}
+
+fn apply(host: &Fake, executor: &Executor, name: &str) -> win_wsl_manager_engine::host::Outcome {
+    let plan_id = consented_plan_id(host, name);
+    outcome(executor.apply(host, &Catalog::builtin(), "wsl-base", name, &plan_id, GUEST, &Cancel::default(), &mut |_| {}))
+}
+
+fn apply_with(
+    host: &Fake,
+    executor: &Executor,
+    name: &str,
+    cancel: &Cancel,
+    observe: &mut dyn FnMut(&Event),
+) -> win_wsl_manager_engine::host::Outcome {
+    let plan_id = consented_plan_id(host, name);
+    outcome(executor.apply(host, &Catalog::builtin(), "wsl-base", name, &plan_id, GUEST, cancel, observe))
+}
+
+fn resume(host: &Fake, executor: &Executor, run: &str) -> win_wsl_manager_engine::host::Outcome {
+    outcome(executor.resume(host, run, GUEST, &Cancel::default(), &mut |_| {}))
+}
+
+fn apply_remove(
+    executor: &Executor,
+    host: &Fake,
+    removal: &Removal,
+) -> win_wsl_manager_engine::host::Outcome {
+    outcome(executor.remove(host, removal, &mut |_| {}))
+}
+
+fn journal_path(state: &Path, run: &str) -> PathBuf {
+    state.join("runs").join(run).join("journal")
+}
+
+fn journal_text(state: &Path, run: &str) -> String {
+    fs::read_to_string(journal_path(state, run)).unwrap()
+}
+
+fn records(state: &Path, run: &str) -> Vec<Vec<String>> {
+    Journal::read(&journal_path(state, run)).unwrap()
+}
+
+/// Simulates a crash: everything after the `occurrence`-th record with this prefix was never
+/// written. Cutting at a record boundary keeps the earlier records valid.
+fn truncate_after(state: &Path, run: &str, prefix: &str, occurrence: usize) {
+    let path = journal_path(state, run);
+    let text = fs::read_to_string(&path).unwrap();
+    let mut seen = 0;
+    let mut cut = text.len();
+    let mut pos = 0;
+    for line in text.lines() {
+        let start = pos;
+        pos += line.len() + 1;
+        if line.starts_with(prefix) {
+            seen += 1;
+            if seen == occurrence {
+                cut = start + line.len() + 1;
+                break;
+            }
+        }
+    }
+    assert_eq!(seen, occurrence, "record {prefix} x{occurrence} not found");
+    fs::write(&path, &text[..cut]).unwrap();
+}
+
+/// Simulates disk damage in the middle of a record: its checksum no longer matches.
+fn damage_record(state: &Path, run: &str, index: usize) {
+    let path = journal_path(state, run);
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let (body, _) = lines[index].rsplit_once('\t').unwrap();
+    lines[index] = format!("{body}\t{:0>16}", "0");
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
+/// Simulates tampering: the record is replaced, keeping a valid checksum.
+fn rewrite_record(state: &Path, run: &str, index: usize, fields: &[String]) {
+    let path = journal_path(state, run);
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let body = fields.join("\t");
+    lines[index] = format!("{body}\t{}", &sha256_hex(body.as_bytes())[..16]);
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
+/// Commands that run something inside the lab distro, checks included.
+fn inside_lab(fake: &Fake) -> usize {
+    fake.wsl_commands().iter().filter(|line| line.contains("--distribution wwm-lab")).count()
+}
+
+fn codes(outcome: &win_wsl_manager_engine::host::Outcome) -> Vec<&str> {
+    outcome.problems.iter().map(|problem| problem.code.as_str()).collect()
+}
+
+// ---------------------------------------------------------------- ownership and crashes
+
+#[test]
+fn a_distro_missing_from_the_registry_is_never_used() {
+    let (_temp, fake) = Fake::new("ghost");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.ghosts.borrow_mut().insert(LAB.to_string());
+    let first = apply(&fake, &executor, LAB);
+    assert_eq!((first.state, codes(&first)), (RunState::Partial, vec!["distro-missing"]));
+    assert_eq!(inside_lab(&fake), 0);
+    let run = first.run.unwrap();
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "not-owned");
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Partial);
+    assert_eq!(inside_lab(&fake), 0);
+}
+
+#[test]
+fn resuming_never_queries_a_distro_that_took_the_name() {
+    let (_temp, fake) = Fake::new("resume-moved");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.windows.borrow_mut().push_back(Window::ExitRoot);
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    fake.rename_to_new_guid(LAB);
+    let before = inside_lab(&fake);
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec!["distro-changed"]));
+    assert_eq!(inside_lab(&fake), before, "not even a check may start the other distro");
+}
+
+#[test]
+fn ownership_is_checked_again_between_the_two_guest_commands() {
+    let (_temp, fake) = Fake::new("swap-guest");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.swap_after_delivery.set(true);
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec!["distro-changed"]));
+    assert_eq!(fake.conf_of(LAB), None, "the other distro was not configured");
+}
+
+#[test]
+fn a_crash_while_resuming_leaves_the_run_interrupted() {
+    let (_temp, fake) = Fake::new("resume-crash");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    fake.0.windows.borrow_mut().push_back(Window::ExitRoot);
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    resume(&fake, &executor, &run);
+    truncate_after(&state, &run, "resume\t", 1);
+    assert_eq!(executor.runs().unwrap()[0].state, RunState::Interrupted);
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+}
+
+#[test]
+fn a_crash_right_after_unregistering_is_settled_without_repeating_it() {
+    let (_temp, fake) = Fake::new("remove-crash");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    let removal = executor.removal(&fake, &run).unwrap();
+    apply_remove(&executor, &fake, &removal);
+    truncate_after(&state, &run, "remove\t", 1);
+    assert_eq!(executor.runs().unwrap()[0].state, RunState::RemovalIncomplete);
+    // Meanwhile the user reuses the name: that distro must survive.
+    fake.register(LAB);
+    let removal = executor.removal(&fake, &run).unwrap();
+    assert_eq!(apply_remove(&executor, &fake, &removal).state, RunState::Removed);
+    let unregisters = fake.wsl_commands().iter().filter(|line| line.contains("--unregister")).count();
+    assert_eq!(unregisters, 1);
+    assert_eq!(fake.0.registry.borrow().len(), 2);
+}
+
+#[test]
+fn a_registry_failure_midway_has_a_stable_code() {
+    let (_temp, fake) = Fake::new("registry-midway");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let breaking = fake.clone();
+    let outcome = apply_with(&fake, &executor, LAB, &Cancel::default(), &mut |event: &Event| {
+        if *event == Event::Checked("distro".into()) {
+            *breaking.0.registry_error.borrow_mut() = Some("some detail".into());
+        }
+    });
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec!["registry-unreadable"]));
+    assert_eq!(inside_lab(&fake), 0);
+}
+
+#[test]
+fn the_engine_distro_is_recognised_in_any_letter_case() {
+    let (_temp, fake) = Fake::new("engine-case");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    *fake.0.env_distro.borrow_mut() = "WWM-Lab".to_string();
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "running-distro");
+}
+
+#[test]
+fn an_empty_guest_program_is_refused_before_anything_runs() {
+    let (_temp, fake) = Fake::new("no-guest");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan_id = consented_plan_id(&fake, LAB);
+    let catalog = Catalog::builtin();
+    let result = executor.apply(&fake, &catalog, "wsl-base", LAB, &plan_id, b"", &Cancel::default(), &mut |_| {});
+    assert_eq!(result.unwrap_err().code, "guest-missing");
+    assert!(executor.runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_program_that_exits_without_reading_stdin_reports_its_exit_code() {
+    let host = RealHost { wsl: "/bin/sh".into(), powershell: "/bin/false".into(), dir: None };
+    let output = host.run_stdin(&["-c".into(), "exit 3".into()], &vec![0; 4 << 20]).unwrap();
+    assert_eq!(output.exit_code, Some(3));
+}
+
+#[test]
+fn a_distro_installed_again_after_being_deleted_by_hand_is_owned() {
+    let (_temp, fake) = Fake::new("reinstall");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    truncate_after(&state, &run, "owned\t", 1);
+    fake.unregister(LAB);
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+    let removal = executor.removal(&fake, &run).unwrap();
+    assert_eq!(apply_remove(&executor, &fake, &removal).state, RunState::Removed);
+    assert_eq!(fake.0.registry.borrow().len(), 1);
+}
+
+#[test]
+fn an_owned_distro_with_another_name_is_not_installed_again() {
+    let (_temp, fake) = Fake::new("renamed");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    truncate_after(&state, &run, "owned\t", 1);
+    fake.0.registry.borrow_mut()[1].1 = "renamed".to_string();
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec!["distro-changed"]));
+    assert_eq!(fake.0.registry.borrow().len(), 2);
+}
+
+#[test]
+fn an_uncertain_run_stays_uncertain_until_it_is_settled() {
+    let (_temp, fake) = Fake::new("still-uncertain");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.create_on_fail.set(true);
+    fake.fail_next("distro");
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    *fake.0.registry_error.borrow_mut() = Some("x".into());
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Uncertain);
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let cancelled = executor.resume(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(cancelled.state, RunState::Uncertain);
+    assert_eq!(executor.close(&run).unwrap().state, RunState::Closed);
+}
+
+#[test]
+fn a_failed_reinstall_stays_uncertain_until_it_is_settled() {
+    let (_temp, fake) = Fake::new("reinstall-uncertain");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    truncate_after(&state, &run, "owned\t", 1);
+    fake.unregister(LAB);
+    fake.0.create_on_fail.set(true);
+    fake.fail_next("distro");
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Uncertain);
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let cancelled = executor.resume(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(cancelled.state, RunState::Uncertain);
+    *fake.0.registry_error.borrow_mut() = Some("x".into());
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Uncertain);
+    *fake.0.registry_error.borrow_mut() = None;
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "not-owned");
+    assert_eq!(executor.close(&run).unwrap().state, RunState::Closed);
+    assert_eq!(fake.0.registry.borrow().len(), 2, "the unclaimed distro is untouched");
+}
+
+#[test]
+fn resuming_refuses_an_empty_guest_program() {
+    let (_temp, fake) = Fake::new("empty-resume");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.windows.borrow_mut().push_back(Window::ExitRoot);
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    let result = executor.resume(&fake, &run, b"", &Cancel::default(), &mut |_| {});
+    assert_eq!(result.unwrap_err().code, "guest-missing");
+    assert_eq!(executor.runs().unwrap()[0].state, RunState::Partial);
+}
+
+#[test]
+fn a_guest_program_that_was_not_delivered_is_not_run() {
+    let (_temp, fake) = Fake::new("no-delivery");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.fail_next("delivery");
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec!["guest-delivery"]));
+    assert_eq!(fake.conf_of(LAB), None);
+    assert_eq!(resume(&fake, &executor, &outcome.run.unwrap()).state, RunState::Done);
+}
+
+// ---------------------------------------------------------------- the executor
+
+#[test]
+fn a_consented_plan_runs_in_order_and_finishes_done() {
+    let (_temp, fake) = Fake::new("happy");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = events.clone();
+    let outcome = apply_with(&fake, &executor, LAB, &Cancel::default(), &mut |event: &Event| {
+        seen.borrow_mut().push(event.clone())
+    });
+
+    assert_eq!(outcome.state, RunState::Done);
+    assert_eq!(
+        events.borrow().iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
+        [
+            "Started(\"wsl2\")",
+            "Checked(\"wsl2\")",
+            "Started(\"distro\")",
+            "Checked(\"distro\")",
+            "Started(\"linux-user\")",
+            "Checked(\"linux-user\")",
+            "Started(\"wsl-conf\")",
+            "Checked(\"wsl-conf\")",
+            "Started(\"distro-restart\")",
+            "Checked(\"distro-restart\")",
+        ]
+    );
+    // The exact commands, in order, with their runner mode. No shell, no surprises. The two
+    // detection rounds (consent and re-plan) run the same four read-only probes first.
+    assert_eq!(
+        &fake.wsl_commands()[8..],
+        [
+            "readonly --version",
+            "attached --install Ubuntu-26.04 --name wwm-lab --no-launch --version 2",
+            "readonly --list --verbose",
+            "attached --distribution wwm-lab",
+            "readonly --distribution wwm-lab --exec /usr/bin/id -u",
+            "readonly --distribution wwm-lab --exec /usr/bin/cat /etc/os-release",
+            "stdin --distribution wwm-lab --user root --exec /usr/bin/install -D -m 0755 /dev/stdin /usr/local/lib/win-wsl-manager/wwm-guest",
+            "stdin --distribution wwm-lab --user root --exec /usr/local/lib/win-wsl-manager/wwm-guest wwm-lab",
+            "readonly --distribution wwm-lab --exec /usr/bin/cat /etc/wsl.conf",
+            "attached --terminate wwm-lab",
+            "readonly --distribution wwm-lab --exec /usr/bin/ps -p 1 -o comm=",
+        ]
+    );
+    assert_eq!(fake.0.delivered.borrow()[LAB], GUEST);
+    // The run owns the new distro and only it; the default distro is untouched.
+    let registry = fake.0.registry.borrow().clone();
+    assert_eq!(registry.len(), 2);
+    assert_eq!(registry[0].0, fake.0.default.borrow().clone(), "DevTop is still the default");
+    let run = outcome.run.unwrap();
+    let state = &_temp.0.join("state");
+    let journal = records(state, &run);
+    // Ownership is durable before any check, and the GUIDs that existed before are recorded.
+    let owned_at = journal.iter().position(|r| r[0] == "owned").unwrap();
+    let checked_at = journal.iter().position(|r| r[0] == "checked" && r[1] == "1").unwrap();
+    assert!(owned_at < checked_at, "ownership is durable before any check");
+    let pre: Vec<&str> = journal.iter().filter(|r| r[0] == "pre").map(|r| r[1].as_str()).collect();
+    assert_eq!(pre, ["aaaaaaaa-0001-0002-0003-000000000001"]);
+    assert_eq!(journal.last().unwrap()[0], "end");
+    assert_eq!(journal.last().unwrap()[1], "done");
+    // The recorded answer points at the durable-core run, and systemd is on after the restart.
+    let answer = journal.iter().find(|r| r[0] == "answer").unwrap();
+    assert_eq!(answer[2], "applied");
+    let g2_run = answer[3].clone();
+    let g2 = Journal::read(&fake.g2_state(LAB).join("runs").join(&g2_run).join("journal")).unwrap();
+    assert!(g2.iter().any(|record| record[0] == "plan" && record[1] == "wsl-conf"));
+    // And no restart step was skipped.
+    assert!(journal.iter().all(|r| r[0] != "skipped"));
+    // Ownership was re-verified before every later command that names the distro (D5).
+    assert_eq!(fake.registry_reads(), 14, "apply + distro pre/post + three verifications");
+}
+
+#[test]
+fn the_journal_records_results_and_never_command_output() {
+    let (_temp, fake) = Fake::new("journal");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan_id = consented_plan_id(&fake, LAB);
+    let outcome = {
+        let result = executor.apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {});
+        outcome(result)
+    };
+    let run = outcome.run.unwrap();
+    let text = journal_text(&_temp.0.join("state"), &run);
+    for secret in [
+        "VERSION_ID",
+        "PRETTY_NAME",
+        "systemd=true",
+        "microsoft-standard",
+        &format!("{}/fs", _temp.0.display()),
+    ] {
+        assert!(!text.contains(secret), "journal leaks output: {secret}");
+    }
+    // What is recorded: steps, commands, exit codes, consent, results.
+    let journal = records(&_temp.0.join("state"), &run);
+    let begin = &journal[0];
+    assert_eq!(begin[0], "begin");
+    assert_eq!(begin[1], "host-1");
+    assert_eq!(begin[2], plan_id, "the consented plan id is recorded");
+    assert_eq!(begin[4], LAB);
+    let exits: Vec<&Vec<String>> = journal.iter().filter(|r| r[0] == "exit").collect();
+    assert_eq!(exits.len(), 5, "every command's exit code (the platform step runs none)");
+    assert!(exits.iter().all(|r| r[3] == "0"));
+    let run_ids: Vec<_> = executor.runs().unwrap();
+    assert_eq!(run_ids.len(), 1);
+    assert_eq!(run_ids[0].state, RunState::Done);
+    assert_eq!(run_ids[0].distro, LAB);
+}
+
+#[test]
+fn a_stale_consent_is_refused_before_anything_is_created() {
+    let (_temp, fake) = Fake::new("stale");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let other_plan = consented_plan_id(&fake, "wwm-other");
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &other_plan, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    assert!(executor.runs().unwrap().is_empty(), "no run was created");
+    assert!(
+        !fake.wsl_commands().iter().any(|line| line.starts_with("attached") || line.starts_with("stdin")),
+        "no step command ran"
+    );
+}
+
+#[test]
+fn a_blocked_plan_is_refused() {
+    let (_temp, fake) = Fake::new("blocked");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan_id = consented_plan_id(&fake, DEVTOP);
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", DEVTOP, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "plan-blocked");
+    assert!(executor.runs().unwrap().is_empty());
+    // DevTop is never touched.
+    assert!(
+        !fake.wsl_commands().iter().any(|line| line.starts_with("attached") || line.starts_with("stdin"))
+    );
+}
+
+#[test]
+fn an_unreadable_registry_refuses_the_apply() {
+    let (_temp, fake) = Fake::new("registry");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    *fake.0.registry_error.borrow_mut() = Some("access denied".to_string());
+    let plan_id = consented_plan_id(&fake, LAB);
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "registry-unreadable");
+    assert!(executor.runs().unwrap().is_empty());
+}
+
+#[test]
+fn a_name_that_is_only_in_the_registry_is_refused() {
+    let (_temp, fake) = Fake::new("registry-only");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.registry.borrow_mut().push(("bbbbbbbb-0001-0002-0003-000000000002".to_string(), LAB.to_string()));
+    fake.0.hidden.borrow_mut().insert(LAB.to_string());
+    let plan_id = consented_plan_id(&fake, LAB);
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "distro-exists");
+    assert!(executor.runs().unwrap().is_empty());
+}
+
+#[test]
+fn an_interrupted_run_blocks_the_next_apply_until_it_is_settled() {
+    let (_temp, fake) = Fake::new("unsettled");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    // The first run is cancelled after the platform check, so the distro does not exist yet.
+    let cancel = Cancel::default();
+    let outcome = apply_with(&fake, &executor, LAB, &cancel, &mut |event| {
+        if matches!(event, Event::Checked(step) if step == "wsl2") {
+            cancel.cancel();
+        }
+    });
+    assert_eq!(outcome.state, RunState::Cancelled);
+    let run = outcome.run.unwrap();
+    // A crash right after the first step started leaves the run interrupted.
+    truncate_after(&_temp.0.join("state"), &run, "started\t0", 1);
+    let plan_id = consented_plan_id(&fake, "wwm-other");
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", "wwm-other", &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "unfinished-run");
+    // Resuming settles it, and then a new apply is accepted.
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Done);
+    let second = apply(&fake, &executor, "wwm-other");
+    assert_eq!(second.state, RunState::Done);
+    assert_ne!(second.run.unwrap(), run);
+}
+
+#[test]
+fn a_crash_after_the_ownership_record_resumes_with_checks_only() {
+    let (_temp, fake) = Fake::new("crash-owned");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let outcome = apply(&fake, &executor, LAB);
+    let run = outcome.run.unwrap();
+    truncate_after(&_temp.0.join("state"), &run, "owned", 1);
+    let installs_before = fake
+        .wsl_commands()
+        .iter()
+        .filter(|line| line.contains("--install Ubuntu-26.04"))
+        .count();
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Done);
+    // The install is never repeated once the distro is owned (D6).
+    let installs_after = fake
+        .wsl_commands()
+        .iter()
+        .filter(|line| line.contains("--install Ubuntu-26.04"))
+        .count();
+    assert_eq!(installs_before, 1);
+    assert_eq!(installs_after, 1);
+    // The run ends owning the same distro.
+    let journal = records(&_temp.0.join("state"), &run);
+    assert_eq!(journal.iter().filter(|r| r[0] == "owned").count(), 1);
+}
+
+#[test]
+fn a_crash_before_the_install_command_runs_it_again() {
+    let (_temp, fake) = Fake::new("crash-install");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    // The first attempt fails at the distro step (a transient failure, not a real one).
+    fake.fail_next("distro");
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Partial);
+    let run = outcome.run.unwrap();
+    // The crash cut happens before the exit was ever written: the journal ends at `started`.
+    truncate_after(&_temp.0.join("state"), &run, "started\t1", 1);
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Done);
+    let installs = fake.wsl_commands().iter().filter(|line| line.contains("--install Ubuntu-26.04")).count();
+    assert_eq!(installs, 2, "the distro install ran again after the crash");
+}
+
+/// The install ran but the crash came before the ownership record: the name now belongs to a
+/// distro this run does not own, so nothing is adopted (D5).
+#[test]
+fn a_crash_after_the_install_command_leaves_the_run_uncertain() {
+    let (_temp, fake) = Fake::new("crash-exit");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    // The install fails but WSL created the distro anyway; the run answers `uncertain`.
+    fake.fail_next("distro");
+    fake.0.create_on_fail.set(true);
+    let outcome = apply(&fake, &executor, LAB);
+    let run = outcome.run.unwrap();
+    truncate_after(&_temp.0.join("state"), &run, "exit\t1\t0", 1);
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Uncertain);
+    let state = &_temp.0.join("state");
+    let journal = records(state, &run);
+    assert!(journal.iter().all(|r| r[0] != "owned"), "nothing is adopted");
+    // No later command touched the distro.
+    let commands = fake.wsl_commands();
+    assert!(!commands.iter().any(|line| line.contains("--distribution")));
+    assert!(!commands.iter().any(|line| line.contains("--terminate")));
+    // It stays uncertain on every resume while the unclaimed distro exists (D6).
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Uncertain);
+}
+
+#[test]
+fn a_crash_between_the_guest_commands_asks_the_guest_again() {
+    let (_temp, fake) = Fake::new("crash-guest");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let outcome = apply(&fake, &executor, LAB);
+    let run = outcome.run.unwrap();
+    // The delivery ran, the guest did not answer yet.
+    truncate_after(&_temp.0.join("state"), &run, "exit\t3\t0", 1);
+    let deliveries = fake
+        .wsl_commands()
+        .iter()
+        .filter(|line| line.contains("/usr/bin/install"))
+        .count();
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Done);
+    let again = fake.wsl_commands().iter().filter(|line| line.contains("/usr/bin/install")).count();
+    assert_eq!(again, deliveries + 1, "the guest commands run again to collect the answer");
+    assert!(fake.wsl_commands().iter().any(|line| line.contains("--terminate")), "the restart still runs");
+}
+
+#[test]
+fn a_crash_after_the_guest_answer_does_not_repeat_the_guest() {
+    let (_temp, fake) = Fake::new("crash-answer");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let outcome = apply(&fake, &executor, LAB);
+    let run = outcome.run.unwrap();
+    truncate_after(&_temp.0.join("state"), &run, "answer\t3", 1);
+    let guest_runs = fake
+        .wsl_commands()
+        .iter()
+        .filter(|line| line.contains(guest::GUEST_INSTALL_PATH) && !line.contains("/usr/bin/install"))
+        .count();
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Done);
+    let guest_runs_after = fake
+        .wsl_commands()
+        .iter()
+        .filter(|line| line.contains(guest::GUEST_INSTALL_PATH) && !line.contains("/usr/bin/install"))
+        .count();
+    assert_eq!(guest_runs, guest_runs_after, "the answer is already recorded");
+    // The step is not run again, only checked and finished.
+    let deliveries = fake.wsl_commands().iter().filter(|line| line.contains("/usr/bin/install")).count();
+    assert_eq!(deliveries, 1);
+}
+
+/// A distro with the planned name appeared but this run does not own it: `uncertain`, never
+/// adopted, never changed, never removed; only `close` settles it (D5, D12).
+#[test]
+fn an_unowned_distro_is_never_adopted_and_close_settles_the_run() {
+    let (_temp, fake) = Fake::new("unowned");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.fail_next("distro");
+    fake.0.create_on_fail.set(true);
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Uncertain);
+    assert_eq!(outcome.problems[0].code, "distro-unowned");
+    let run = outcome.run.unwrap();
+    let state = &_temp.0.join("state");
+    let journal = records(state, &run);
+    assert!(journal.iter().all(|r| r[0] != "owned"));
+    assert_eq!(journal.last().unwrap()[1], "uncertain");
+    // Nothing else ran: no window, no guest, no restart. DevTop is untouched.
+    let commands = fake.wsl_commands();
+    assert!(!commands.iter().any(|line| line.contains("--distribution")));
+    assert!(!commands.iter().any(|line| line.contains("--terminate")));
+    assert!(fake.conf_of(DEVTOP).is_none() || fake.systemd_enabled(DEVTOP) == false);
+    // Removal refuses: nothing is owned (D11).
+    let error = executor.removal(&fake, &run).unwrap_err();
+    assert_eq!(error.code, "not-owned");
+    // The run blocks a new apply until the user settles it by hand (D12).
+    let plan_id = consented_plan_id(&fake, "wwm-other");
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", "wwm-other", &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "unfinished-run");
+    // Close ends the run without touching anything (D12).
+    let closed = executor.close(&run).unwrap();
+    assert_eq!(closed.state, RunState::Closed);
+    let error = executor.close(&run).unwrap_err();
+    assert_eq!(error.code, "not-closable");
+    // And a new apply is accepted again.
+    let second = apply(&fake, &executor, "wwm-other");
+    assert_eq!(second.state, RunState::Done);
+}
+
+#[test]
+fn a_name_moved_to_another_guid_refuses_the_following_commands() {
+    let (_temp, fake) = Fake::new("moved");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let events = Rc::new(RefCell::new(None));
+    let seen = events.clone();
+    let cancel = Cancel::default();
+    let outcome = apply_with(&fake, &executor, LAB, &cancel, &mut |event| {
+        if matches!(event, Event::Checked(step) if step == "distro") {
+            cancel.cancel();
+            *seen.borrow_mut() = Some(event.clone());
+        }
+    });
+    assert_eq!(outcome.state, RunState::Cancelled);
+    // The user registered another distro under the same name; the owned one is gone.
+    fake.rename_to_new_guid(LAB);
+    let resumed = resume(&fake, &executor, &outcome.run.unwrap());
+    assert_eq!(resumed.state, RunState::Partial);
+    assert_eq!(resumed.problems[0].step, "linux-user");
+    assert_eq!(resumed.problems[0].code, "distro-changed");
+    // The engine never removed anything itself, and DevTop is untouched.
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--unregister")));
+    assert_eq!(fake.0.registry.borrow()[0].0, fake.0.default.borrow().clone());
+}
+
+/// The window's exit code is ignored; the checks decide (D8). A default user that is still root
+/// leaves the run partial, and resuming opens the window again.
+#[test]
+fn a_root_default_user_leaves_the_run_partial_until_the_user_is_created() {
+    let (_temp, fake) = Fake::new("root-user");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.windows.borrow_mut().push_back(Window::ExitRoot);
+    fake.0.windows.borrow_mut().push_back(Window::ExitRoot);
+    fake.0.windows.borrow_mut().push_back(Window::CreateUser(1000));
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Partial);
+    assert_eq!(outcome.problems[0].code, "still-root");
+    let run = outcome.run.unwrap();
+    let state = &_temp.0.join("state");
+    let journal = records(state, &run);
+    // The window's exit code was recorded, but the checks decided.
+    assert!(journal.iter().any(|r| r[0] == "exit" && r[1] == "2"));
+    assert_eq!(journal.last().unwrap()[1], "partial");
+    // Resuming with the same answer opens the window again and stays partial.
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Partial);
+    let windows = fake.wsl_commands().iter().filter(|line| line.as_str() == "attached --distribution wwm-lab").count();
+    assert_eq!(windows, 2, "the window opened again on resume");
+    // The third queued action creates the user, so the next resume finishes the run.
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+    let windows = fake.wsl_commands().iter().filter(|line| line.as_str() == "attached --distribution wwm-lab").count();
+    assert_eq!(windows, 3, "the window opened three times");
+}
+
+/// systemd was already enabled when the distro was created: the guest answers kept and the
+/// restart is recorded as skipped (D10).
+#[test]
+fn a_kept_answer_skips_the_restart() {
+    let (_temp, fake) = Fake::new("kept");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    *fake.0.preenabled_conf.borrow_mut() = Some("[boot]\nsystemd=true\n".to_string());
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Done);
+    let run = outcome.run.unwrap();
+    let state = &_temp.0.join("state");
+    let journal = records(state, &run);
+    let answer = journal.iter().find(|r| r[0] == "answer").unwrap();
+    assert_eq!(answer[2], "kept");
+    let skipped = journal.iter().find(|r| r[0] == "skipped").unwrap();
+    assert_eq!(skipped[1], "4", "the restart step is the skipped one");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--terminate")));
+    // The run is done and removable: the owned distro is still under the same name.
+    let removal = executor.removal(&fake, &run).unwrap();
+    assert_eq!(removal.distro(), LAB);
+}
+
+/// A `[boot]` section with another intent: the guest answers review, the run stops as partial
+/// without writing, and resuming after the user fixes the file finishes the run (D9).
+#[test]
+fn a_review_answer_stops_the_run_without_writing() {
+    let (_temp, fake) = Fake::new("review");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    *fake.0.preenabled_conf.borrow_mut() = Some("[boot]\nsystemd=false\n".to_string());
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Partial);
+    assert_eq!(outcome.problems[0].code, "review");
+    assert_eq!(fake.conf_of(LAB).as_deref(), Some("[boot]\nsystemd=false\n"), "nothing was written");
+    let run = outcome.run.unwrap();
+    let state = &_temp.0.join("state");
+    let journal = records(state, &run);
+    assert_eq!(journal.iter().find(|r| r[0] == "answer").unwrap()[2], "review");
+    assert_eq!(journal.last().unwrap()[1], "partial");
+    // The user fixes the file by hand; the guest then answers kept and the restart is skipped.
+    fs::write(fake.distro_root(LAB).join("etc/wsl.conf"), "[boot]\nsystemd=true\n").unwrap();
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--terminate")));
+}
+
+/// An unreadable config makes the guest answer `error read-conf`; the run stops as partial
+/// with the guest's code, and resumes once the file is readable again (D9).
+#[test]
+fn a_guest_error_stops_the_run_with_the_guest_code() {
+    let (_temp, fake) = Fake::new("guest-error");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.windows.borrow_mut().push_back(Window::ExitRoot);
+    fake.0.windows.borrow_mut().push_back(Window::CreateUser(1000));
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Partial, "the first window left root as the default");
+    let run = outcome.run.unwrap();
+    // The user breaks the config before the guest step runs.
+    let conf = fake.distro_root(LAB).join("etc/wsl.conf");
+    fs::create_dir(&conf).unwrap();
+    let resumed = resume(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::Partial);
+    assert_eq!(resumed.problems[0].code, "read-conf");
+    let journal = records(&_temp.0.join("state"), &run);
+    let answer = journal.iter().filter(|r| r[0] == "answer").last().unwrap();
+    assert_eq!(answer[2], "error");
+    assert_eq!(answer[3], "read-conf");
+    // Once the file is readable the guest applies the block and the run finishes.
+    fs::remove_dir(&conf).unwrap();
+    fs::write(&conf, "[user]\ndefault=a\n").unwrap();
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+}
+
+#[test]
+fn a_garbage_guest_answer_stops_the_run_and_never_reaches_the_journal() {
+    let (_temp, fake) = Fake::new("guest-garbage");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    fake.0.garbage_answer.set(true);
+    let outcome = apply(&fake, &executor, LAB);
+    assert_eq!(outcome.state, RunState::Partial);
+    assert_eq!(outcome.problems[0].code, "guest-answer");
+    let run = outcome.run.unwrap();
+    let text = journal_text(&_temp.0.join("state"), &run);
+    assert!(!text.contains("hello, I am not the guest"), "output never reaches the journal");
+    assert!(records(&_temp.0.join("state"), &run).iter().all(|r| r[0] != "answer"));
+    // Resuming asks the guest again; with the garbage gone the run finishes.
+    fake.0.garbage_answer.set(false);
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+}
+
+#[test]
+fn removal_describes_and_removes_only_the_owned_distro() {
+    let (_temp, fake) = Fake::new("removal");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let result = apply(&fake, &executor, LAB);
+    let run = result.run.unwrap();
+    let owned = records(&_temp.0.join("state"), &run).iter().find(|r| r[0] == "owned").unwrap()[1].clone();
+    let removal: Removal = executor.removal(&fake, &run).unwrap();
+    assert_eq!(removal.distro(), LAB);
+    assert_eq!(removal.guid(), owned);
+    assert_eq!(
+        removal.command,
+        [r"C:\Windows\System32\wsl.exe".to_string(), "--unregister".to_string(), LAB.to_string()]
+    );
+    assert!(removal.describe().contains("--unregister wwm-lab"));
+    assert!(removal.describe().contains(&owned));
+    let commands_before = fake.wsl_commands().len();
+    let done = apply_remove(&executor, &fake, &removal);
+    assert_eq!(done.state, RunState::Removed);
+    assert!(!fake.0.registry.borrow().iter().any(|(_, name)| name == LAB), "only the owned distro");
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == DEVTOP), "DevTop stays");
+    assert!(fake.distro_root(LAB).join("etc/wsl.conf").metadata().is_err(), "the distro fs is gone");
+    assert!(fake.g2_state(LAB).metadata().is_err(), "the durable-core journal inside is gone too");
+    assert!(fake.wsl_commands().iter().skip(commands_before).any(|line| line.contains("--unregister wwm-lab")));
+    // Removing again is idempotent when the GUID is gone (D11).
+    let again = apply_remove(&executor, &fake, &removal);
+    assert_eq!(again.state, RunState::Removed);
+    assert_eq!(fake.wsl_commands().iter().filter(|l| l.contains("--unregister")).count(), 1);
+}
+
+#[test]
+fn removal_refuses_when_the_name_no_longer_belongs_to_the_owned_distro() {
+    let (_temp, fake) = Fake::new("removal-refusal");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let result = apply(&fake, &executor, LAB);
+    let run = result.run.unwrap();
+    let removal = executor.removal(&fake, &run).unwrap();
+    // The name now belongs to another distro: refuse, and remove nothing.
+    fake.rename_to_new_guid(LAB);
+    let error = executor.remove(&fake, &removal, &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "distro-changed");
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB), "nothing was removed");
+    let error = executor.removal(&fake, &run).unwrap_err();
+    assert_eq!(error.code, "distro-changed");
+}
+
+/// The distro the engine runs in is never removed (D11).
+#[test]
+fn the_engine_distro_is_never_removed() {
+    let (_temp, fake) = Fake::new("engine-distro");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let result = apply(&fake, &executor, LAB);
+    let run = result.run.unwrap();
+    *fake.0.env_distro.borrow_mut() = LAB.to_string();
+    let error = executor.removal(&fake, &run).unwrap_err();
+    assert_eq!(error.code, "running-distro");
+    let removal = {
+        *fake.0.env_distro.borrow_mut() = DEVTOP.to_string();
+        executor.removal(&fake, &run).unwrap()
+    };
+    *fake.0.env_distro.borrow_mut() = LAB.to_string();
+    let error = executor.remove(&fake, &removal, &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "running-distro");
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB), "nothing was removed");
+}
+
+/// A failed removal is `removal-incomplete`, can be retried, and blocks a new apply until done
+/// (D11, D12).
+#[test]
+fn a_failed_removal_is_retried_and_blocks_the_apply_until_done() {
+    let (_temp, fake) = Fake::new("removal-retry");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let result = apply(&fake, &executor, LAB);
+    let run = result.run.unwrap();
+    let removal = executor.removal(&fake, &run).unwrap();
+    fake.fail_next("unregister");
+    let partial = apply_remove(&executor, &fake, &removal);
+    assert_eq!(partial.state, RunState::RemovalIncomplete);
+    assert_eq!(partial.problems[0].code, "removal-incomplete");
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+    // An unfinished removal blocks a new apply.
+    let plan_id = consented_plan_id(&fake, "wwm-other");
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", "wwm-other", &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "unfinished-run");
+    // Retrying finishes it.
+    let done = apply_remove(&executor, &fake, &removal);
+    assert_eq!(done.state, RunState::Removed);
+    assert!(!fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+    // And a new apply is accepted again.
+    let next = outcome(executor.apply(&fake, &Catalog::builtin(), "wsl-base", "wwm-other", &plan_id, GUEST, &Cancel::default(), &mut |_| {}));
+    assert_eq!(next.state, RunState::Done);
+}
+
+#[test]
+fn cancellation_stops_between_steps_and_resume_continues() {
+    let (_temp, fake) = Fake::new("cancel");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let cancel = Cancel::default();
+    let outcome = apply_with(&fake, &executor, LAB, &cancel, &mut |event| {
+        if matches!(event, Event::Checked(step) if step == "linux-user") {
+            cancel.cancel();
+        }
+    });
+    assert_eq!(outcome.state, RunState::Cancelled);
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("/usr/bin/install")), "the guest never ran");
+    let run = outcome.run.unwrap();
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+    let journal = records(&_temp.0.join("state"), &run);
+    assert_eq!(journal.last().unwrap()[1], "done");
+}
+
+#[test]
+fn a_damaged_journal_is_refused() {
+    let (_temp, fake) = Fake::new("damage");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let outcome = apply(&fake, &executor, LAB);
+    let run = outcome.run.unwrap();
+    // Corrupt a middle record: the checksum no longer matches.
+    damage_record(&_temp.0.join("state"), &run, 3);
+    let error = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "journal-corrupt");
+    assert!(executor.runs().is_err(), "a damaged journal is never guessed around");
+}
+
+#[test]
+fn altered_steps_are_detected_as_plan_changed() {
+    let (_temp, fake) = Fake::new("altered");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let cancel = Cancel::default();
+    let outcome = apply_with(&fake, &executor, LAB, &cancel, &mut |event| {
+        if matches!(event, Event::Checked(step) if step == "distro") {
+            cancel.cancel();
+        }
+    });
+    assert_eq!(outcome.state, RunState::Cancelled);
+    let run = outcome.run.unwrap();
+    let state = &_temp.0.join("state");
+    // Tamper with a check of the linux-user step, keeping a valid checksum.
+    let index = records(state, &run).iter().position(|r| r[0] == "check").unwrap();
+    let mut fields = records(state, &run)[index].clone();
+    let last = fields.len() - 1;
+    fields[last] = "exactly|systemd".to_string();
+    rewrite_record(state, &run, index, &fields);
+    let error = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "plan-changed");
+}
+
+#[test]
+fn the_store_lock_refuses_a_second_operation() {
+    let (_temp, fake) = Fake::new("lock");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let _lock = Store::open(&_temp.0.join("state")).unwrap().lock().unwrap();
+    let plan_id = consented_plan_id(&fake, LAB);
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "locked");
+}
+
+// ---------------------------------------------------------------- RealHost with fake scripts
+
+#[test]
+fn real_host_passes_argv_as_an_array_and_never_a_shell() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-argv", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("wsl-fake");
+    fs::write(
+        &script,
+        "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"$0.log\"; done\necho captured\nexit 7\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let host = win_wsl_manager_engine::host::RealHost {
+        wsl: script.clone(),
+        powershell: script.clone(),
+        dir: None,
+    };
+    let args: Vec<String> = ["--list", "--verbose"].iter().map(|s| s.to_string()).collect();
+    let output = host.run_read_only(&args, Duration::from_secs(5)).unwrap();
+    assert_eq!(output.exit_code, Some(7));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "captured");
+    let logged = fs::read_to_string(dir.join("wsl-fake.log")).unwrap();
+    assert_eq!(logged.lines().collect::<Vec<_>>(), ["--list", "--verbose"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_host_delivers_stdin_and_propagates_the_exit() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-stdin", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("wsl-fake");
+    fs::write(&script, "#!/bin/sh\ncat > \"$0.out\"\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    let args: Vec<String> = ["--distribution", "x", "--exec", "install"].iter().map(|s| s.to_string()).collect();
+    let output = host.run_stdin(&args, GUEST).unwrap();
+    assert_eq!(output.exit_code, Some(0));
+    assert_eq!(fs::read(dir.join("wsl-fake.out")).unwrap(), GUEST);
+    // Attached commands run without a timeout and report the exit code.
+    fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
+    let output = host.run_attached(&args).unwrap();
+    assert_eq!(output.exit_code, Some(3));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_host_times_out_and_refuses_foreign_programs() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-time", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("wsl-fake");
+    fs::write(&script, "#!/bin/sh\nsleep 2\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    let args: Vec<String> = ["--sleep"].iter().map(|s| s.to_string()).collect();
+    let output = host.run_read_only(&args, Duration::from_millis(300)).unwrap();
+    assert!(output.timed_out, "the process was killed on the timeout");
+    // Any program other than the plan's two is refused.
+    let error = SystemProbe::run_bounded(&host, "/bin/other", &[], Duration::from_secs(1), 1024).unwrap_err();
+    assert!(error.contains("refused program"), "{error}");
+    // The plan's program paths are translated to the configured ones.
+    assert_eq!(SystemProbe::file_exists(&host, WSL_EXE).unwrap(), true, "the fake script stands in for wsl.exe");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_host_parses_the_registry_and_refuses_damage() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-reg", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ps-fake");
+    fs::write(&script, "#!/bin/sh\ncat \"$0.out\"\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    fs::write(
+        dir.join("ps-fake.out"),
+        "default=aaaaaaaa-0001-0002-0003-000000000001\n\
+         aaaaaaaa-0001-0002-0003-000000000001=Ubuntu-26.04\n\
+         {bbbbbbbb-0001-0002-0003-000000000002}=wwm-lab\n",
+    )
+    .unwrap();
+    let host = win_wsl_manager_engine::host::RealHost {
+        wsl: script.clone(),
+        powershell: script.clone(),
+        dir: None,
+    };
+    let registered = host.registered().unwrap();
+    assert_eq!(
+        registered,
+        [
+            Registered { guid: "aaaaaaaa-0001-0002-0003-000000000001".into(), name: DEVTOP.into() },
+            Registered { guid: "bbbbbbbb-0001-0002-0003-000000000002".into(), name: LAB.into() },
+        ]
+    );
+    // A damaged registry output is an error, never a guess.
+    fs::write(dir.join("ps-fake.out"), "oops\n").unwrap();
+    assert!(host.registered().is_err());
+    fs::write(dir.join("ps-fake.out"), "").unwrap();
+    // Exit 0 with no distros is fine; a failing query is an error.
+    fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(host.registered().is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+

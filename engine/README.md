@@ -1,6 +1,6 @@
-# Provisioning engine core — read-only inventory and dry-run profile planner
+# Provisioning engine core — inventory, dry-run planner, and the G3 executor
 
-A standalone, dependency-free Rust crate that inspects a Windows host through WSL interop, reports installed development tools from safe OS metadata, and resolves built-in profiles into a read-only differential dry-run plan. A separate library module ([durable core](../docs/features/provisioning/durable-core.md)) applies recoverable file changes; no command uses it yet. The commands never install, write, elevate, start a stopped distro, load configs, read secrets, execute discovered tools, or execute plan steps.
+A standalone, dependency-free Rust crate that inspects a Windows host through WSL interop, reports installed development tools from safe OS metadata, resolves built-in profiles into a read-only differential dry-run plan, and carries the executor for the WSL2-plus-new-distro steps (G3) together with the `wwm-guest` program that applies `/etc/wsl.conf` inside the new distro. A separate library module ([durable core](../docs/features/provisioning/durable-core.md)) applies recoverable file changes inside a distro. The commands never install, write, elevate, start a stopped distro, load configs, read secrets, execute discovered tools, or execute plan steps: the executor is a library and no command starts a run yet ([details](../docs/features/provisioning/wsl-provisioning.md)).
 
 ## Quick path
 
@@ -29,7 +29,9 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
    cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --profile wsl-base --new-distro wwm-lab
    ```
 
-5. Run the focused public tests and fixtures:
+5. `wwm-guest <distro>` runs inside a distro and answers one line (`kept`, `applied <run-id>`, `review`, `error <code>`); it refuses a different distro than `WSL_DISTRO_NAME` before touching anything.
+
+6. Run the focused public tests and fixtures:
 
    ```bash
    cargo test --offline --manifest-path engine/Cargo.toml
@@ -50,17 +52,21 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 | Profiles | Built-in `wsl-base`, `cli`, and `devtop`; `cli` extends `wsl-base`, `devtop` extends `cli`. Includes base tools, CLI tools, language probes, and explicit unsupported `devtop` terminal/editor modules (`nerd-font`, `ghostty`, `gentle-shell-gpui`, `opencode`, `nvim-portable`, `nvim-devtop`). |
 | Resolution | Strict profile/component IDs (lowercase ASCII, digits, hyphen), deterministic dependency closure, dedup, dependency-first order, and rejection of cycles, missing dependencies, and unrecognized/hostile input before probing. |
 | Differential plan | Presence is `present`, `absent`, `unknown`, or `not-probed`; status is `present-compatible`, `planned`, `pending`, `conflict`, `unsupported`, or `blocked`. Unknown never becomes absent; absent components with unresolved pins or missing acceptance evidence stay `pending`; version constraints are enforced when a catalog supplies evidenced constraints (missing version evidence stays `pending`); WSL1 is a `conflict`; unready dependencies mark descendants `blocked`. |
-| Output safety | Profile plan JSON is deterministic, read-only (`mode: "dry-run"`, `readOnly: true`), escapes inventory metadata, contains no executable commands/argv, writes nothing, and reads no secrets. The `--new-distro` JSON does show the exact commands, but nothing can run them (`executable: false`). |
-| Tests | 102 tests: 55 for the durable core, 13 for the G3 preview, 16 existing inventory/parser/CLI tests and 18 public planner/CLI tests covering profile order/dedup, cycle/missing-dependency rejection, hostile input, differential presence, version constraints, resolved-pin planning, blocked descendants, unsupported modules, WSL1 handling, JSON escaping, bilingual help, and unchanged `detect` CLI. |
+| Output safety | Profile plan JSON is deterministic, read-only (`mode: "dry-run"`, `readOnly: true`), escapes inventory metadata, contains no executable commands/argv, writes nothing, and reads no secrets. The `--new-distro` JSON does show the exact commands (both guest commands included), but nothing can run them (`executable: false`). |
+| Host backend (`src/host.rs`) | `Host` trait: registry query (one constant read-only PowerShell script over `HKCU...Lxss`), attached runs without timeout, bounded read-only runs, runs with bytes on stdin. `RealHost` is a field-level backend: the plan's program paths are translated and any other program is refused; arguments are always an array, never a shell. |
+| Executor (`src/host.rs`) | Runs one consented `planId` behind a `Store`-backed journal: replans with fresh detection, refuses stale consent or blocked plans, records steps/commands/exit codes/consent/results (never output), owns the created distro by GUID before any check, and stops at the first failed check. States: `done`, `partial`, `cancelled`, `interrupted`, `uncertain`, `pending-restart`, `removal-incomplete`, `removed`, `closed`; `resume`, `close` and the removal flow recover. See the [feature doc](../docs/features/provisioning/wsl-provisioning.md#the-executor). |
+| Guest (`src/guest.rs`) | `wwm-guest` runs inside the new distro as root, refuses a name mismatch before opening anything, settles its own interrupted durable-core run, and answers one fixed line; a `review` answer stops the run as `partial` without writing. |
+| Tests | 164 tests: 55 for the durable core, 15 for the G3 preview, 10 for the guest program, 46 for the executor against a simulated `wsl.exe`, 4 unit tests of the executor, and the earlier inventory/parser/CLI and planner/CLI suites. |
 
 ### Safety and limits
 
-- The commands are read-only and deliberately narrow: no installs, mutations, elevation, manual examples, config loading, credential access, arbitrary binary discovery, or executing plan steps.
+- The commands are read-only and deliberately narrow: no installs, mutations, elevation, manual examples, config loading, credential access, arbitrary binary discovery, or executing plan steps. The executor and guest are libraries for the future plan-runner; no command starts a real execution.
+- The executor only ever touches the distro its run owns (by recorded GUID, still under the same name), and removal always requires the description shown to the user, plus a fresh check that the name still belongs to that GUID and that it is not the distro the engine runs in.
 - Windows interop assumes the fixed system drive path `/mnt/c`. Other mount layouts are reported as `Unknown`, not guessed.
 - Per-user installations (NVM, `~/.dotnet`, `~/.local/bin`, custom `/opt`) and non-Debian package databases are not inspected. Tools found only there stay `Unknown` when package metadata is unavailable, or `Absent` only when the inspected trusted sources succeeded and confirmed absence.
 - Built-in recipes carry no invented release pins, hashes, or acceptance evidence; absent components therefore stay `pending` until a catalog provides resolved pins and acceptance evidence. Built-in tool components declare no tool version minima because the repository has no accepted version evidence; the resolver enforces constraints when supplied (tested) and enforces the evidenced WSL2 requirement.
 - `devtop` lists representative unsupported terminal/editor modules honestly instead of claiming them installable. Optional profiles/modules from §1.2/§14 are not auto-included.
-- The inventory and profile plan intentionally emit no usernames, home paths, environment dumps, configs, secrets, or commands. Tool versions come only from package metadata, not by running each tool.
+- The inventory and profile plan intentionally emit no usernames, home paths, environment dumps, configs, secrets, or commands. Tool versions come only from package metadata, not by running each tool. The host journal records exit codes and fixed results, never command output, user names or passwords.
 - Tool status and plan states are detection aids, not acceptance proof; verification still requires the recipe acceptance flow.
 
 ## Checklist
@@ -71,18 +77,19 @@ A standalone, dependency-free Rust crate that inspects a Windows host through WS
 - [ ] `cargo run --offline --manifest-path engine/Cargo.toml -- detect` still works through `default-run`.
 - [ ] Live `wwm-plan --profile wsl-base` returns sanitized read-only JSON with no commands or secrets.
 - [ ] Probe failures and unsupported hosts are reported as `Unknown`, never `Absent`; unknown or blocked plan entries are never reported ready.
+- [ ] The executor never touches a distro its run does not own, and removal always needs its own consent.
 
 ## Next step
 
-Build the host journal and the executor for G3, then try them on a new, disposable distro. Installers and their acceptance remain separate gates.
+Agree with the user how the plan-runner command should work, then try the executor on a new, disposable distro (T4). Installers and their acceptance remain separate gates.
 
 ---
 
 ## Español
 
-# Núcleo del motor de aprovisionamiento — inventario de solo lectura y planificador dry-run
+# Núcleo del motor de aprovisionamiento — inventario, planificador dry-run y ejecutor de G3
 
-Crate Rust independiente y sin dependencias que inspecciona un host Windows mediante la interoperabilidad de WSL, informa las herramientas de desarrollo instaladas a partir de metadatos seguros del sistema operativo y resuelve perfiles integrados en un plan dry-run diferencial de solo lectura. Un módulo de biblioteca aparte ([núcleo durable](../docs/features/provisioning/durable-core.md#núcleo-durable-g2)) aplica cambios de archivos recuperables; ningún comando lo usa todavía. Los comandos nunca instalan, escriben, elevan privilegios, arrancan distros detenidas, cargan configuraciones, leen secretos, ejecutan herramientas detectadas ni ejecutan pasos del plan.
+Crate Rust independiente y sin dependencias que inspecciona un host Windows mediante la interoperabilidad de WSL, informa las herramientas de desarrollo instaladas a partir de metadatos seguros del sistema operativo, resuelve perfiles integrados en un plan dry-run diferencial de solo lectura y lleva el ejecutor de los pasos de WSL2 más distro nueva (G3) junto con el programa `wwm-guest` que aplica `/etc/wsl.conf` dentro de la distro nueva. Un módulo de biblioteca aparte ([núcleo durable](../docs/features/provisioning/durable-core.md#núcleo-durable-g2)) aplica cambios de archivos recuperables dentro de una distro. Los comandos nunca instalan, escriben, elevan privilegios, arrancan distros detenidas, cargan configuraciones, leen secretos, ejecutan herramientas detectadas ni ejecutan pasos del plan: el ejecutor es una biblioteca y ningún comando inicia una ejecución todavía ([detalles](../docs/features/provisioning/wsl-provisioning.md)).
 
 ### Ruta rápida
 
@@ -111,7 +118,9 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
    cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --profile wsl-base --new-distro wwm-lab
    ```
 
-5. Ejecuta las pruebas públicas enfocadas y los fixtures:
+5. `wwm-guest <distro>` corre dentro de una distro y responde una línea (`kept`, `applied <id>`, `review`, `error <código>`); se niega a correr en una distro distinta de `WSL_DISTRO_NAME` antes de tocar nada.
+
+6. Ejecuta las pruebas públicas enfocadas y los fixtures:
 
    ```bash
    cargo test --offline --manifest-path engine/Cargo.toml
@@ -132,17 +141,21 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 | Perfiles | Integrados `wsl-base`, `cli` y `devtop`; `cli` extiende `wsl-base` y `devtop` extiende `cli`. Incluye herramientas base, herramientas CLI, sondas de lenguajes y módulos explícitos no soportados de terminal/editor en `devtop` (`nerd-font`, `ghostty`, `gentle-shell-gpui`, `opencode`, `nvim-portable`, `nvim-devtop`). |
 | Resolución | IDs estrictos de perfil/componente (ASCII minúscula, dígitos, guion), cierre de dependencias determinista, deduplicación, orden con dependencias primero y rechazo de ciclos, dependencias ausentes y entrada no reconocida/hostil antes de sondear. |
 | Plan diferencial | La presencia es `present`, `absent`, `unknown` o `not-probed`; el estado es `present-compatible`, `planned`, `pending`, `conflict`, `unsupported` o `blocked`. Lo desconocido nunca se convierte en ausente; los componentes ausentes con pins sin resolver o sin evidencia de aceptación quedan `pending`; las restricciones de versión se aplican cuando el catálogo aporta restricciones evidenciadas (sin versión evidenciada queda `pending`); WSL1 es `conflict`; dependencias no listas marcan descendientes como `blocked`. |
-| Seguridad de salida | El JSON del plan de perfil es determinista, de solo lectura (`mode: "dry-run"`, `readOnly: true`), escapa metadatos del inventario, no contiene comandos/argv ejecutables, no escribe nada y no lee secretos. El JSON de `--new-distro` sí muestra los comandos exactos, pero nada puede ejecutarlos (`executable: false`). |
-| Pruebas | 102 pruebas: 55 del núcleo durable, 13 de la vista previa de G3, 16 existentes de inventario/parsers/CLI y 18 públicas de planificador/CLI que cubren orden/deduplicación de perfiles, rechazo de ciclos/dependencias ausentes, entrada hostil, presencia diferencial, restricciones de versión, plan con pins resueltos, descendientes bloqueados, módulos no soportados, WSL1, escape JSON, ayuda bilingüe y CLI `detect` sin cambios. |
+| Seguridad de salida | El JSON del plan de perfil es determinista, de solo lectura (`mode: "dry-run"`, `readOnly: true`), escapa metadatos del inventario, no contiene comandos/argv ejecutables, no escribe nada y no lee secretos. El JSON de `--new-distro` sí muestra los comandos exactos (incluidos los dos del invitado), pero nada puede ejecutarlos (`executable: false`). |
+| Backend de host (`src/host.rs`) | Trait `Host`: consulta al registro (un guion de PowerShell constante y de solo lectura sobre `HKCU...Lxss`), ejecuciones acopladas a la terminal sin límite de tiempo, ejecuciones de solo lectura acotadas y ejecuciones con bytes por stdin. `RealHost` es un backend configurable por campos: traduce las rutas de los programas del plan y se niega ante cualquier otro; los argumentos van siempre como matriz, nunca por shell. |
+| Ejecutor (`src/host.rs`) | Ejecuta un `planId` consentido sobre un diario respaldado por `Store`: replanifica con detección nueva, rechaza consentimiento obsoleto o planes bloqueados, anota pasos/comandos/códigos de salida/consentimiento/resultados (nunca salida), toma la propiedad de la distro creada por GUID antes de cualquier comprobación y se detiene en la primera comprobación que falla. Estados: `done`, `partial`, `cancelled`, `interrupted`, `uncertain`, `pending-restart`, `removal-incomplete`, `removed`, `closed`; `resume`, `close` y el flujo de eliminación lo recuperan. Véase el [documento de la función](../docs/features/provisioning/wsl-provisioning.md#el-ejecutor). |
+| Invitado (`src/guest.rs`) | `wwm-guest` corre dentro de la distro nueva como root, se niega ante un nombre que no coincide antes de abrir nada, cierra su propia ejecución durable interrumpida y responde una línea fija; una respuesta `review` detiene la ejecución como `partial` sin escribir. |
+| Pruebas | 164 pruebas: 55 del núcleo durable, 15 de la vista previa de G3, 10 del programa invitado, 46 del ejecutor contra un `wsl.exe` simulado, 4 unitarias del ejecutor y las suites anteriores de inventario/parsers/CLI y planificador/CLI. |
 
 ### Seguridad y límites
 
-- Los comandos son de solo lectura y deliberadamente acotados: sin instalaciones, mutaciones, elevación, ejemplos manuales, carga de configuraciones, acceso a credenciales, descubrimiento de binarios arbitrarios ni ejecución de pasos del plan.
+- Los comandos son de solo lectura y deliberadamente acotados: sin instalaciones, mutaciones, elevación, ejemplos manuales, carga de configuraciones, acceso a credenciales, descubrimiento de binarios arbitrarios ni ejecución de pasos del plan. El ejecutor y el invitado son bibliotecas para el futuro plan-runner; ningún comando inicia una ejecución real.
+- El ejecutor solo toca la distro que su ejecución posee (por GUID anotado y aún con el mismo nombre), y la eliminación exige siempre la descripción mostrada al usuario, más una comprobación nueva de que el nombre aún pertenece a ese GUID y de que no es la distro donde corre el motor.
 - La interoperabilidad Windows asume la ruta fija `/mnt/c`. Otras distribuciones de montajes se reportan como `Unknown`, sin adivinar.
 - No se inspeccionan instalaciones por usuario (NVM, `~/.dotnet`, `~/.local/bin`, `/opt` personalizado) ni bases de paquetes que no sean Debian. Las herramientas presentes solo allí quedan como `Unknown` cuando faltan metadatos de paquetes, o como `Absent` solo cuando las fuentes confiables inspeccionadas tuvieron éxito y confirmaron la ausencia.
 - Las recetas integradas no llevan pins, hashes ni evidencia de aceptación inventados; por eso los componentes ausentes quedan `pending` hasta que un catálogo aporte pins resueltos y evidencia de aceptación. Las herramientas integradas no declaran versiones mínimas porque el repositorio no tiene evidencia de versiones aceptadas; el resolutor aplica restricciones cuando se aportan (probado) y aplica el requisito evidenciado de WSL2.
 - `devtop` enumera módulos representativos no soportados de terminal/editor con honestidad en lugar de afirmar que son instalables. Los perfiles/módulos opcionales de §1.2/§14 no se incluyen automáticamente.
-- El inventario y el plan de perfil no emiten usuarios, rutas personales, volcados de entorno, configuraciones, secretos ni comandos. Las versiones de herramientas provienen solo de metadatos de paquetes, no de ejecutar cada herramienta.
+- El inventario y el plan de perfil no emiten usuarios, rutas personales, volcados de entorno, configuraciones, secretos ni comandos. Las versiones de herramientas provienen solo de metadatos de paquetes, no de ejecutar cada herramienta. El registro de Windows anota códigos de salida y resultados fijos, nunca la salida de los comandos, nombres de usuario ni contraseñas.
 - El estado de las herramientas y del plan es una ayuda de detección, no una prueba de aceptación; la verificación sigue requiriendo el flujo de aceptación de la receta.
 
 ### Lista de comprobación
@@ -153,7 +166,8 @@ Crate Rust independiente y sin dependencias que inspecciona un host Windows medi
 - [ ] `cargo run --offline --manifest-path engine/Cargo.toml -- detect` sigue funcionando mediante `default-run`.
 - [ ] `wwm-plan --profile wsl-base` en vivo devuelve JSON saneado de solo lectura sin comandos ni secretos.
 - [ ] Los fallos de sonda y hosts no soportados se reportan como `Unknown`, nunca `Absent`; las entradas desconocidas o bloqueadas del plan nunca se reportan listas.
+- [ ] El ejecutor nunca toca una distro que su ejecución no posee, y la eliminación exige siempre su propio consentimiento.
 
 ### Siguiente paso
 
-Construir el registro de Windows y el ejecutor de G3, y después probarlos en una distro nueva y desechable. Los instaladores y su aceptación siguen siendo puertas separadas.
+Acordar con el usuario cómo debe funcionar el comando plan-runner y después probar el ejecutor en una distro nueva y desechable (T4). Los instaladores y su aceptación siguen siendo puertas separadas.

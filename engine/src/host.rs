@@ -1,0 +1,1587 @@
+//! The Windows backend and the executor of a consented plan.
+//!
+//! [`RealHost`] runs the plan's programs on Windows: every argument is passed as an array, never
+//! through a shell, and any program other than the plan's `wsl.exe` and `powershell.exe` is
+//! refused. [`Executor`] keeps a durable journal (reusing [`Store`] and [`Journal`]) and runs the
+//! steps of one consented `planId`, with ownership, resume, removal and settlement rules. No
+//! command in this crate starts a real execution yet: the executor is a library.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use crate::apply::Cancel;
+use crate::plan::Catalog;
+use crate::provision::{self, Expect, Step};
+use crate::store::{now_ms, sha256_hex, Journal, Store, StoreError, Result};
+use crate::{
+    decode_windows_text, detect_with, run_captured, CommandOutput, SystemProbe, MAX_COMMAND_BYTES,
+    POWERSHELL_EXE, WSL_EXE,
+};
+
+/// Version of the host journal record grammar.
+const JOURNAL_VERSION: &str = "host-1";
+/// The registry query: one constant read-only PowerShell script.
+const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss';$d=(Get-ItemProperty -LiteralPath $base).DefaultDistribution;if($null -ne $d){Write-Output ('default='+$d)};Get-ChildItem -LiteralPath $base | ForEach-Object { $p=Get-ItemProperty -LiteralPath $_.PSPath; if($null -ne $p.DistributionName){Write-Output ($_.PSChildName+'='+$p.DistributionName)} }"#;
+const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The first check after a stop also starts the distro.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// One registered distro, told apart by its Windows identifier (GUID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registered {
+    pub guid: String,
+    pub name: String,
+}
+
+/// The Windows backend: what the executor needs beyond the general inventory.
+pub trait Host: SystemProbe {
+    /// Registered distros from the registry, GUID and name. Unreadable is an error, never a guess.
+    fn registered(&self) -> std::result::Result<Vec<Registered>, String>;
+    /// Runs a command attached to the terminal: the user sees it, no timeout.
+    fn run_attached(&self, args: &[String]) -> std::result::Result<CommandOutput, String>;
+    /// Runs a read-only command, bounded and with captured output.
+    fn run_read_only(&self, args: &[String], timeout: Duration)
+        -> std::result::Result<CommandOutput, String>;
+    /// Runs a command with bytes on stdin, with captured output.
+    fn run_stdin(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String>;
+}
+
+/// The real backend. The programs are fields so tests can point them at a fake script; the
+/// plan's fixed program paths are translated and any other program is refused (D1).
+#[derive(Debug, Clone)]
+pub struct RealHost {
+    pub wsl: PathBuf,
+    pub powershell: PathBuf,
+    /// Working directory for the spawned programs, when set.
+    pub dir: Option<PathBuf>,
+}
+
+impl Default for RealHost {
+    fn default() -> Self {
+        Self { wsl: WSL_EXE.into(), powershell: POWERSHELL_EXE.into(), dir: None }
+    }
+}
+
+impl RealHost {
+    /// Translates the plan's fixed program paths; every other program is refused.
+    fn program(&self, requested: &str) -> std::result::Result<String, String> {
+        match requested {
+            WSL_EXE => Ok(self.wsl.to_string_lossy().into_owned()),
+            POWERSHELL_EXE => Ok(self.powershell.to_string_lossy().into_owned()),
+            _ => Err(format!("refused program {requested}")),
+        }
+    }
+
+    fn command(&self, program: &Path, args: &[String]) -> Command {
+        let mut command = Command::new(program);
+        command.args(args);
+        if let Some(dir) = &self.dir {
+            command.current_dir(dir);
+        }
+        command
+    }
+}
+
+impl SystemProbe for RealHost {
+    fn os(&self) -> String {
+        std::env::consts::OS.to_string()
+    }
+
+    fn env_var(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+
+    fn file_exists(&self, absolute_path: &str) -> std::result::Result<bool, String> {
+        let real = match absolute_path {
+            WSL_EXE => self.wsl.to_string_lossy().into_owned(),
+            POWERSHELL_EXE => self.powershell.to_string_lossy().into_owned(),
+            other => other.to_string(),
+        };
+        crate::RealSystem.file_exists(&real)
+    }
+
+    fn read_text_bounded(&self, absolute_path: &str, max_bytes: usize) -> std::result::Result<String, String> {
+        crate::RealSystem.read_text_bounded(absolute_path, max_bytes)
+    }
+
+    fn run_bounded(
+        &self,
+        absolute_program: &str,
+        args: &[&str],
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> std::result::Result<CommandOutput, String> {
+        let program = self.program(absolute_program)?;
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        run_captured(Path::new(&program), &args, None, Some(timeout), self.dir.as_deref(), max_bytes)
+    }
+}
+
+impl Host for RealHost {
+    fn registered(&self) -> std::result::Result<Vec<Registered>, String> {
+        let args: Vec<String> = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", REGISTRY_SCRIPT]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let output = run_captured(
+            &self.powershell,
+            &args,
+            None,
+            Some(REGISTRY_TIMEOUT),
+            self.dir.as_deref(),
+            MAX_COMMAND_BYTES,
+        )?;
+        if output.timed_out || output.truncated {
+            return Err("incomplete registry output".to_string());
+        }
+        if output.exit_code != Some(0) {
+            return Err(format!("registry query exited with {:?}", output.exit_code));
+        }
+        parse_registry(&decode_windows_text(&output.stdout))
+    }
+
+    fn run_attached(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
+        // stdio is inherited: the user sees the window. No timeout (D1).
+        let status = self
+            .command(&self.wsl, args)
+            .status()
+            .map_err(|err| format!("spawn {}: {err}", self.wsl.display()))?;
+        Ok(CommandOutput {
+            exit_code: status.code(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            truncated: false,
+        })
+    }
+
+    fn run_read_only(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<CommandOutput, String> {
+        run_captured(&self.wsl, args, None, Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES)
+    }
+
+    fn run_stdin(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String> {
+        run_captured(&self.wsl, args, Some(stdin), None, self.dir.as_deref(), MAX_COMMAND_BYTES)
+    }
+}
+
+/// Parses the registry query output: an optional `default=<guid>` line and `<guid>=<name>` lines.
+fn parse_registry(text: &str) -> std::result::Result<Vec<Registered>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, name)) = line.split_once('=') else {
+            return Err("unexpected registry line".to_string());
+        };
+        if key == "default" {
+            continue;
+        }
+        if !valid_guid(key) || name.is_empty() || name.contains('=') {
+            return Err("unexpected registry entry".to_string());
+        }
+        let guid = key.trim_start_matches('{').trim_end_matches('}').to_string();
+        out.push(Registered { guid, name: name.to_string() });
+    }
+    Ok(out)
+}
+
+/// The registry stores GUIDs with or without braces; both spellings are accepted.
+fn valid_guid(text: &str) -> bool {
+    let text = text.trim_start_matches('{').trim_end_matches('}');
+    let parts: Vec<&str> = text.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12] == parts.iter().map(|part| part.len()).collect::<Vec<_>>()[..]
+        && text.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+/// How the executor runs one command of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Attached to the terminal: the user sees it, no timeout.
+    Attached,
+    /// With captured output and bytes on stdin (the guest program goes over stdin once).
+    Stdin,
+    /// Read-only and bounded.
+    ReadOnly,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Attached => "attached",
+            Self::Stdin => "stdin",
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        [Self::Attached, Self::Stdin, Self::ReadOnly]
+            .into_iter()
+            .find(|mode| mode.label() == label)
+    }
+}
+
+/// One executable step, rebuilt from the plan at apply time and from the journal at resume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExecStep {
+    id: String,
+    commands: Vec<(Mode, Vec<String>)>,
+    checks: Vec<(Vec<String>, Expect)>,
+}
+
+/// The guest's fixed one-line answer, as recorded in the journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    Kept,
+    Applied(String),
+    Review,
+    Failed(String),
+}
+
+impl Answer {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Kept => "kept",
+            Self::Applied(_) => "applied",
+            Self::Review => "review",
+            Self::Failed(_) => "error",
+        }
+    }
+
+    fn arg(&self) -> Option<&str> {
+        match self {
+            Self::Applied(id) => Some(id),
+            Self::Failed(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Parses the guest's one fixed line. Anything else is `None`: output never goes to the journal.
+    fn parse(text: &str) -> Option<Self> {
+        let line = text.lines().next()?.trim();
+        match line {
+            "kept" => return Some(Self::Kept),
+            "review" => return Some(Self::Review),
+            _ => {}
+        }
+        let (kind, value) = line.split_once(' ')?;
+        let value = value.trim();
+        // Run ids and error codes only, so nothing else can end up in the journal.
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+        let one_word = (1..=64).contains(&value.len()) && value.bytes().all(plain);
+        match kind {
+            "applied" if one_word => Some(Self::Applied(value.to_string())),
+            "error" if one_word => Some(Self::Failed(value.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// Why a step stopped the run, and the state the run ends in.
+struct Stop {
+    code: String,
+    state: RunState,
+}
+
+impl Stop {
+    fn new(code: &'static str, state: RunState) -> Self {
+        Self { code: code.to_string(), state }
+    }
+}
+
+/// Journal states of a host run. `unsettled` ones block a new apply (D12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunState {
+    Done,
+    Partial,
+    Cancelled,
+    /// The process died; `resume` or `close` is required.
+    Interrupted,
+    /// A distro with the planned name appeared but this run does not own it.
+    Uncertain,
+    /// The platform was installed but WSL needs a Windows restart first.
+    PendingRestart,
+    /// The owned distro could not be removed yet; `remove` can be retried.
+    RemovalIncomplete,
+    /// The owned distro was removed.
+    Removed,
+    /// An unsettled run that the user settled by hand; nothing was touched.
+    Closed,
+}
+
+impl RunState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Partial => "partial",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::Uncertain => "uncertain",
+            Self::PendingRestart => "pending-restart",
+            Self::RemovalIncomplete => "removal-incomplete",
+            Self::Removed => "removed",
+            Self::Closed => "closed",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        [
+            Self::Done,
+            Self::Partial,
+            Self::Cancelled,
+            Self::Interrupted,
+            Self::Uncertain,
+            Self::PendingRestart,
+            Self::RemovalIncomplete,
+            Self::Removed,
+            Self::Closed,
+        ]
+        .into_iter()
+        .find(|state| state.label() == label)
+    }
+
+    /// Runs in this state block a new apply until they are settled (D12).
+    fn unsettled(self) -> bool {
+        matches!(
+            self,
+            Self::Interrupted | Self::Uncertain | Self::PendingRestart | Self::RemovalIncomplete
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub step: String,
+    pub code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub state: RunState,
+    pub run: Option<String>,
+    pub problems: Vec<Problem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunInfo {
+    pub id: String,
+    pub state: RunState,
+    pub distro: String,
+}
+
+/// Progress of the run, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Started(String),
+    Checked(String),
+    Skipped(String),
+    Failed(String, String),
+}
+
+/// A recorded execution, as replayed from the journal.
+#[derive(Default)]
+struct RunData {
+    plan_id: String,
+    profile: String,
+    distro: String,
+    steps_hash: String,
+    steps: Vec<ExecStep>,
+    pre_guids: Vec<String>,
+    owned: Option<String>,
+    started: BTreeSet<usize>,
+    checked: BTreeSet<usize>,
+    skipped: BTreeSet<usize>,
+    exits: BTreeMap<(usize, usize), i32>,
+    answers: BTreeMap<usize, Answer>,
+    state: RunState,
+}
+
+impl Default for RunState {
+    fn default() -> Self {
+        Self::Interrupted
+    }
+}
+
+/// What `removal(run)` would delete. Handing it to [`Executor::remove`] is the consent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    run: String,
+    distro: String,
+    guid: String,
+    /// The exact command that would delete the distro.
+    pub command: Vec<String>,
+    consent: String,
+}
+
+impl Removal {
+    pub fn distro(&self) -> &str {
+        &self.distro
+    }
+
+    pub fn guid(&self) -> &str {
+        &self.guid
+    }
+
+    /// What the user would see: the command and what it deletes.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} deletes the distro {} (identifier {guid}) and everything inside it",
+            self.command.join(" "),
+            self.distro,
+            guid = self.guid,
+        )
+    }
+}
+
+pub struct Executor {
+    store: Store,
+}
+
+impl Executor {
+    /// `state` is the host journal directory (on the Windows side in production).
+    pub fn open(state: &Path) -> Result<Self> {
+        Ok(Self { store: Store::open(state)? })
+    }
+
+    /// Recorded executions, oldest first.
+    pub fn runs(&self) -> Result<Vec<RunInfo>> {
+        let mut out = Vec::new();
+        for id in self.store.run_ids()? {
+            if let Some(data) = self.load(&id)? {
+                out.push(RunInfo { id, state: data.state, distro: data.distro });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs a consented plan. Plans again with fresh detection first; refuses unless the plan id
+    /// still matches and nothing stands in the way (D3). Everything is durable before the first
+    /// command.
+    pub fn apply(
+        &self,
+        host: &dyn Host,
+        catalog: &Catalog,
+        profile: &str,
+        name: &str,
+        plan_id: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+    ) -> Result<Outcome> {
+        let _lock = self.store.lock()?;
+        check_guest(guest)?;
+        if let Some(run) = self.unsettled_run()? {
+            return Err(StoreError::new(
+                "unfinished-run",
+                format!("settle run {run} first: resume, close or remove it"),
+            ));
+        }
+        let inventory = detect_with(host);
+        let facts = provision::probe_host(host);
+        let preparation = match provision::prepare(catalog, profile, &inventory, &facts, name) {
+            Ok(preparation) => preparation,
+            Err(error) => {
+                return Err(StoreError::new("plan-blocked", format!("{} ({})", error.code, error.message)))
+            }
+        };
+        if !preparation.problems.is_empty() {
+            let codes = preparation.problems.iter().map(|p| p.code).collect::<Vec<_>>().join(", ");
+            return Err(StoreError::new("plan-blocked", format!("the plan is blocked: {codes}")));
+        }
+        if preparation.plan_id() != plan_id {
+            return Err(StoreError::new("authorization-stale", "the plan changed since it was consented"));
+        }
+        let registered = host
+            .registered()
+            .map_err(|error| StoreError::new("registry-unreadable", error))?;
+        if registered.iter().any(|entry| entry.name.eq_ignore_ascii_case(name)) {
+            return Err(StoreError::new(
+                "distro-exists",
+                "that name is already registered; existing distros are never changed",
+            ));
+        }
+        let steps = exec_steps(&preparation.steps);
+        let id = self.store.create_run()?;
+        let mut journal = Journal::create(&self.journal_path(&id))?;
+        self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)?;
+        let data = self.load(&id)?.ok_or_else(corrupt)?;
+        self.execute(host, &id, data, journal, guest, cancel, observe)
+    }
+
+    /// Continues an interrupted, partial, cancelled, pending-restart or uncertain run from its
+    /// journal (D6). The recorded steps must still hash to the recorded value.
+    pub fn resume(
+        &self,
+        host: &dyn Host,
+        run: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+    ) -> Result<Outcome> {
+        let _lock = self.store.lock()?;
+        check_guest(guest)?;
+        let data = self.load(run)?.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
+        match data.state {
+            RunState::Interrupted
+            | RunState::Partial
+            | RunState::Cancelled
+            | RunState::Uncertain
+            | RunState::PendingRestart => {}
+            RunState::RemovalIncomplete => {
+                return Err(StoreError::new("not-resumable", "retry the removal instead"))
+            }
+            RunState::Done | RunState::Removed | RunState::Closed => {
+                return Err(StoreError::new("not-resumable", "the execution is already settled"))
+            }
+        }
+        if fingerprint(&data.steps) != data.steps_hash {
+            return Err(StoreError::new("plan-changed", "the recorded steps do not match their hash"));
+        }
+        let mut journal = Journal::reopen(&self.journal_path(run))?;
+        journal.append(&["resume", &now_ms().to_string()])?;
+        self.execute(host, run, data, journal, guest, cancel, observe)
+    }
+
+    /// Describes exactly what would be deleted. Only for the owned distro, still under the same
+    /// name, never one that existed before and never the distro the engine runs in (D11).
+    pub fn removal(&self, host: &dyn Host, run: &str) -> Result<Removal> {
+        let _lock = self.store.lock()?;
+        let data = self.load(run)?.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
+        let owned = data
+            .owned
+            .clone()
+            .ok_or_else(|| StoreError::new("not-owned", "this run owns no distro"))?;
+        if data.state != RunState::Removed {
+            self.still_registered(host, &data, &owned)?;
+        }
+        Ok(Removal {
+            run: run.to_string(),
+            distro: data.distro.clone(),
+            guid: owned.clone(),
+            command: vec![provision::WSL_PROGRAM.to_string(), "--unregister".to_string(), data.distro.clone()],
+            consent: sha256_hex(format!("{run}|{}|{owned}", data.distro).as_bytes()),
+        })
+    }
+
+    /// Removes the owned distro after consent. Done when the GUID is gone; otherwise
+    /// `removal-incomplete`, which can be retried (D11). Unregistering deletes the durable
+    /// core's journal inside the distro too, so the file step is not undone separately.
+    pub fn remove(
+        &self,
+        host: &dyn Host,
+        removal: &Removal,
+        _observe: &mut dyn FnMut(&Event),
+    ) -> Result<Outcome> {
+        let _lock = self.store.lock()?;
+        let data = self
+            .load(&removal.run)?
+            .ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
+        let consent = sha256_hex(format!("{}|{}|{}", removal.run, removal.distro, removal.guid).as_bytes());
+        if data.owned.as_deref() != Some(&removal.guid)
+            || data.distro != removal.distro
+            || consent != removal.consent
+        {
+            return Err(StoreError::new(
+                "authorization-stale",
+                "the removal description no longer matches the run",
+            ));
+        }
+        let mut journal = Journal::reopen(&self.journal_path(&removal.run))?;
+        if data.state != RunState::Removed {
+            if !self.still_registered(host, &data, &removal.guid)? {
+                // Already gone, by an earlier attempt or by hand: there is nothing to run.
+                journal.append(&["removed", &now_ms().to_string()])?;
+                journal.append(&["end", RunState::Removed.label(), &now_ms().to_string()])?;
+                return Ok(Outcome { state: RunState::Removed, run: Some(removal.run.clone()), problems: Vec::new() });
+            }
+            journal.append(&["remove", &now_ms().to_string()])?;
+            let argv = [provision::WSL_PROGRAM.to_string(), "--unregister".to_string(), data.distro.clone()];
+            let output = self.wsl_command(host, Mode::Stdin, &argv, &[])?;
+            if let Some(code) = output.exit_code {
+                journal.append(&["remove-exit", &code.to_string()])?;
+            }
+            let registered = host
+                .registered()
+                .map_err(|error| StoreError::new("registry-unreadable", error))?;
+            if registered.iter().any(|entry| entry.guid == removal.guid) {
+                journal.append(&["end", RunState::RemovalIncomplete.label(), &now_ms().to_string()])?;
+                return Ok(Outcome {
+                    state: RunState::RemovalIncomplete,
+                    run: Some(removal.run.clone()),
+                    problems: vec![Problem { step: REMOVAL_STEP.to_string(), code: "removal-incomplete".into() }],
+                });
+            }
+            journal.append(&["removed", &now_ms().to_string()])?;
+        }
+        journal.append(&["end", RunState::Removed.label(), &now_ms().to_string()])?;
+        Ok(Outcome { state: RunState::Removed, run: Some(removal.run.clone()), problems: Vec::new() })
+    }
+
+    /// Ends an unsettled run without touching anything (D12). For `uncertain` or
+    /// `pending-restart` runs the user resolves the system state by hand first.
+    pub fn close(&self, run: &str) -> Result<Outcome> {
+        let _lock = self.store.lock()?;
+        let data = self.load(run)?.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
+        if !data.state.unsettled() {
+            return Err(StoreError::new("not-closable", "the execution is already settled"));
+        }
+        let mut journal = Journal::reopen(&self.journal_path(run))?;
+        journal.append(&["end", RunState::Closed.label(), &now_ms().to_string()])?;
+        Ok(Outcome { state: RunState::Closed, run: Some(run.to_string()), problems: Vec::new() })
+    }
+
+    fn journal_path(&self, id: &str) -> PathBuf {
+        self.store.run_dir(id).join("journal")
+    }
+
+    /// An unsettled run blocks a new apply (D3, D12).
+    fn unsettled_run(&self) -> Result<Option<String>> {
+        for id in self.store.run_ids()? {
+            if let Some(data) = self.load(&id)? {
+                if data.state.unsettled() {
+                    return Ok(Some(id));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Writes everything that must be durable before the first command (D2, D3).
+    fn prepare_journal(
+        &self,
+        journal: &mut Journal,
+        plan_id: &str,
+        profile: &str,
+        distro: &str,
+        steps: &[ExecStep],
+        registered: &[Registered],
+    ) -> Result<()> {
+        journal.append(&[
+            "begin",
+            JOURNAL_VERSION,
+            plan_id,
+            profile,
+            distro,
+            &fingerprint(steps),
+            &now_ms().to_string(),
+        ])?;
+        for (index, step) in steps.iter().enumerate() {
+            let number = index.to_string();
+            journal.append(&["step", &number, &step.id])?;
+            for (seq, (mode, argv)) in step.commands.iter().enumerate() {
+                let mut record = vec![
+                    "plan".to_string(),
+                    number.clone(),
+                    seq.to_string(),
+                    mode.label().to_string(),
+                    argv.len().to_string(),
+                ];
+                record.extend(argv.iter().cloned());
+                journal.append(&fields(&record))?;
+            }
+            for (seq, (argv, expect)) in step.checks.iter().enumerate() {
+                let mut record = vec![
+                    "check".to_string(),
+                    number.clone(),
+                    seq.to_string(),
+                    argv.len().to_string(),
+                    expect.kind().to_string(),
+                ];
+                record.extend(argv.iter().cloned());
+                record.push(expect.arg().unwrap_or_else(|| "-".to_string()));
+                journal.append(&fields(&record))?;
+            }
+        }
+        for entry in registered {
+            journal.append(&["pre", &entry.guid])?;
+        }
+        journal.append(&["prepared", &now_ms().to_string()])?;
+        Ok(())
+    }
+
+    /// Runs the steps in order. The first failure stops the run (D4); cancellation acts between
+    /// steps.
+    fn execute(
+        &self,
+        host: &dyn Host,
+        id: &str,
+        mut data: RunData,
+        mut journal: Journal,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+    ) -> Result<Outcome> {
+        let mut state = RunState::Done;
+        let mut problems = Vec::new();
+        for index in 0..data.steps.len() {
+            if cancel.is_cancelled() {
+                state = RunState::Cancelled;
+                break;
+            }
+            match self.advance(host, id, index, &mut data, &mut journal, guest, observe) {
+                Ok(Ok(())) => {}
+                Ok(Err(stop)) => {
+                    let step = &data.steps[index];
+                    journal.append(&["failed", &index.to_string(), &stop.code, &now_ms().to_string()])?;
+                    observe(&Event::Failed(step.id.clone(), stop.code.clone()));
+                    problems.push(Problem { step: step.id.clone(), code: stop.code.clone() });
+                    state = stop.state;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // Stopping without a reliable look at the distros cannot rule out one nobody claimed.
+        let unseen = state == RunState::Cancelled || problems.iter().any(|p| p.code == REGISTRY_UNREADABLE);
+        let installing = data.steps.iter().position(|step| step.id == "distro");
+        if unseen && data.owned.is_none() && installing.is_some_and(|index| data.started.contains(&index)) {
+            state = RunState::Uncertain;
+        }
+        journal.append(&["end", state.label(), &now_ms().to_string()])?;
+        Ok(Outcome { state, run: Some(id.to_string()), problems })
+    }
+
+    /// Brings one step to its checked state. The inner result is the step's own stop; the outer
+    /// one is a journal or program failure.
+    fn advance(
+        &self,
+        host: &dyn Host,
+        id: &str,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        guest: &[u8],
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        if data.checked.contains(&index) {
+            return Ok(Ok(()));
+        }
+        match data.steps[index].id.as_str() {
+            "distro" => self.advance_distro(host, id, index, data, journal, observe),
+            "wsl2" => self.advance_wsl2(host, id, index, data, journal, observe),
+            "wsl-conf" => self.advance_guest(host, id, index, data, journal, guest, observe),
+            "distro-restart" => self.advance_restart(host, id, index, data, journal, observe),
+            _ => self.advance_generic(host, id, index, data, journal, observe),
+        }
+    }
+
+    /// The restart step only runs when the guest wrote the file in this run (D10); otherwise
+    /// it is recorded as skipped.
+    fn advance_restart(
+        &self,
+        host: &dyn Host,
+        _id: &str,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        if data.checked.contains(&index) || data.skipped.contains(&index) {
+            return Ok(Ok(()));
+        }
+        let conf_index = data
+            .steps
+            .iter()
+            .position(|step| step.id == "wsl-conf")
+            .ok_or_else(corrupt)?;
+        if !matches!(data.answers.get(&conf_index), Some(Answer::Applied(_))) {
+            journal.append(&["skipped", &index.to_string(), &now_ms().to_string()])?;
+            data.skipped.insert(index);
+            observe(&Event::Skipped(data.steps[index].id.clone()));
+            return Ok(Ok(()));
+        }
+        self.advance_generic(host, _id, index, data, journal, observe)
+    }
+
+    /// The platform step: a check failure after `--install --no-distribution` exited with 0
+    /// leaves the run `pending-restart`, and resuming only checks again (D7).
+    fn advance_wsl2(
+        &self,
+        host: &dyn Host,
+        _id: &str,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        if data.started.contains(&index) {
+            if self.run_checks(host, index, data)?.is_none() {
+                return self.mark_checked(index, data, journal, observe);
+            }
+            if data.exits.get(&(index, 0)) == Some(&0) {
+                // Never repeat the platform command while a restart is owed (D7).
+                return Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)));
+            }
+            // Fall through: an interrupted or partial attempt may run the command again.
+        }
+        self.mark_started(index, data, journal, observe)?;
+        if let Some((mode, argv)) = data.steps[index].commands.first().cloned() {
+            let output = self.run_command(host, mode, &argv, &[])?;
+            self.record_exit(journal, index, 0, output.exit_code)?;
+            data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
+        }
+        match self.run_checks(host, index, data)? {
+            None => self.mark_checked(index, data, journal, observe),
+            Some(_) if data.exits.get(&(index, 0)) == Some(&0) => {
+                Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)))
+            }
+            Some(stop) => Ok(Err(stop)),
+        }
+    }
+
+    /// Any other single-command step: ownership, the command, then the checks (D4, D5, D8).
+    fn advance_generic(
+        &self,
+        host: &dyn Host,
+        _id: &str,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        if data.started.contains(&index) && self.run_checks(host, index, data)?.is_none() {
+            return self.mark_checked(index, data, journal, observe);
+        }
+        if let Err(stop) = self.verify_ownership(host, data) {
+            return Ok(Err(stop));
+        }
+        self.mark_started(index, data, journal, observe)?;
+        let commands = data.steps[index].commands.clone();
+        for (seq, (mode, argv)) in commands.iter().enumerate() {
+            if let Err(stop) = self.verify_ownership(host, data) {
+                return Ok(Err(stop));
+            }
+            let output = self.run_command(host, *mode, argv, &[])?;
+            self.record_exit(journal, index, seq, output.exit_code)?;
+            data.exits.insert((index, seq), output.exit_code.unwrap_or(-1));
+        }
+        match self.run_checks(host, index, data)? {
+            None => self.mark_checked(index, data, journal, observe),
+            Some(stop) => Ok(Err(stop)),
+        }
+    }
+
+    /// The guest step: deliver the program over stdin, run it, and record its fixed answer.
+    /// A `review` answer stops the run as partial without writing (D9).
+    fn advance_guest(
+        &self,
+        host: &dyn Host,
+        _id: &str,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        guest: &[u8],
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        if data.started.contains(&index) && data.answers.contains_key(&index) {
+            if self.run_checks(host, index, data)?.is_none() {
+                return self.mark_checked(index, data, journal, observe);
+            }
+            // Fall through and ask the guest again: it is idempotent and answers one line.
+        }
+        if let Err(stop) = self.verify_ownership(host, data) {
+            return Ok(Err(stop));
+        }
+        self.mark_started(index, data, journal, observe)?;
+        let commands = data.steps[index].commands.clone();
+        let count = commands.len();
+        for (seq, (mode, argv)) in commands.iter().enumerate() {
+            // The first stdin command receives the guest program; the run command gets nothing.
+            if let Err(stop) = self.verify_ownership(host, data) {
+                return Ok(Err(stop));
+            }
+            let bytes: &[u8] = if *mode == Mode::Stdin && seq == 0 { guest } else { &[] };
+            let output = self.run_command(host, *mode, argv, bytes)?;
+            self.record_exit(journal, index, seq, output.exit_code)?;
+            data.exits.insert((index, seq), output.exit_code.unwrap_or(-1));
+            if seq + 1 < count && output.exit_code != Some(0) {
+                return Ok(Err(Stop::new("guest-delivery", RunState::Partial)));
+            }
+            if seq + 1 == count {
+                let answer = Answer::parse(&decode_windows_text(&output.stdout));
+                if let Some(answer) = &answer {
+                    let mut record = vec!["answer".to_string(), index.to_string(), answer.kind().to_string()];
+                    if let Some(arg) = answer.arg() {
+                        record.push(arg.to_string());
+                    }
+                    journal.append(&fields(&record))?;
+                    data.answers.insert(index, answer.clone());
+                }
+                match answer {
+                    Some(Answer::Review) => {
+                        return Ok(Err(Stop::new("review", RunState::Partial)));
+                    }
+                    Some(Answer::Failed(code)) => {
+                        return Ok(Err(Stop { code, state: RunState::Partial }));
+                    }
+                    // No fixed answer: the output is never recorded, and the step fails.
+                    None => return Ok(Err(Stop::new("guest-answer", RunState::Partial))),
+                    Some(_) => {}
+                }
+            }
+        }
+        match self.run_checks(host, index, data)? {
+            None => self.mark_checked(index, data, journal, observe),
+            Some(stop) => Ok(Err(stop)),
+        }
+    }
+
+    /// The distro step, with the ownership rules (D5, D6). The name must belong to a GUID that
+    /// did not exist before, and only after a clean exit, before any check.
+    fn advance_distro(
+        &self,
+        host: &dyn Host,
+        _id: &str,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        let listed = match self.registered_or_stop(host) {
+            Ok(listed) => listed,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        match listed.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro)) {
+            Some(entry) if Some(&entry.guid) == data.owned.as_ref() => {
+                // Owned and present: never run the command again, only finish the checks.
+                return match self.run_checks(host, index, data)? {
+                    None => self.mark_checked(index, data, journal, observe),
+                    Some(stop) => Ok(Err(stop)),
+                };
+            }
+            // The name appeared, but this run does not own it: nothing is adopted (D5).
+            Some(_) => return Ok(Err(Stop::new("distro-unowned", RunState::Uncertain))),
+            // The owned distro still exists under another name: installing would make a second one.
+            None if listed.iter().any(|entry| Some(&entry.guid) == data.owned.as_ref()) => {
+                return Ok(Err(Stop::new("distro-changed", RunState::Partial)));
+            }
+            // Only run, or run again, while the name is absent (D6). A distro owned earlier is gone.
+            None => {
+                if let Some(gone) = data.owned.take() {
+                    journal.append(&["released", &gone, &now_ms().to_string()])?;
+                }
+            }
+        }
+        self.mark_started(index, data, journal, observe)?;
+        let Some((mode, argv)) = data.steps[index].commands.first().cloned() else {
+            return Err(StoreError::new("internal", "the distro step has no command"));
+        };
+        let output = self.run_command(host, mode, &argv, &[])?;
+        self.record_exit(journal, index, 0, output.exit_code)?;
+        data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
+        let exited_clean = output.exit_code == Some(0);
+        let listed = match self.registered_or_stop(host) {
+            Ok(listed) => listed,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        let claimed = listed.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro));
+        match claimed {
+            Some(entry)
+                if exited_clean && !data.pre_guids.contains(&entry.guid) =>
+            {
+                // Ownership is durable before any check runs (D5).
+                journal.append(&["owned", &entry.guid, &now_ms().to_string()])?;
+                data.owned = Some(entry.guid.clone());
+            }
+            // The name appeared in any other case: the run stays undecided about it.
+            Some(_) => return Ok(Err(Stop::new("distro-unowned", RunState::Uncertain))),
+            // Whatever `--list` says, a distro without an identifier cannot be owned.
+            None => return Ok(Err(Stop::new("distro-missing", RunState::Partial))),
+        }
+        match self.run_checks(host, index, data)? {
+            None => self.mark_checked(index, data, journal, observe),
+            Some(stop) => Ok(Err(stop)),
+        }
+    }
+
+    /// Reads the registry or stops the run: an unreadable registry is never guessed around.
+    fn registered_or_stop(
+        &self,
+        host: &dyn Host,
+    ) -> std::result::Result<Vec<Registered>, Stop> {
+        host.registered().map_err(|_| Stop {
+            code: REGISTRY_UNREADABLE.to_string(),
+            state: RunState::Partial,
+        })
+    }
+
+    /// Every later command or check that names the distro needs the ownership to still hold (D5).
+    fn verify_ownership(&self, host: &dyn Host, data: &RunData) -> std::result::Result<(), Stop> {
+        let Some(owned) = &data.owned else {
+            return Err(Stop::new("not-owned", RunState::Partial));
+        };
+        let registered = self.registered_or_stop(host)?;
+        match registered.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro)) {
+            Some(entry) if entry.guid == *owned => Ok(()),
+            _ => Err(Stop::new("distro-changed", RunState::Partial)),
+        }
+    }
+
+    /// The removal rules shared by `removal` and `remove` (D11). Returns whether the distro is
+    /// still there to be removed.
+    fn still_registered(&self, host: &dyn Host, data: &RunData, guid: &str) -> Result<bool> {
+        if data.pre_guids.iter().any(|known| known == guid) {
+            return Err(StoreError::new("pre-existing", "the distro existed before this run"));
+        }
+        if host.env_var("WSL_DISTRO_NAME").is_some_and(|name| name.trim().eq_ignore_ascii_case(&data.distro)) {
+            return Err(StoreError::new("running-distro", "the engine runs inside that distro"));
+        }
+        let registered = host
+            .registered()
+            .map_err(|error| StoreError::new("registry-unreadable", error))?;
+        let named = registered.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro));
+        match named {
+            Some(entry) if entry.guid == guid => Ok(true),
+            // Gone: expected once a removal started, whoever uses the name now.
+            _ if registered.iter().all(|entry| entry.guid != guid)
+                && (named.is_none() || data.state == RunState::RemovalIncomplete) => Ok(false),
+            _ => Err(StoreError::new("distro-changed", "the name no longer belongs to the owned distro")),
+        }
+    }
+
+    fn mark_started(
+        &self,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        observe: &mut dyn FnMut(&Event),
+    ) -> Result<()> {
+        if data.started.contains(&index) {
+            return Ok(());
+        }
+        journal.append(&["started", &index.to_string(), &now_ms().to_string()])?;
+        data.started.insert(index);
+        observe(&Event::Started(data.steps[index].id.clone()));
+        Ok(())
+    }
+
+    fn mark_checked(
+        &self,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        observe: &mut dyn FnMut(&Event),
+    ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        journal.append(&["checked", &index.to_string(), &now_ms().to_string()])?;
+        data.checked.insert(index);
+        observe(&Event::Checked(data.steps[index].id.clone()));
+        Ok(Ok(()))
+    }
+
+    fn record_exit(&self, journal: &mut Journal, index: usize, seq: usize, code: Option<i32>) -> Result<()> {
+        if let Some(code) = code {
+            journal.append(&["exit", &index.to_string(), &seq.to_string(), &code.to_string()])?;
+        }
+        Ok(())
+    }
+
+    /// Runs the recorded checks in order; all must hold for the step to be done (D4). Returns why
+    /// the step is not done, or `None`. Even a check starts the distro it names, so ownership is
+    /// verified before each one, except in the steps that come before there is a distro to own.
+    fn run_checks(
+        &self,
+        host: &dyn Host,
+        index: usize,
+        data: &RunData,
+    ) -> std::result::Result<Option<Stop>, StoreError> {
+        let step = &data.steps[index];
+        for (argv, expect) in &step.checks {
+            if !matches!(step.id.as_str(), "wsl2" | "distro") {
+                if let Err(stop) = self.verify_ownership(host, data) {
+                    return Ok(Some(stop));
+                }
+            }
+            let output = self.wsl_command(host, Mode::ReadOnly, argv, &[])?;
+            if !expect.holds(&output) {
+                return Ok(Some(Stop::new(check_code(expect.kind()), RunState::Partial)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one command of a step through the host. The program is always the plan's `wsl.exe`.
+    fn wsl_command(
+        &self,
+        host: &dyn Host,
+        mode: Mode,
+        argv: &[String],
+        stdin: &[u8],
+    ) -> std::result::Result<CommandOutput, StoreError> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(StoreError::new("internal", "a command is missing its program"));
+        };
+        if program != provision::WSL_PROGRAM {
+            return Err(StoreError::new("unsafe-program", "the command does not name the plan's wsl.exe"));
+        }
+        let run = |result: std::result::Result<CommandOutput, String>| {
+            result.map_err(|error| StoreError::new("command-failed", error))
+        };
+        match mode {
+            Mode::Attached => run(host.run_attached(args)),
+            Mode::Stdin => run(host.run_stdin(args, stdin)),
+            Mode::ReadOnly => run(host.run_read_only(args, CHECK_TIMEOUT)),
+        }
+    }
+
+    fn run_command(
+        &self,
+        host: &dyn Host,
+        mode: Mode,
+        argv: &[String],
+        stdin: &[u8],
+    ) -> std::result::Result<CommandOutput, StoreError> {
+        self.wsl_command(host, mode, argv, stdin)
+    }
+
+    /// Replays a journal. `None` means it never finished preparing, so no command was run.
+    fn load(&self, id: &str) -> Result<Option<RunData>> {
+        let path = self.journal_path(id);
+        let records = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(_) => Journal::read(&path)?,
+        };
+        let mut data = RunData::default();
+        let mut prepared = false;
+        for (at, record) in records.iter().enumerate() {
+            let fields: Vec<&str> = record.iter().map(String::as_str).collect();
+            let number = |text: &str| text.parse::<usize>().ok().ok_or_else(corrupt);
+            match fields.as_slice() {
+                ["begin", version, plan_id, profile, distro, hash, _] if at == 0 => {
+                    if *version != JOURNAL_VERSION {
+                        return Err(StoreError::new("journal-version", "journal was written by another version"));
+                    }
+                    data.plan_id = plan_id.to_string();
+                    data.profile = profile.to_string();
+                    data.distro = distro.to_string();
+                    data.steps_hash = hash.to_string();
+                }
+                ["pre", guid] => data.pre_guids.push(guid.to_string()),
+                ["step", index, step_id] => {
+                    let index = number(index)?;
+                    if index != data.steps.len() {
+                        return Err(corrupt());
+                    }
+                    data.steps.push(ExecStep { id: step_id.to_string(), commands: Vec::new(), checks: Vec::new() });
+                }
+                ["plan", index, seq, mode, argc, rest @ ..] => {
+                    let (index, seq, argc) = (number(index)?, number(seq)?, number(argc)?);
+                    let mode = Mode::parse(mode).ok_or_else(corrupt)?;
+                    let step = data.steps.get_mut(index).ok_or_else(corrupt)?;
+                    if seq != step.commands.len() || rest.len() != argc {
+                        return Err(corrupt());
+                    }
+                    step.commands.push((mode, rest.iter().map(|arg| arg.to_string()).collect()));
+                }
+                ["check", index, seq, argc, kind, rest @ ..] => {
+                    let (index, seq, argc) = (number(index)?, number(seq)?, number(argc)?);
+                    let step = data.steps.get_mut(index).ok_or_else(corrupt)?;
+                    if seq != step.checks.len() || rest.len() != argc + 1 {
+                        return Err(corrupt());
+                    }
+                    let arg = rest[argc];
+                    let expect = Expect::parse(kind, (arg != "-").then_some(arg)).ok_or_else(corrupt)?;
+                    step.checks.push((rest[..argc].iter().map(|arg| arg.to_string()).collect(), expect));
+                }
+                ["prepared", _] => prepared = true,
+                ["started", index, _] => {
+                    data.started.insert(number(index)?);
+                }
+                ["exit", index, seq, code] => {
+                    data.exits.insert((number(index)?, number(seq)?), code.parse().map_err(|_| corrupt())?);
+                }
+                ["answer", index, kind, rest @ ..] => {
+                    let index = number(index)?;
+                    let answer = match (*kind, rest) {
+                        ("kept", []) => Answer::Kept,
+                        ("review", []) => Answer::Review,
+                        ("applied", [id]) => Answer::Applied(id.to_string()),
+                        ("error", [code]) => Answer::Failed(code.to_string()),
+                        _ => return Err(corrupt()),
+                    };
+                    data.answers.insert(index, answer);
+                }
+                ["owned", guid, _] => data.owned = Some(guid.to_string()),
+                ["released", guid, _] if data.owned.as_deref() == Some(*guid) => data.owned = None,
+                ["checked", index, _] => {
+                    data.checked.insert(number(index)?);
+                }
+                ["skipped", index, _] => {
+                    data.skipped.insert(number(index)?);
+                }
+                ["failed", index, _, _] => {
+                    number(index)?;
+                }
+                // The state holds until the matching `end`, so a crash in between is visible.
+                ["resume", _] => data.state = RunState::Interrupted,
+                ["remove", _] => data.state = RunState::RemovalIncomplete,
+                ["removed", _] => data.state = RunState::Removed,
+                ["remove-exit", _] => {}
+                ["end", state, _] => data.state = RunState::parse(state).ok_or_else(corrupt)?,
+                _ => return Err(corrupt()),
+            }
+        }
+        Ok(prepared.then_some(data))
+    }
+}
+
+const REGISTRY_UNREADABLE: &str = "registry-unreadable";
+
+fn check_guest(guest: &[u8]) -> Result<()> {
+    if guest.is_empty() {
+        return Err(StoreError::new("guest-missing", "the guest program is empty"));
+    }
+    Ok(())
+}
+
+/// The removal is recorded under this pseudo-step in the journal.
+const REMOVAL_STEP: &str = "remove";
+
+/// Converts a journal record built as `Vec<String>` into the borrowed form `append` takes.
+fn fields(record: &[String]) -> Vec<&str> {
+    record.iter().map(String::as_str).collect()
+}
+
+/// A stable problem code for a failed check, so a person can tell them apart.
+fn check_code(kind: &str) -> &'static str {
+    match kind {
+        "uid-non-zero" => "still-root",
+        _ => "check-failed",
+    }
+}
+
+fn corrupt() -> StoreError {
+    StoreError::new("journal-corrupt", "journal has an unexpected record")
+}
+
+/// Turns the planned steps into executable ones: commands with their mode and machine checks.
+fn exec_steps(steps: &[Step]) -> Vec<ExecStep> {
+    steps
+        .iter()
+        .map(|step| {
+            let mut commands = Vec::new();
+            if !step.command.is_empty() {
+                let mode = if step.stdin { Mode::Stdin } else { Mode::Attached };
+                commands.push((mode, step.command.clone()));
+            }
+            if let Some(run) = &step.run {
+                commands.push((Mode::Stdin, run.clone()));
+            }
+            ExecStep {
+                id: step.id.to_string(),
+                commands,
+                checks: step.verify.iter().map(|check| (check.command.clone(), check.expect.clone())).collect(),
+            }
+        })
+        .collect()
+}
+
+/// The steps are hashed as rebuilt from the journal, so altered steps are detected (D6).
+fn fingerprint(steps: &[ExecStep]) -> String {
+    let mut text = String::new();
+    for step in steps {
+        text.push_str(&format!("{}:{}\n", step.id.len(), step.id));
+        for (mode, argv) in &step.commands {
+            text.push_str(&format!("{} {}\n", mode.label(), argv.join("\u{1f}")));
+        }
+        for (argv, expect) in &step.checks {
+            text.push_str(&format!("c {}\n{}\n", argv.join("\u{1f}"), expect.kind()));
+            if let Some(arg) = expect.arg() {
+                text.push_str(&arg);
+                text.push('\n');
+            }
+        }
+    }
+    sha256_hex(text.as_bytes())
+}
+
+/// Conditions that cannot be provoked through the public API on Linux: the platform install
+/// step only appears in a plan when WSL is absent, which the engine cannot detect from inside
+/// WSL. A crafted journal drives the executor's `pending-restart` mechanics (D7) directly.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::apply::Cancel;
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+
+    /// A minimal host: no registered distros at first, a platform install that exits with 0,
+    /// and a `--version` probe that fails until the simulated restart is done.
+    struct Tiny {
+        restarted: Cell<bool>,
+        registered: RefCell<Vec<String>>,
+    }
+
+    impl Tiny {
+        fn fake_argv(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String> {
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let text = match a.as_slice() {
+                ["--version"] if self.restarted.get() => "WSL version: 3.0.5.0\n".to_string(),
+                ["--version"] => String::new(),
+                ["--install", "--no-distribution"] => String::new(),
+                ["--install", "Ubuntu-26.04", "--name", name, "--no-launch", "--version", "2"] => {
+                    self.registered.borrow_mut().push(name.to_string());
+                    String::new()
+                }
+                ["--list", "--verbose"] => {
+                    let mut out = String::from("  NAME             STATE           VERSION\n");
+                    for (index, name) in self.registered.borrow().iter().enumerate() {
+                        out.push_str(&format!("{:>2} {} {:<15} {}\n", " ", name, "Stopped", "2"));
+                        let _ = index;
+                    }
+                    out
+                }
+                ["--distribution", name, "--exec", "/usr/bin/id", "-u"] => {
+                    let _ = (name, stdin);
+                    "1000\n".to_string()
+                }
+                ["--distribution", name, "--exec", "/usr/bin/cat", path] => {
+                    let _ = name;
+                    if *path == "/etc/os-release" {
+                        "VERSION_ID=\"26.04\"\n".to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+                ["--distribution", name, "--exec", "/usr/bin/ps", "1", "-o", "comm="] => {
+                    let _ = name;
+                    "systemd\n".to_string()
+                }
+                _ => String::new(),
+            };
+            let exit = if text.is_empty() && args.first().is_some_and(|a| a == "--version") { 1 } else { 0 };
+            Ok(CommandOutput {
+                exit_code: Some(exit),
+                stdout: text.as_bytes().to_vec(),
+                stderr: Vec::new(),
+                timed_out: false,
+                truncated: false,
+            })
+        }
+    }
+
+    impl SystemProbe for Tiny {
+        fn os(&self) -> String {
+            "linux".to_string()
+        }
+
+        fn env_var(&self, key: &str) -> Option<String> {
+            (key == "WSL_DISTRO_NAME").then(|| "Ubuntu-26.04".to_string())
+        }
+
+        fn file_exists(&self, _: &str) -> std::result::Result<bool, String> {
+            Ok(true)
+        }
+
+        fn read_text_bounded(&self, path: &str, _: usize) -> std::result::Result<String, String> {
+            if path == "/proc/version" {
+                Ok("Linux version 5.15.0-microsoft-standard-WSL2\n".to_string())
+            } else {
+                Err("no such file".to_string())
+            }
+        }
+
+        fn run_bounded(
+            &self,
+            program: &str,
+            args: &[&str],
+            _: Duration,
+            _: usize,
+        ) -> std::result::Result<CommandOutput, String> {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            if program == WSL_EXE {
+                self.fake_argv(&args, &[])
+            } else {
+                Err(format!("refused program {program}"))
+            }
+        }
+    }
+
+    impl Host for Tiny {
+        fn registered(&self) -> std::result::Result<Vec<Registered>, String> {
+            Ok(self
+                .registered
+                .borrow()
+                .iter()
+                .map(|name: &String| Registered { guid: format!("guid-{name}"), name: name.clone() })
+                .collect())
+        }
+
+        fn run_attached(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
+            self.fake_argv(args, &[])
+        }
+
+        fn run_read_only(
+            &self,
+            args: &[String],
+            _: Duration,
+        ) -> std::result::Result<CommandOutput, String> {
+            self.fake_argv(args, &[])
+        }
+
+        fn run_stdin(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String> {
+            self.fake_argv(args, stdin)
+        }
+    }
+
+    /// The platform step with its command and check, followed by a plain distro step.
+    fn platform_steps() -> Vec<ExecStep> {
+        let wsl2 = ExecStep {
+            id: "wsl2".to_string(),
+            commands: vec![(Mode::Attached, vec!["C:\\Windows\\System32\\wsl.exe".into(), "--install".into(), "--no-distribution".into()])],
+            checks: vec![(
+                vec!["C:\\Windows\\System32\\wsl.exe".into(), "--version".into()],
+                Expect::WslVersion,
+            )],
+        };
+        let distro = ExecStep {
+            id: "distro".to_string(),
+            commands: vec![(
+                Mode::Attached,
+                vec![
+                    "C:\\Windows\\System32\\wsl.exe".into(),
+                    "--install".into(),
+                    "Ubuntu-26.04".into(),
+                    "--name".into(),
+                    "wwm-lab".into(),
+                    "--no-launch".into(),
+                    "--version".into(),
+                    "2".into(),
+                ],
+            )],
+            checks: vec![(
+                vec!["C:\\Windows\\System32\\wsl.exe".into(), "--list".into(), "--verbose".into()],
+                Expect::Listed { distro: "wwm-lab".into(), default: None },
+            )],
+        };
+        vec![wsl2, distro]
+    }
+
+    /// A scratch directory removed at the end of the test.
+    struct TempGuard(PathBuf);
+
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Writes a run journal for the crafted steps and returns (executor, run id).
+    fn crafted_run(name: &str, steps: &[ExecStep]) -> (TempGuard, Executor, String) {
+        let base = std::env::temp_dir().join(format!("wwm-host-{}-{name}", std::process::id()));
+        let executor = Executor::open(&base.join("state")).unwrap();
+        let id = "run-0000000000000-0-0";
+        let dir = base.join("state").join("runs").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let mut journal = Journal::create(&dir.join("journal")).unwrap();
+        journal
+            .append(&["begin", JOURNAL_VERSION, "plan-id", "wsl-base", "wwm-lab", &fingerprint(steps), "0"])
+            .unwrap();
+        for (index, step) in steps.iter().enumerate() {
+            let number = index.to_string();
+            journal.append(&["step", &number, &step.id]).unwrap();
+            for (seq, (mode, argv)) in step.commands.iter().enumerate() {
+                let mut record = vec![
+                    "plan".to_string(),
+                    number.clone(),
+                    seq.to_string(),
+                    mode.label().to_string(),
+                    argv.len().to_string(),
+                ];
+                record.extend(argv.iter().cloned());
+                journal.append(&record.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            }
+            for (seq, (argv, expect)) in step.checks.iter().enumerate() {
+                let mut record = vec![
+                    "check".to_string(),
+                    number.clone(),
+                    seq.to_string(),
+                    argv.len().to_string(),
+                    expect.kind().to_string(),
+                ];
+                record.extend(argv.iter().cloned());
+                record.push(expect.arg().unwrap_or_else(|| "-".to_string()));
+                journal.append(&record.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+            }
+        }
+        journal.append(&["prepared", "0"]).unwrap();
+        // The platform command already ran and exited with 0; the check failed.
+        journal.append(&["started", "0", "0"]).unwrap();
+        journal.append(&["exit", "0", "0", "0"]).unwrap();
+        journal.append(&["end", RunState::PendingRestart.label(), "0"]).unwrap();
+        (TempGuard(base), executor, id.to_string())
+    }
+
+    #[test]
+    fn a_pending_restart_is_never_repeated_and_finishes_after_the_restart() {
+        let (_temp, executor, run) = crafted_run("pending-restart", &platform_steps());
+        let tiny = Tiny { restarted: Cell::new(false), registered: RefCell::default() };
+        // Resuming only checks again: still pending-restart, no command repeated.
+        let outcome = executor.resume(&tiny, &run, b"guest", &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome.state, RunState::PendingRestart);
+        // The journal never gained a second `started` record for the platform step.
+        let records = Journal::read(&_temp.0.join("state/runs").join(&run).join("journal")).unwrap();
+        assert_eq!(records.iter().filter(|record| record[0] == "started").count(), 1);
+        // After the simulated restart the check passes and the run finishes.
+        tiny.restarted.set(true);
+        let outcome = executor.resume(&tiny, &run, b"guest", &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome.state, RunState::Done);
+        assert!(tiny.registered.borrow().iter().any(|name| name == "wwm-lab"));
+        let records = Journal::read(&_temp.0.join("state/runs").join(&run).join("journal")).unwrap();
+        assert_eq!(records.iter().filter(|record| record[0] == "started").count(), 2, "only the distro step ran");
+        let owned = records.iter().find(|record| record[0] == "owned").unwrap();
+        assert_eq!(owned[1], "guid-wwm-lab");
+    }
+
+    /// The crash came after the command finished but before the run recorded its state.
+    #[test]
+    fn a_finished_platform_command_is_not_repeated_after_a_crash() {
+        let (temp, executor, run) = crafted_run("restart-crash", &platform_steps());
+        let path = temp.0.join("state/runs").join(&run).join("journal");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, &text[..text.find("\nend\t").unwrap() + 1]).unwrap();
+        let tiny = Tiny { restarted: Cell::new(false), registered: RefCell::default() };
+        let outcome = executor.resume(&tiny, &run, b"guest", &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome.state, RunState::PendingRestart);
+        let records = Journal::read(&path).unwrap();
+        assert_eq!(records.iter().filter(|record| record[0] == "exit").count(), 1);
+    }
+
+    #[test]
+    fn only_short_fixed_answers_are_accepted() {
+        assert_eq!(Answer::parse("applied run-1-2-0\n"), Some(Answer::Applied("run-1-2-0".into())));
+        let long = format!("error {}", "a".repeat(65));
+        for text in ["applied a/b", "error x=y", "applied", "", "error a b", long.as_str()] {
+            assert_eq!(Answer::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_crafted_journal_with_a_broken_hash_is_refused() {
+        let (_temp, executor, run) = crafted_run("bad-hash", &platform_steps());
+        // Damage one record: the rebuilt steps no longer hash to the recorded value.
+        let path = _temp.0.join("state/runs").join(&run).join("journal");
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        let index = lines.iter().position(|line| line.starts_with("plan\t0\t")).unwrap();
+        let (body, _) = lines[index].rsplit_once('\t').unwrap();
+        let mut fields: Vec<String> = body.split('\t').map(String::from).collect();
+        let last = fields.len() - 1;
+        fields[last] = "--install-all".to_string();
+        let body = fields.join("\t");
+        lines[index] = format!("{body}\t{}", &sha256_hex(body.as_bytes())[..16]);
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let tiny = Tiny { restarted: Cell::new(true), registered: RefCell::default() };
+        let error = executor.resume(&tiny, &run, b"guest", &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert_eq!(error.code, "plan-changed");
+    }
+}

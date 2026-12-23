@@ -1,5 +1,6 @@
 pub mod apply;
 pub mod guest;
+pub mod host;
 pub mod plan;
 pub mod provision;
 pub mod store;
