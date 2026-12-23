@@ -749,7 +749,7 @@ fn a_newer_run_under_an_overlapping_root_is_not_undone() {
 }
 
 #[test]
-fn a_parent_swapped_after_staging_keeps_the_write_in_the_pinned_directory() {
+fn a_parent_swapped_after_staging_gets_no_write() {
     let fixture = Fixture::new();
     let (sub, moved, outside) = (fixture.home().join("sub"), fixture.base.join("moved"), fixture.base.join("outside"));
     fs::create_dir(&sub).unwrap();
@@ -761,6 +761,85 @@ fn a_parent_swapped_after_staging_keeps_the_write_in_the_pinned_directory() {
         }
     });
     assert_eq!(outcome.unwrap().problems[0].code, "unsafe-path");
-    assert_eq!(fs::read(moved.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[test]
+fn a_root_whose_ancestor_was_swapped_is_not_used() {
+    let fixture = Fixture::new();
+    let (parent, outside) = (fixture.home().join("in"), fixture.base.join("outside"));
+    fs::create_dir_all(parent.join("root")).unwrap();
+    fs::create_dir_all(outside.join("root")).unwrap();
+    let ws = Workspace::open(&parent.join("root"), &fixture.base.join("state")).unwrap();
+    let step = |name| [FileStep::file("a", name, b"a", 0o644)];
+    let run = apply(&ws, &step("a"), &mut |_| {}).unwrap().run.unwrap();
+    let authorization = ws.preview(&step("b")).unwrap().authorize(&[]).unwrap();
+    fs::rename(&parent, fixture.base.join("moved")).unwrap();
+    symlink(&outside, &parent).unwrap();
+    let error = ws.apply(&step("b"), &authorization, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!((error.code, outside.join("root/b").exists()), ("unsafe-path", false));
+    fs::copy(fixture.base.join("moved/root/a"), outside.join("root/a")).unwrap();
+    assert_eq!(ws.rollback(&run, &mut |_| {}).unwrap().problems[0].code, "unsafe-path");
+    assert!(outside.join("root/a").exists());
+}
+
+#[test]
+fn a_file_in_a_moved_directory_is_never_reported_as_rolled_back() {
+    let (staged, written) = (Event::Staged("a".into()), Event::Written("a".into()));
+    for (when, expected) in [(staged, RunState::RolledBack), (written, RunState::RollbackIncomplete)] {
+        let fixture = Fixture::new();
+        let (sub, moved) = (fixture.home().join("sub"), fixture.base.join("moved"));
+        fs::create_dir(&sub).unwrap();
+        let ws = fixture.open();
+        let outcome = apply(&ws, &[FileStep::file("a", "sub/a", b"a", 0o644)], &mut |event| {
+            if *event == when {
+                fs::rename(&sub, &moved).unwrap();
+            }
+        });
+        let run = outcome.unwrap().run.unwrap();
+        if expected == RunState::RollbackIncomplete {
+            fs::create_dir(&sub).unwrap();
+            ws.resume(&run, &Cancel::default(), &mut |_| {}).unwrap();
+        }
+        let state = ws.rollback(&run, &mut |_| {}).unwrap().state;
+        assert_eq!((state, moved.join("a").exists()), (expected, expected == RunState::RollbackIncomplete));
+    }
+}
+
+#[test]
+fn a_directory_that_replaced_ours_is_kept() {
+    for (retry, expected) in [(false, RunState::RollbackIncomplete), (true, RunState::RolledBack)] {
+        let fixture = Fixture::new();
+        let (home, new) = (fixture.home(), fixture.home().join("new"));
+        let ws = fixture.open();
+        let run = apply(&ws, &[FileStep::file("a", "new/a", b"a", 0o644)], &mut |_| {}).unwrap().run.unwrap();
+        if retry {
+            // The file is restored, but its directory cannot be removed yet.
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
+            ws.rollback(&run, &mut |_| {}).unwrap();
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::remove_dir_all(&new).unwrap();
+        fs::create_dir(&new).unwrap();
+        assert_eq!((ws.rollback(&run, &mut |_| {}).unwrap().state, new.is_dir()), (expected, true));
+    }
+}
+
+#[test]
+fn an_identical_file_created_by_someone_else_is_kept() {
+    for resume in [false, true] {
+        let fixture = Fixture::new();
+        assert!(crash(&fixture, "apply", 5));
+        fs::create_dir_all(fixture.home().join(".config/bash")).unwrap();
+        fixture.put(".config/bash/devtop.bash", "export EDITOR=nvim\n", 0o644);
+        let ws = fixture.open();
+        let run = ws.runs().unwrap()[0].id.clone();
+        if resume {
+            assert_eq!(ws.resume(&run, &Cancel::default(), &mut |_| {}).unwrap().state, RunState::Done);
+        }
+        let outcome = ws.rollback(&run, &mut |_| {}).unwrap();
+        assert_eq!((outcome.state, outcome.problems[0].code), (RunState::RollbackIncomplete, "external-change"));
+        assert_eq!(fixture.text(".config/bash/devtop.bash"), "export EDITOR=nvim\n");
+    }
 }

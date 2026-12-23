@@ -16,7 +16,7 @@ use crate::store::{
 };
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const JOURNAL_VERSION: &str = "2";
+const JOURNAL_VERSION: &str = "3";
 
 #[derive(Clone)]
 pub enum Change {
@@ -221,8 +221,9 @@ struct RunStep {
     /// known that nothing was written or that it was restored.
     touched: bool,
     verified: bool,
-    /// Directories this step created and has not removed yet, outermost first.
-    dirs: Vec<String>,
+    staged: Option<(String, String)>,
+    /// Directories this step created and has not removed yet, outermost first, with their identity.
+    dirs: Vec<(String, String)>,
 }
 
 struct Run {
@@ -231,6 +232,7 @@ struct Run {
     steps: Vec<RunStep>,
     state: RunState,
     rolling_back: bool,
+    returned: Vec<String>,
 }
 
 /// A located path. Its existing parents stay open and the path goes through the last one, so
@@ -261,6 +263,10 @@ impl Place {
         Err(StoreError::new("unsupported-platform", "directories cannot be pinned here"))
     }
 
+    fn parent_identity(&self) -> Result<String> {
+        self.dirs.last().map_or(Ok(String::new()), |dir| identity(&dir.metadata()?))
+    }
+
     /// Makes entries created, replaced or removed along the path survive a crash.
     fn sync(&self) -> Result<()> {
         self.dirs.iter().try_for_each(|dir| Ok(sync_opened(dir)?))
@@ -276,6 +282,7 @@ impl std::ops::Deref for Place {
 
 pub struct Workspace {
     root: PathBuf,
+    dir: fs::File,
     store: Store,
 }
 
@@ -297,7 +304,9 @@ impl Workspace {
         if !root.is_dir() {
             return Err(StoreError::new("invalid-path", "root must be a directory"));
         }
-        Ok(Self { root, store: Store::open(state)? })
+        let dir = fs::File::open(&root)?;
+        identity(&dir.metadata()?)?;
+        Ok(Self { root, dir, store: Store::open(state)? })
     }
 
     /// Computes the result of `steps` without writing anything under the root.
@@ -428,7 +437,7 @@ impl Workspace {
             // The file is recorded as restored before its directories, so a retry never redoes it.
             let result = (|| {
                 if step.touched {
-                    written += usize::from(self.restore(id, index, step, &newer)?);
+                    written += usize::from(self.restore(id, index, step, &newer, &mut journal)?);
                     journal.append(&["restored", &index.to_string(), &now_ms().to_string()])?;
                 }
                 self.remove_dirs(index, step, &mut journal)
@@ -541,6 +550,9 @@ impl Workspace {
         if current != step.prev || step.verified {
             return Err(external_change());
         }
+        if step.touched && matches!(&step.staged, Some((_, dir)) if self.parent_identity(&step.target)? != *dir) {
+            return Err(external_change());
+        }
         let content = self.store.read_blob(id, &new_name(index), &step.next.hash)?;
         if let Some(prev) = &step.prev {
             self.store.read_blob(id, &old_name(index), &prev.hash)?;
@@ -555,8 +567,11 @@ impl Workspace {
             if !missing.is_empty() {
                 return Err(external_change());
             }
-            self.write(id, index, &path, &content, &step.next, &step.prev, &mut swapped, &mut || {
+            self.write(id, index, &path, &content, &step.next, &step.prev, &mut swapped, &mut |file| {
+                let dir = path.parent_identity()?;
+                journal.append(&["staged", &number, file, &dir])?;
                 observe(&Event::Staged(step.id.clone()));
+                (self.parent_identity(&step.target)? == dir).then_some(()).ok_or_else(external_change)
             })
         });
         if result.is_err() && !swapped {
@@ -575,14 +590,21 @@ impl Workspace {
             let (dir, _) = self.locate(name)?;
             fs::create_dir(&*dir)?;
             // Recorded only now: a directory that may be someone else's must never be removed.
-            journal.append(&["dir", step, name])?;
+            journal.append(&["dir", step, name, &identity(&fs::symlink_metadata(&*dir)?)?])?;
             sync_dir(parent(&dir)?)?;
         }
         Ok(())
     }
 
     /// Undoes one step's write. Returns whether it had to change the file.
-    fn restore(&self, id: &str, index: usize, step: &RunStep, newer: &BTreeSet<String>) -> Result<bool> {
+    fn restore(
+        &self,
+        id: &str,
+        index: usize,
+        step: &RunStep,
+        newer: &BTreeSet<String>,
+        journal: &mut Journal,
+    ) -> Result<bool> {
         if newer.contains(&step.key) {
             return Err(superseded());
         }
@@ -593,18 +615,23 @@ impl Workspace {
         let current = self.entry(&path)?;
         let changed = current != step.prev;
         if changed {
-            if current.as_ref() != Some(&step.next) {
+            if current.as_ref() != Some(&step.next) || !self.wrote(id, step, &path)? {
                 return Err(external_change());
             }
             match &step.prev {
                 Some(prev) => {
                     let content = self.store.read_blob(id, &old_name(index), &prev.hash)?;
-                    self.write(id, index, &path, &content, prev, &current, &mut false, &mut || {})?;
+                    let mut record = |file: &str| journal.append(&["returned", file]);
+                    self.write(id, index, &path, &content, prev, &current, &mut false, &mut record)?;
                 }
                 None => {
                     fs::remove_file(&*path)?;
                     sync_dir(parent(&path)?)?;
                 }
+            }
+        } else if let Some((_, dir)) = &step.staged {
+            if self.parent_identity(&step.target)? != *dir {
+                return Err(external_change());
             }
         }
         // Also when nothing changed: an earlier attempt may have failed before syncing.
@@ -612,14 +639,26 @@ impl Workspace {
         Ok(changed)
     }
 
+    fn wrote(&self, id: &str, step: &RunStep, path: &Path) -> Result<bool> {
+        let file = identity(&fs::symlink_metadata(path)?)?;
+        let mut ours = step.staged.as_ref().is_some_and(|(staged, _)| *staged == file);
+        for other in self.store.run_ids()?.into_iter().filter(|other| other.as_str() > id) {
+            ours |= self.load(&other)?.is_some_and(|run| run.returned.contains(&file));
+        }
+        Ok(ours)
+    }
+
     /// Removes the directories a step created, unless something else is still inside.
     fn remove_dirs(&self, index: usize, step: &RunStep, journal: &mut Journal) -> Result<()> {
         self.locate(&step.target)?;
-        for name in step.dirs.iter().rev() {
+        for (name, created) in step.dirs.iter().rev() {
             let (dir, _) = self.locate(name)?;
-            match fs::remove_dir(&*dir) {
-                Ok(()) => sync_dir(parent(&dir)?)?,
-                Err(e) if e.kind() == ErrorKind::NotFound => dir.sync()?,
+            let ours = match fs::symlink_metadata(&*dir) {
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                meta => identity(&meta?)? == *created,
+            };
+            match if ours { fs::remove_dir(&*dir) } else { Ok(()) } {
+                Ok(()) => dir.sync()?,
                 // Still in use, so it stays.
                 Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => continue,
                 Err(e) => return Err(e.into()),
@@ -640,7 +679,7 @@ impl Workspace {
         entry: &Entry,
         expected: &Option<Entry>,
         swapped: &mut bool,
-        staged: &mut dyn FnMut(),
+        staged: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let temp = temp_path(id, index, path)?;
         let result = (|| {
@@ -648,8 +687,8 @@ impl Workspace {
             file.write_all(content)?;
             set_mode(&file, entry.mode)?;
             file.sync_all()?;
+            staged(&identity(&file.metadata()?)?)?;
             drop(file);
-            staged();
             if self.entry(path)? != *expected {
                 return Err(external_change());
             }
@@ -712,10 +751,15 @@ impl Workspace {
         }
     }
 
+    fn parent_identity(&self, target: &str) -> Result<String> {
+        let (place, missing) = self.locate(target)?;
+        if missing.is_empty() { place.parent_identity() } else { Ok(String::new()) }
+    }
+
     /// Absolute target plus its missing parent directories. Refuses to cross symbolic links.
     fn locate(&self, target: &str) -> Result<(Place, Vec<String>)> {
         let mut place = Place { path: self.root.clone(), dirs: Vec::new() };
-        place.enter(&fs::symlink_metadata(&self.root)?)?;
+        place.enter(&self.dir.metadata()?)?;
         let mut relative = PathBuf::new();
         let mut missing = Vec::new();
         if let Some(dir) = Path::new(target).parent() {
@@ -800,7 +844,7 @@ impl Workspace {
             Err(e) => return Err(e.into()),
             Ok(_) => Journal::read(&path)?,
         };
-        let mut run = Run { root: String::new(), steps: Vec::new(), state: RunState::Interrupted, rolling_back: false };
+        let mut run = Run { root: String::new(), steps: Vec::new(), state: RunState::Interrupted, rolling_back: false, returned: Vec::new() };
         let mut prepared = false;
         for (at, record) in records.iter().enumerate() {
             let fields: Vec<&str> = record.iter().map(String::as_str).collect();
@@ -822,19 +866,23 @@ impl Workspace {
                     next: decode(next).flatten().ok_or_else(corrupt)?,
                     touched: false,
                     verified: false,
+                    staged: None,
                     dirs: Vec::new(),
                 }),
                 ["prepared", _] => prepared = true,
-                ["dir", step, dir] => {
+                ["dir", step, dir, created] => {
                     let step = index(step)?;
                     let dirs = &mut run.steps[step].dirs;
-                    if !dirs.iter().any(|known| known == dir) {
-                        dirs.push(dir.to_string());
-                    }
+                    dirs.retain(|(known, _)| known != dir);
+                    dirs.push((dir.to_string(), created.to_string()));
+                }
+                ["staged", step, file, dir] => {
+                    let step = index(step)?;
+                    run.steps[step].staged = Some((file.to_string(), dir.to_string()));
                 }
                 ["undir", step, dir] => {
                     let step = index(step)?;
-                    run.steps[step].dirs.retain(|known| known != dir);
+                    run.steps[step].dirs.retain(|(known, _)| known != dir);
                 }
                 ["started", step, _] => {
                     let step = index(step)?;
@@ -848,6 +896,7 @@ impl Workspace {
                     let step = index(step)?;
                     run.steps[step].verified = true;
                 }
+                ["returned", file] => run.returned.push(file.to_string()),
                 ["resume", _] => run.state = RunState::Interrupted,
                 ["rollback", _] => {
                     run.state = RunState::Interrupted;
@@ -862,6 +911,20 @@ impl Workspace {
         }
         Ok(prepared.then_some(run))
     }
+}
+
+/// Tells an entry from a later one at the same path, even if the inode number is reused. The
+/// device is left out because WSL may renumber its disks on restart.
+#[cfg(unix)]
+fn identity(meta: &fs::Metadata) -> Result<String> {
+    let created = meta.created().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    let created = created.ok_or_else(|| StoreError::new("unsupported-filesystem", "no creation times here"))?;
+    Ok(format!("{}-{}", std::os::unix::fs::MetadataExt::ino(meta), created.as_nanos()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &fs::Metadata) -> Result<String> {
+    Err(StoreError::new("unsupported-platform", "files cannot be told apart here"))
 }
 
 fn corrupt() -> StoreError {

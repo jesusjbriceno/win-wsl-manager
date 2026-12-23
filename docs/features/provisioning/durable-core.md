@@ -41,6 +41,8 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 - An interrupted execution whose root no longer exists blocks its state directory.
 - After a crash, or a failure to write the journal, right after creating a directory, that directory may stay, empty, after rollback.
 - If the state directory is created inside one that is writable but not readable, the first use fails and later ones cannot make sure its entry reached the disk.
+- Rollback only touches the very files and directories the execution created (inode and creation time). If they, or the directory of a file, were moved, deleted, recreated or copied, for example by exporting and importing the distro, it keeps what is there and normally reports `external-change`; that execution, and older ones on the same file, may then never finish rolling back.
+- The root must be on a filesystem with creation times, such as WSL's own disk; `/mnt/c` gives `unsupported-filesystem`.
 - Every parent directory must be readable; otherwise the step fails without writing.
 - Blocks use LF line endings, also in files that use CRLF.
 - ACLs, extended attributes, group and timestamps are not preserved.
@@ -94,6 +96,8 @@ Estados finales: `done`, `partial`, `cancelled`, `rolled-back` y `rollback-incom
 - Una ejecución interrumpida cuya raíz ya no existe bloquea su carpeta de estado.
 - Tras un corte, o un fallo al escribir el registro, justo después de crear una carpeta, esta puede quedar vacía después de revertir.
 - Si la carpeta de estado se crea dentro de otra con permiso de escritura pero no de lectura, el primer uso falla y los siguientes no pueden asegurar que su entrada llegó al disco.
+- Al deshacer solo se tocan los mismos archivos y carpetas que creó la ejecución (inodo y fecha de creación). Si estos, o la carpeta de un archivo, se movieron, borraron, recrearon o copiaron, por ejemplo al exportar e importar la distro, se conserva lo que haya y normalmente se informa `external-change`; esa ejecución, y las anteriores sobre el mismo archivo, pueden no terminar nunca de revertirse.
+- La raíz debe estar en un sistema de archivos con fechas de creación, como el disco propio de WSL; `/mnt/c` da `unsupported-filesystem`.
 - Todas las carpetas superiores deben tener permiso de lectura; si no, el paso falla sin escribir.
 - Los bloques usan finales de línea LF, también en archivos con CRLF.
 - No se conservan ACL, atributos extendidos, grupo ni fechas.
