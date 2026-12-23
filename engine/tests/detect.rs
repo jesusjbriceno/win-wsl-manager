@@ -377,11 +377,11 @@ fn running_distro_reports_wsl1_when_list_says_one() {
 #[test]
 fn unsupported_host_reports_unknown_not_absent() {
     let f = Fixture {
-        os: "windows".to_string(),
+        os: "macos".to_string(),
         ..Default::default()
     };
     let inv = detect_with(&f);
-    assert_eq!(inv.platform.os, "windows");
+    assert_eq!(inv.platform.os, "macos");
     assert!(matches!(inv.platform.in_wsl, Probe::Unknown(_)));
     assert!(matches!(inv.windows_host, Probe::Unknown(_)));
     assert!(matches!(inv.wsl, Probe::Unknown(_)));
@@ -389,6 +389,37 @@ fn unsupported_host_reports_unknown_not_absent() {
     assert!(matches!(inv.tools, Probe::Unknown(_)));
     assert!(f.reads.borrow().is_empty());
     assert!(f.commands.borrow().is_empty());
+}
+
+#[test]
+fn windows_is_inspected_without_a_distro() {
+    let mut f = Fixture { os: "windows".to_string(), ..Default::default() };
+    f.existing.extend([WSL_EXE, WSL_PACKAGE_EXE, POWERSHELL_EXE].map(String::from));
+    f.set_run_by_program(POWERSHELL_EXE, Ok(out(b"product_name=Windows 11 Pro\nbuild=26200.1\n")));
+    f.set_run(WSL_EXE, &["--version"], Ok(out(b"WSL version: 3.0.5.0\n")));
+    f.set_run(WSL_EXE, &["--list", "--verbose"], Ok(out(b"  NAME  STATE  VERSION\n* Ubuntu  Stopped  2\n")));
+    let inv = detect_with(&f);
+    assert_eq!(inv.platform.in_wsl, Probe::Present(false));
+    assert!(matches!(&inv.windows_host, Probe::Present(host) if host.build == "26200.1"));
+    let Probe::Present(wsl) = &inv.wsl else { panic!("{:?}", inv.wsl) };
+    assert_eq!(wsl.version, Probe::Present("3.0.5.0".to_string()));
+    assert!(matches!(&wsl.distros, Probe::Present(list) if list.len() == 1 && list[0].is_default));
+    assert_eq!(inv.running_distro, Probe::Absent);
+    assert!(matches!(inv.tools, Probe::Unknown(_)), "tools are inside each distro");
+    assert!(f.reads.borrow().is_empty(), "no Linux file is read");
+}
+
+/// Windows ships a placeholder `wsl.exe` that offers to install WSL: it must not be started.
+#[test]
+fn windows_without_wsl_never_starts_the_placeholder() {
+    let mut f = Fixture { os: "windows".to_string(), ..Default::default() };
+    f.existing.extend([WSL_EXE, POWERSHELL_EXE].map(String::from));
+    f.set_run_by_program(POWERSHELL_EXE, Ok(out(b"product_name=Windows 11 Pro\nbuild=26200.1\n")));
+    assert_eq!(detect_with(&f).wsl, Probe::Absent);
+    assert!(f.commands.borrow().iter().all(|(program, _)| program != WSL_EXE));
+
+    f.existence_errors.insert(WSL_PACKAGE_EXE.to_string(), "denied".to_string());
+    assert!(matches!(detect_with(&f).wsl, Probe::Unknown(_)), "unreadable is not absent");
 }
 
 #[test]
@@ -558,11 +589,11 @@ fn missing_windows_host_fields_report_unknown() {
 #[test]
 fn json_output_contains_explicit_statuses() {
     let f = Fixture {
-        os: "windows".to_string(),
+        os: "macos".to_string(),
         ..Default::default()
     };
     let json = detect_with(&f).to_json();
     assert!(json.contains("\"status\":\"unknown\""));
     assert!(json.contains("\"status\":\"absent\"") == false);
-    assert!(json.contains("\"os\":\"windows\""));
+    assert!(json.contains("\"os\":\"macos\""));
 }

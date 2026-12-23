@@ -17,14 +17,14 @@ use crate::plan::Catalog;
 use crate::provision::{self, Expect, Step};
 use crate::store::{now_ms, sha256_hex, Journal, Store, StoreError, Result};
 use crate::{
-    decode_windows_text, detect_with, run_captured, CommandOutput, SystemProbe, MAX_COMMAND_BYTES,
+    decode_windows_text, detect_with, run_captured, CommandOutput, Inventory, Probe, SystemProbe, MAX_COMMAND_BYTES,
     POWERSHELL_EXE, WSL_EXE,
 };
 
 /// Version of the host journal record grammar.
 const JOURNAL_VERSION: &str = "host-1";
 /// The registry query: one constant read-only PowerShell script.
-const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss';$d=(Get-ItemProperty -LiteralPath $base).DefaultDistribution;if($null -ne $d){Write-Output ('default='+$d)};Get-ChildItem -LiteralPath $base | ForEach-Object { $p=Get-ItemProperty -LiteralPath $_.PSPath; if($null -ne $p.DistributionName){Write-Output ($_.PSChildName+'='+$p.DistributionName)} }"#;
+const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss';if(-not (Test-Path -LiteralPath $base)){exit 0};$d=(Get-ItemProperty -LiteralPath $base).DefaultDistribution;if($null -ne $d){Write-Output ('default='+$d)};Get-ChildItem -LiteralPath $base | ForEach-Object { $p=Get-ItemProperty -LiteralPath $_.PSPath; if($null -ne $p.DistributionName){Write-Output ($_.PSChildName+'='+$p.DistributionName)} }"#;
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first check after a stop also starts the distro.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -210,6 +210,26 @@ fn valid_guid(text: &str) -> bool {
     parts.len() == 5
         && [8, 4, 4, 4, 12] == parts.iter().map(|part| part.len()).collect::<Vec<_>>()[..]
         && text.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
+/// The inventory, completed with the registry: `wsl.exe --list` fails when there are no distros,
+/// and a WSL too old to have its own package still has its distros registered.
+pub fn detect_host(host: &dyn Host) -> Inventory {
+    let mut inventory = detect_with(host);
+    match &mut inventory.wsl {
+        Probe::Present(info) if matches!(info.distros, Probe::Unknown(_)) => {
+            if matches!(host.registered(), Ok(list) if list.is_empty()) {
+                info.distros = Probe::Present(Vec::new());
+            }
+        }
+        Probe::Absent => match host.registered() {
+            Ok(list) if list.is_empty() => {}
+            Ok(_) => inventory.wsl = Probe::Unknown("this WSL is too old: it has distros but no package".to_string()),
+            Err(error) => inventory.wsl = Probe::Unknown(format!("the registered distros could not be read: {error}")),
+        },
+        _ => {}
+    }
+    inventory
 }
 
 /// How the executor runs one command of a step.

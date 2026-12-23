@@ -18,9 +18,21 @@ use std::time::{Duration, Instant};
 pub const PROC_VERSION_PATH: &str = "/proc/version";
 pub const DPKG_STATUS_PATH: &str = "/var/lib/dpkg/status";
 pub const FIXED_BIN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/local/bin"];
+#[cfg(not(windows))]
 pub const WSL_EXE: &str = "/mnt/c/Windows/System32/wsl.exe";
+#[cfg(windows)]
+pub const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
+#[cfg(not(windows))]
 pub const POWERSHELL_EXE: &str =
     "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+#[cfg(windows)]
+pub const POWERSHELL_EXE: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+/// The installed WSL. `WSL_EXE` alone proves nothing: Windows ships it as a placeholder that
+/// offers to install WSL.
+#[cfg(not(windows))]
+pub const WSL_PACKAGE_EXE: &str = "/mnt/c/Program Files/WSL/wsl.exe";
+#[cfg(windows)]
+pub const WSL_PACKAGE_EXE: &str = r"C:\Program Files\WSL\wsl.exe";
 
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
@@ -208,6 +220,9 @@ pub(crate) fn run_captured(
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
+    // Captured programs have nothing to show: without this each one flashes a console window.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     let mut child = command
         .spawn()
         .map_err(|err| format!("spawn {}: {err}", absolute_program.display()))?;
@@ -322,6 +337,9 @@ pub fn detect() -> Inventory {
 
 pub fn detect_with<S: SystemProbe + ?Sized>(system: &S) -> Inventory {
     let os = system.os();
+    if os == "windows" {
+        return detect_windows(system, os);
+    }
     let in_wsl = if os == "linux" {
         match system.read_text_bounded(PROC_VERSION_PATH, 4096) {
             Ok(text) => {
@@ -378,6 +396,22 @@ pub fn detect_with<S: SystemProbe + ?Sized>(system: &S) -> Inventory {
         wsl,
         running_distro,
         tools,
+    }
+}
+
+/// On Windows itself. Tools belong to each distro and starting one is not a read-only query.
+fn detect_windows<S: SystemProbe + ?Sized>(system: &S, os: String) -> Inventory {
+    let wsl = match system.file_exists(WSL_PACKAGE_EXE) {
+        Ok(true) => probe_wsl(system),
+        Ok(false) => Probe::Absent,
+        Err(err) => Probe::Unknown(format!("WSL availability probe failed: {err}")),
+    };
+    Inventory {
+        platform: PlatformInfo { os, in_wsl: Probe::Present(false) },
+        windows_host: probe_windows_host(system),
+        wsl,
+        running_distro: Probe::Absent,
+        tools: Probe::Unknown("tools are inspected inside each distro".to_string()),
     }
 }
 

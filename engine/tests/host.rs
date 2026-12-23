@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::guest;
-use win_wsl_manager_engine::host::{Executor, Event, Host, RealHost, Registered, Removal, RunState};
+use win_wsl_manager_engine::host::{detect_host, Executor, Event, Host, RealHost, Registered, Removal, RunState};
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{prepare, probe_host};
 use win_wsl_manager_engine::run_cli;
 use win_wsl_manager_engine::store::{sha256_hex, Journal, Store, StoreError};
-use win_wsl_manager_engine::{detect_with, CommandOutput, SystemProbe, POWERSHELL_EXE, WSL_EXE};
+use win_wsl_manager_engine::{detect_with, CommandOutput, Probe, SystemProbe, POWERSHELL_EXE, WSL_EXE, WSL_PACKAGE_EXE};
 
 const DEVTOP: &str = "Ubuntu-26.04";
 const LAB: &str = "wwm-lab";
@@ -44,6 +44,7 @@ struct Inner {
     fails: RefCell<VecDeque<&'static str>>,
     windows: RefCell<VecDeque<Window>>,
     create_on_fail: Cell<bool>,
+    list_fails: Cell<bool>,
     /// Attached commands fail to start, like a missing program.
     cannot_start: Cell<bool>,
     garbage_answer: Cell<bool>,
@@ -94,6 +95,7 @@ impl Fake {
             fails: RefCell::default(),
             windows: RefCell::default(),
             create_on_fail: Cell::new(false),
+            list_fails: Cell::new(false),
             cannot_start: Cell::new(false),
             garbage_answer: Cell::new(false),
             preenabled_conf: RefCell::new(None),
@@ -210,6 +212,7 @@ impl Fake {
                     self.out(1, "")
                 }
             }
+            ["--list", "--verbose"] if self.0.list_fails.get() => self.out(1, ""),
             ["--list", "--verbose"] => self.out(0, &self.list_verbose()),
             ["--list", "--online"] => self.out(0, ONLINE),
             ["--help"] => {
@@ -323,7 +326,7 @@ impl SystemProbe for Fake {
 
     fn file_exists(&self, path: &str) -> Result<bool, String> {
         Ok(match path {
-            WSL_EXE => self.0.wsl_installed.get(),
+            WSL_EXE | WSL_PACKAGE_EXE => self.0.wsl_installed.get(),
             POWERSHELL_EXE => true,
             _ => false,
         })
@@ -593,6 +596,31 @@ fn a_program_that_exits_without_reading_stdin_reports_its_exit_code() {
     let host = RealHost { wsl: "/bin/sh".into(), powershell: "/bin/false".into(), dir: None };
     let output = host.run_stdin(&["-c".into(), "exit 3".into()], &vec![0; 4 << 20], Duration::from_secs(5)).unwrap();
     assert_eq!(output.exit_code, Some(3));
+}
+
+#[test]
+fn no_distros_is_told_apart_from_an_unreadable_list() {
+    let (_temp, fake) = Fake::new("no-distros");
+    fake.0.list_fails.set(true);
+    let distros = |fake: &Fake| match detect_host(fake).wsl {
+        Probe::Present(info) => info.distros,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(distros(&fake), Probe::Unknown(_)), "a distro is registered but not listed");
+    fake.0.registry.borrow_mut().clear();
+    assert_eq!(distros(&fake), Probe::Present(Vec::new()));
+    *fake.0.registry_error.borrow_mut() = Some("x".into());
+    assert!(matches!(distros(&fake), Probe::Unknown(_)));
+}
+
+#[test]
+fn a_wsl_without_its_package_is_only_absent_when_nothing_is_registered() {
+    let (_temp, mut fake) = Fake::new("old-wsl");
+    Rc::get_mut(&mut fake.0).unwrap().os = "windows";
+    fake.0.wsl_installed.set(false);
+    assert!(matches!(detect_host(&fake).wsl, Probe::Unknown(_)), "its distros are still registered");
+    fake.0.registry.borrow_mut().clear();
+    assert_eq!(detect_host(&fake).wsl, Probe::Absent);
 }
 
 /// The program never reads its input, so sending more than a pipe holds would wait forever.
