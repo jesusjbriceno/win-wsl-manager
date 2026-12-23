@@ -228,21 +228,17 @@ pub(crate) fn run_captured(
         let _ = err_tx.send(read_capped(stderr, max_bytes));
     });
 
-    // The bytes go out before the exit is awaited, so the child never waits on its stdin pipe.
+    // Written from its own thread: a child that never reads must not hold up the time limit.
+    let (in_tx, in_rx) = mpsc::channel();
     if let Some(bytes) = stdin {
         let mut pipe = child
             .stdin
             .take()
             .ok_or_else(|| format!("stdin unavailable for {}", absolute_program.display()))?;
-        match pipe.write_all(bytes) {
-            // The program ended without reading everything: its exit code tells why.
-            Err(err) if err.kind() != ErrorKind::BrokenPipe => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("stdin {}: {err}", absolute_program.display()));
-            }
-            _ => drop(pipe),
-        }
+        let bytes = bytes.to_vec();
+        thread::spawn(move || {
+            let _ = in_tx.send(pipe.write_all(&bytes));
+        });
     }
 
     let start = Instant::now();
@@ -272,6 +268,15 @@ pub(crate) fn run_captured(
     }
 
     let grace = Duration::from_millis(500);
+    if stdin.is_some() && !timed_out {
+        match in_rx.recv_timeout(grace) {
+            // The program ended without reading everything: its exit code tells why.
+            Ok(Err(err)) if err.kind() != ErrorKind::BrokenPipe => {
+                return Err(format!("stdin {}: {err}", absolute_program.display()));
+            }
+            _ => {}
+        }
+    }
     let (stdout, out_truncated) = out_rx
         .recv_timeout(grace)
         .unwrap_or_else(|_| (Vec::new(), true));

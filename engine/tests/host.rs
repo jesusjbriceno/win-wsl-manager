@@ -43,6 +43,8 @@ struct Inner {
     fails: RefCell<VecDeque<&'static str>>,
     windows: RefCell<VecDeque<Window>>,
     create_on_fail: Cell<bool>,
+    /// Attached commands fail to start, like a missing program.
+    cannot_start: Cell<bool>,
     garbage_answer: Cell<bool>,
     /// Conf content written when the distro is registered (None: no file).
     preenabled_conf: RefCell<Option<String>>,
@@ -91,6 +93,7 @@ impl Fake {
             fails: RefCell::default(),
             windows: RefCell::default(),
             create_on_fail: Cell::new(false),
+            cannot_start: Cell::new(false),
             garbage_answer: Cell::new(false),
             preenabled_conf: RefCell::new(None),
             hidden: RefCell::default(),
@@ -362,6 +365,9 @@ impl Host for Fake {
     }
 
     fn run_attached(&self, args: &[String]) -> Result<CommandOutput, String> {
+        if self.0.cannot_start.get() {
+            return Err("spawn wsl.exe: not found".to_string());
+        }
         Ok(self.wsl(args, None, "attached"))
     }
 
@@ -369,7 +375,7 @@ impl Host for Fake {
         Ok(self.wsl(args, None, "readonly"))
     }
 
-    fn run_stdin(&self, args: &[String], stdin: &[u8]) -> Result<CommandOutput, String> {
+    fn run_stdin(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<CommandOutput, String> {
         Ok(self.wsl(args, Some(stdin), "stdin"))
     }
 }
@@ -584,8 +590,78 @@ fn an_empty_guest_program_is_refused_before_anything_runs() {
 #[test]
 fn a_program_that_exits_without_reading_stdin_reports_its_exit_code() {
     let host = RealHost { wsl: "/bin/sh".into(), powershell: "/bin/false".into(), dir: None };
-    let output = host.run_stdin(&["-c".into(), "exit 3".into()], &vec![0; 4 << 20]).unwrap();
+    let output = host.run_stdin(&["-c".into(), "exit 3".into()], &vec![0; 4 << 20], Duration::from_secs(5)).unwrap();
     assert_eq!(output.exit_code, Some(3));
+}
+
+/// The program never reads its input, so sending more than a pipe holds would wait forever.
+#[test]
+fn sending_a_program_that_is_never_read_stops_at_the_time_limit() {
+    let host = RealHost { wsl: "/bin/sleep".into(), powershell: "/bin/false".into(), dir: None };
+    let start = std::time::Instant::now();
+    let output = host.run_stdin(&["20".into()], &vec![0; 4 << 20], Duration::from_millis(300)).unwrap();
+    assert!(output.timed_out);
+    assert_eq!(output.exit_code, None);
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_damaged_journal_is_named() {
+    let (temp, fake) = Fake::new("damaged-named");
+    let state = temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    let path = state.join("runs").join(&run).join("journal");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replacen("prepared", "prepaired", 1)).unwrap();
+    let plan = consented_plan_id(&fake, "wwm-other");
+    let before = fake.wsl_commands().len();
+    let blocked = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", "wwm-other", &plan, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    for error in [blocked, executor.runs().unwrap_err()] {
+        assert_eq!(error.code, "journal-corrupt");
+        assert!(error.detail.contains(&run), "{error}");
+    }
+    assert_eq!(fake.wsl_commands().len(), before, "nothing ran");
+}
+
+#[test]
+fn a_command_that_cannot_start_names_its_run() {
+    let (temp, fake) = Fake::new("cannot-start");
+    let executor = Executor::open(&temp.0.join("state")).unwrap();
+    let plan = consented_plan_id(&fake, LAB);
+    fake.0.cannot_start.set(true);
+    let error = executor
+        .apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let runs = executor.runs().unwrap();
+    assert_eq!((error.code, runs[0].state), ("command-failed", RunState::Interrupted));
+    assert!(error.detail.contains(&runs[0].id), "{error}");
+    fake.0.cannot_start.set(false);
+    assert_eq!(resume(&fake, &executor, &runs[0].id).state, RunState::Done);
+}
+
+#[test]
+fn removing_reports_its_progress() {
+    let (temp, fake) = Fake::new("remove-progress");
+    let executor = Executor::open(&temp.0.join("state")).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    let removal = executor.removal(&fake, &run).unwrap();
+    let step = || "remove".to_string();
+    let mut events = Vec::new();
+    fake.fail_next("unregister");
+    executor.remove(&fake, &removal, &mut |event| events.push(event.clone())).unwrap();
+    executor.remove(&fake, &removal, &mut |event| events.push(event.clone())).unwrap();
+    assert_eq!(
+        events,
+        [
+            Event::Started(step()),
+            Event::Failed(step(), "removal-incomplete".into()),
+            Event::Started(step()),
+            Event::Checked(step()),
+        ]
+    );
 }
 
 #[test]
@@ -1369,7 +1445,7 @@ fn real_host_delivers_stdin_and_propagates_the_exit() {
     fs::set_permissions(&script, perms).unwrap();
     let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
     let args: Vec<String> = ["--distribution", "x", "--exec", "install"].iter().map(|s| s.to_string()).collect();
-    let output = host.run_stdin(&args, GUEST).unwrap();
+    let output = host.run_stdin(&args, GUEST, Duration::from_secs(5)).unwrap();
     assert_eq!(output.exit_code, Some(0));
     assert_eq!(fs::read(dir.join("wsl-fake.out")).unwrap(), GUEST);
     // Attached commands run without a timeout and report the exit code.

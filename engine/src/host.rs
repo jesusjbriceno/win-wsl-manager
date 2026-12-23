@@ -28,6 +28,9 @@ const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFT
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first check after a stop also starts the distro.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Sending and running the guest program, and removing a distro with a large disk. Running out of
+/// time is not a result: the state is looked at afterwards, as with any other failure.
+const STDIN_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// One registered distro, told apart by its Windows identifier (GUID).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,8 +48,9 @@ pub trait Host: SystemProbe {
     /// Runs a read-only command, bounded and with captured output.
     fn run_read_only(&self, args: &[String], timeout: Duration)
         -> std::result::Result<CommandOutput, String>;
-    /// Runs a command with bytes on stdin, with captured output.
-    fn run_stdin(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String>;
+    /// Runs a command with bytes on stdin, bounded and with captured output.
+    fn run_stdin(&self, args: &[String], stdin: &[u8], timeout: Duration)
+        -> std::result::Result<CommandOutput, String>;
 }
 
 /// The real backend. The programs are fields so tests can point them at a fake script; the
@@ -166,8 +170,13 @@ impl Host for RealHost {
         run_captured(&self.wsl, args, None, Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES)
     }
 
-    fn run_stdin(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String> {
-        run_captured(&self.wsl, args, Some(stdin), None, self.dir.as_deref(), MAX_COMMAND_BYTES)
+    fn run_stdin(
+        &self,
+        args: &[String],
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<CommandOutput, String> {
+        run_captured(&self.wsl, args, Some(stdin), Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES)
     }
 }
 
@@ -456,7 +465,7 @@ impl Executor {
     pub fn runs(&self) -> Result<Vec<RunInfo>> {
         let mut out = Vec::new();
         for id in self.store.run_ids()? {
-            if let Some(data) = self.load(&id)? {
+            if let Some(data) = self.load(&id).map_err(|error| named(&id, error))? {
                 out.push(RunInfo { id, state: data.state, distro: data.distro });
             }
         }
@@ -579,7 +588,7 @@ impl Executor {
         &self,
         host: &dyn Host,
         removal: &Removal,
-        _observe: &mut dyn FnMut(&Event),
+        observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
         let _lock = self.store.lock()?;
         let data = self
@@ -604,6 +613,7 @@ impl Executor {
                 return Ok(Outcome { state: RunState::Removed, run: Some(removal.run.clone()), problems: Vec::new() });
             }
             journal.append(&["remove", &now_ms().to_string()])?;
+            observe(&Event::Started(REMOVAL_STEP.to_string()));
             let argv = [provision::WSL_PROGRAM.to_string(), "--unregister".to_string(), data.distro.clone()];
             let output = self.wsl_command(host, Mode::Stdin, &argv, &[])?;
             if let Some(code) = output.exit_code {
@@ -614,6 +624,7 @@ impl Executor {
                 .map_err(|error| StoreError::new("registry-unreadable", error))?;
             if registered.iter().any(|entry| entry.guid == removal.guid) {
                 journal.append(&["end", RunState::RemovalIncomplete.label(), &now_ms().to_string()])?;
+                observe(&Event::Failed(REMOVAL_STEP.to_string(), "removal-incomplete".to_string()));
                 return Ok(Outcome {
                     state: RunState::RemovalIncomplete,
                     run: Some(removal.run.clone()),
@@ -621,6 +632,7 @@ impl Executor {
                 });
             }
             journal.append(&["removed", &now_ms().to_string()])?;
+            observe(&Event::Checked(REMOVAL_STEP.to_string()));
         }
         journal.append(&["end", RunState::Removed.label(), &now_ms().to_string()])?;
         Ok(Outcome { state: RunState::Removed, run: Some(removal.run.clone()), problems: Vec::new() })
@@ -646,7 +658,7 @@ impl Executor {
     /// An unsettled run blocks a new apply (D3, D12).
     fn unsettled_run(&self) -> Result<Option<String>> {
         for id in self.store.run_ids()? {
-            if let Some(data) = self.load(&id)? {
+            if let Some(data) = self.load(&id).map_err(|error| named(&id, error))? {
                 if data.state.unsettled() {
                     return Ok(Some(id));
                 }
@@ -737,7 +749,7 @@ impl Executor {
                     state = stop.state;
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(named(id, error)),
             }
         }
         // Stopping without a reliable look at the distros cannot rule out one nobody claimed.
@@ -1127,7 +1139,7 @@ impl Executor {
         };
         match mode {
             Mode::Attached => run(host.run_attached(args)),
-            Mode::Stdin => run(host.run_stdin(args, stdin)),
+            Mode::Stdin => run(host.run_stdin(args, stdin, STDIN_TIMEOUT)),
             Mode::ReadOnly => run(host.run_read_only(args, CHECK_TIMEOUT)),
         }
     }
@@ -1235,6 +1247,12 @@ impl Executor {
 }
 
 const REGISTRY_UNREADABLE: &str = "registry-unreadable";
+
+/// Says which execution an error belongs to, so the user can find it.
+fn named(run: &str, mut error: StoreError) -> StoreError {
+    error.detail = format!("execution {run}: {}", error.detail);
+    error
+}
 
 fn check_guest(guest: &[u8]) -> Result<()> {
     if guest.is_empty() {
@@ -1428,7 +1446,12 @@ mod tests {
             self.fake_argv(args, &[])
         }
 
-        fn run_stdin(&self, args: &[String], stdin: &[u8]) -> std::result::Result<CommandOutput, String> {
+        fn run_stdin(
+            &self,
+            args: &[String],
+            stdin: &[u8],
+            _: Duration,
+        ) -> std::result::Result<CommandOutput, String> {
             self.fake_argv(args, stdin)
         }
     }
@@ -1554,6 +1577,23 @@ mod tests {
         assert_eq!(outcome.state, RunState::PendingRestart);
         let records = Journal::read(&path).unwrap();
         assert_eq!(records.iter().filter(|record| record[0] == "exit").count(), 1);
+    }
+
+    /// Nothing says a failed attempt installed anything, so resuming tries again.
+    #[test]
+    fn a_failed_platform_command_runs_again_when_resumed() {
+        let (temp, executor, run) = crafted_run("platform-failed", &platform_steps());
+        let path = temp.0.join("state/runs").join(&run).join("journal");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, &text[..text.find("\nexit\t").unwrap() + 1]).unwrap();
+        let mut journal = Journal::reopen(&path).unwrap();
+        journal.append(&["exit", "0", "0", "1"]).unwrap();
+        journal.append(&["end", RunState::Partial.label(), "0"]).unwrap();
+        let tiny = Tiny { restarted: Cell::new(false), registered: RefCell::default() };
+        let outcome = executor.resume(&tiny, &run, b"guest", &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome.state, RunState::PendingRestart, "the second attempt exits with 0");
+        let records = Journal::read(&path).unwrap();
+        assert_eq!(records.iter().filter(|record| record[0] == "exit").count(), 2);
     }
 
     #[test]
