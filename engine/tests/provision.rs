@@ -71,6 +71,46 @@ fn a_ready_host_gets_the_exact_ordered_steps() {
     assert!(undo.starts_with(&format!("{wsl} --unregister wwm-lab: ")), "{undo}");
     assert_eq!(command(&p, "linux-user"), [wsl, "--distribution", "wwm-lab"]);
     assert_eq!(command(&p, "distro-restart"), [wsl, "--terminate", "wwm-lab"]);
+    // The guest program is delivered over stdin and then run as root; both commands are shown.
+    assert_eq!(
+        command(&p, "wsl-conf"),
+        [wsl, "--distribution", "wwm-lab", "--user", "root", "--exec", "/usr/bin/install",
+         "-D", "-m", "0755", "/dev/stdin", "/usr/local/lib/win-wsl-manager/wwm-guest"]
+    );
+    let expected_run: Vec<String> = [
+        wsl,
+        "--distribution",
+        "wwm-lab",
+        "--user",
+        "root",
+        "--exec",
+        "/usr/local/lib/win-wsl-manager/wwm-guest",
+        "wwm-lab",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(p.steps[3].run.as_deref(), Some(expected_run.as_slice()));
+    assert!(p.steps[3].stdin);
+    for other in [0, 1, 2, 4] {
+        assert!(!p.steps[other].stdin);
+    }
+    // Read-only checks never run as root.
+    assert_eq!(
+        p.steps[2].verify[0].command,
+        [wsl, "--distribution", "wwm-lab", "--exec", "/usr/bin/id", "-u"]
+    );
+    assert_eq!(
+        p.steps[2].verify[1].command,
+        [wsl, "--distribution", "wwm-lab", "--exec", "/usr/bin/cat", "/etc/os-release"]
+    );
+    assert_eq!(
+        p.steps[3].verify[0].command,
+        [wsl, "--distribution", "wwm-lab", "--exec", "/usr/bin/cat", "/etc/wsl.conf"]
+    );
+    assert_eq!(
+        p.steps[4].verify[0].command,
+        [wsl, "--distribution", "wwm-lab", "--exec", "/usr/bin/ps", "-p", "1", "-o", "comm="]
+    );
     assert!(p.steps.iter().all(|s| !s.needs_admin && !s.may_restart_windows));
     assert_eq!(p.later, ["bash", "git", "curl", "wget"]);
 }
@@ -79,8 +119,11 @@ fn a_ready_host_gets_the_exact_ordered_steps() {
 fn every_command_names_only_the_new_distro_and_none_is_global_or_destructive() {
     let p = prepared(&devtop(), &facts(), "wwm-lab");
     for step in &p.steps {
-        let checks = step.verify.iter().map(|c| &c.command);
-        for argv in checks.chain([&step.command]).filter(|c| !c.is_empty()) {
+        let mut shown: Vec<&Vec<String>> = step.verify.iter().map(|c| &c.command).collect();
+        if let Some(run) = &step.run {
+            shown.push(run);
+        }
+        for argv in shown.into_iter().chain([&step.command]).filter(|c| !c.is_empty()) {
             for banned in ["--shutdown", "--unregister", "--update", "--set-default", "--set-default-version", "--import"] {
                 assert!(!argv.iter().any(|a| a == banned), "{} uses {banned}", step.id);
             }
@@ -177,7 +220,7 @@ fn wsl_conf_is_kept_changed_or_left_for_review() {
     let same = |text: &str| assert!(matches!(wsl_conf(Some(text)), WslConf::Keep), "{text}");
     same("[boot]\nsystemd=true\n");
     same("# x\n[Boot] # c\r\n SystemD = True # why\r\n[user]\ndefault=a\n");
-    for text in ["[boot]\nsystemd=false\n", "[boot]\ncommand=x\n", "[boot]\nsystemd=true\n[boot]\nsystemd=false\n", "[boot\nsystemd=true\n"] {
+    for text in ["[boot]\nsystemd=false\n", "[boot]\ncommand=x\n", "[boot]\nsystemd=true\n[boot]\nsystemd=false\n", "[boot\nsystemd=true\n", "\u{feff}[boot]\nsystemd=false\n"] {
         assert!(matches!(wsl_conf(Some(text)), WslConf::Review), "{text}");
     }
     for text in [None, Some(""), Some("[user]\ndefault=a\n"), Some("# [boot]\n[user]\nsystemd=true\n")] {
@@ -193,6 +236,7 @@ fn json_is_a_preview_with_the_record_of_each_step() {
         "\"mode\":\"dry-run\"", "\"readOnly\":true", "\"executable\":false", "\"status\":\"ready\"",
         "\"distro\":\"wwm-lab\"", "\"recordedBy\":\"host-journal\"", "\"recordedBy\":\"durable-core\"",
         "/etc/wsl.conf", "systemd=true", "\"id\":\"wsl-resources\"", "\"id\":\"distro-backup\"",
+        "\"stdin\":true", "\"replanAfter\":true",
     ] {
         assert!(json.contains(needle), "missing {needle}\n{json}");
     }
@@ -200,6 +244,71 @@ fn json_is_a_preview_with_the_record_of_each_step() {
     assert_ne!(p.plan_id(), prepared(&devtop(), &facts(), "wwm-lab2").plan_id());
     let blocked = prepared(&devtop(), &facts(), "Ubuntu-26.04").to_json();
     assert!(blocked.contains("\"status\":\"blocked\"") && blocked.contains("\"steps\":[]"));
+}
+
+/// The plan identifier covers everything shown except itself, so consent depends on all of it.
+#[test]
+fn plan_id_covers_everything_shown_except_itself() {
+    let base = prepared(&devtop(), &facts(), "wwm-lab");
+    let json = base.to_json();
+    assert!(json.contains(&format!("\"planId\":\"{}\"", base.plan_id())));
+    // A different profile changes the later components, so the consented id changes too.
+    let cli = prepare(&Catalog::builtin(), "cli", &devtop(), &facts(), "wwm-lab").unwrap();
+    assert_ne!(base.plan_id(), cli.plan_id());
+    // A blocked plan shows problems instead of steps and consents to something else.
+    let blocked = prepared(&devtop(), &facts(), "Ubuntu-26.04");
+    assert_ne!(base.plan_id(), blocked.plan_id());
+    assert_eq!(blocked.replan, false, "a plan without steps does not replan");
+}
+
+/// Checks are evaluated by the executor from machine data; the shown text is derived from it.
+#[test]
+fn checks_are_machine_readable_and_their_text_is_derived() {
+    let out = |code, text: &str| CommandOutput {
+        exit_code: Some(code),
+        stdout: text.as_bytes().to_vec(),
+        stderr: Vec::new(),
+        timed_out: false,
+        truncated: false,
+    };
+    assert!(Expect::UidNonZero.holds(&out(0, "1000\n")));
+    assert!(!Expect::UidNonZero.holds(&out(0, "0\n")));
+    assert!(!Expect::UidNonZero.holds(&out(1, "1000\n")));
+    assert!(Expect::Release.holds(&out(0, "NAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\n")));
+    assert!(!Expect::Release.holds(&out(0, "VERSION_ID=\"24.04\"\n")));
+    assert!(Expect::WslVersion.holds(&out(0, "WSL version: 3.0.5.0\n")));
+    assert!(!Expect::WslVersion.holds(&out(0, "")));
+    assert!(Expect::SystemdEnabled.holds(&out(0, "[boot]\nsystemd=true\n")));
+    assert!(!Expect::SystemdEnabled.holds(&out(0, "[boot]\nsystemd=false\n")));
+    assert!(Expect::Exactly("systemd".into()).holds(&out(0, "systemd\n")));
+    assert!(!Expect::Exactly("systemd".into()).holds(&out(0, "init\n")));
+    let listed = Expect::Listed { distro: "wwm-lab".into(), default: Some("Ubuntu-26.04".into()) };
+    let list = "  NAME             STATE           VERSION\n* Ubuntu-26.04    Running         2\n  wwm-lab          Running         2\n";
+    assert!(listed.holds(&out(0, list)));
+    let no_default = Expect::Listed { distro: "wwm-lab".into(), default: Some("Other".into()) };
+    assert!(!no_default.holds(&out(0, list)), "the default distro must still be the recorded one");
+    assert_eq!(Expect::UidNonZero.text(), "a number other than 0 (not root)");
+    assert_eq!(Expect::Release.text(), "VERSION_ID=\"26.04\"");
+    assert_eq!(Expect::SystemdEnabled.text(), "[boot] with systemd=true");
+    assert_eq!(Expect::Exactly("systemd".into()).text(), "systemd");
+    assert_eq!(listed.text(), "wwm-lab exists with version 2, and the default distro is still Ubuntu-26.04");
+    assert_eq!(
+        Expect::Listed { distro: "wwm-lab".into(), default: None }.text(),
+        "wwm-lab exists with version 2"
+    );
+    // The journal round trip keeps the same expectation.
+    for expect in [
+        Expect::WslVersion,
+        Expect::UidNonZero,
+        Expect::Release,
+        Expect::SystemdEnabled,
+        Expect::Exactly("systemd".into()),
+        listed.clone(),
+        Expect::Listed { distro: "wwm-lab".into(), default: None },
+    ] {
+        let arg = expect.arg();
+        assert_eq!(Expect::parse(expect.kind(), arg.as_deref()), Some(expect));
+    }
 }
 
 struct Fake {

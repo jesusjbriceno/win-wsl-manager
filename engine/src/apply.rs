@@ -466,6 +466,11 @@ impl Workspace {
         Ok(out)
     }
 
+    /// Ids of the steps a recorded execution planned, for callers that need to know what it did.
+    pub fn run_steps(&self, id: &str) -> Result<Vec<String>> {
+        Ok(self.find(id)?.steps.into_iter().map(|step| step.id).collect())
+    }
+
     /// An interrupted execution must be settled before any other one changes files.
     fn check_unfinished(&self, except: Option<&str>) -> Result<()> {
         let unfinished = |run: &RunInfo| run.state == RunState::Interrupted && Some(run.id.as_str()) != except;

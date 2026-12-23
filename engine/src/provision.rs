@@ -6,13 +6,19 @@
 use std::time::Duration;
 
 use crate::apply::{merge_block, Change, FileStep};
+use crate::guest::GUEST_INSTALL_PATH;
 use crate::plan::{quote, quote_list, Catalog, PlanError};
 use crate::store::sha256_hex;
-use crate::{decode_windows_text, Inventory, Probe, SystemProbe, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT};
+use crate::{
+    decode_windows_text, parse_wsl_list, parse_wsl_version, CommandOutput, Inventory, Probe,
+    SystemProbe, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT,
+};
 
 /// The only release with reference recipes.
 pub const RELEASE: &str = "Ubuntu-26.04";
-const WSL: &str = r"C:\Windows\System32\wsl.exe";
+/// The Windows program every planned argv names; the executor refuses any other one.
+pub const WSL_PROGRAM: &str = r"C:\Windows\System32\wsl.exe";
+const WSL: &str = WSL_PROGRAM;
 /// First Windows build where `wsl --install` exists.
 const MIN_WINDOWS_BUILD: u32 = 19041;
 /// The online list is downloaded.
@@ -23,8 +29,8 @@ const EXCLUDED: [(&str, &str); 2] = [
     ("wsl-resources", ".wslconfig is shared by every distro and applying it stops them all; it needs its own consent"),
     ("distro-backup", "a new distro has nothing to back up; the existing ones are not touched"),
 ];
-/// What must exist before any plan can be executed.
-const MISSING: [&str; 2] = ["host journal and executor", "delivery of the engine into the new distro"];
+/// What must exist before any plan can be executed: no command starts the executor yet.
+const MISSING: [&str; 1] = ["a command that runs this plan"];
 
 /// What the installed WSL can do, beyond the general inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,7 +85,8 @@ pub enum WslConf {
 
 pub fn wsl_conf(current: Option<&str>) -> WslConf {
     let (mut section, mut boot, mut values) = (String::new(), false, Vec::new());
-    for line in current.unwrap_or_default().lines() {
+    // A byte-order mark must not hide the first section.
+    for line in current.unwrap_or_default().trim_start_matches('\u{feff}').lines() {
         let line = line.split('#').next().unwrap_or("").trim().to_ascii_lowercase();
         if line.starts_with('[') {
             let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) else { return WslConf::Review };
@@ -106,11 +113,118 @@ pub struct Problem {
     pub detail: String,
 }
 
-/// A read-only command and what it must show. `command` is empty when no single command applies.
+/// A read-only command and the machine-readable outcome it must show. The prose shown to the
+/// user is derived from the outcome, so the executor and the plan can never disagree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub command: Vec<String>,
-    pub expect: String,
+    pub expect: Expect,
+}
+
+/// What a check demands of a command's output. `holds` decides it from the captured output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expect {
+    /// `wsl --version` reports a version, after a restart if one was asked for.
+    WslVersion,
+    /// The new distro is listed with WSL2, and `default`, when known, is still the default.
+    Listed { distro: String, default: Option<String> },
+    /// `id -u` reports a number other than 0.
+    UidNonZero,
+    /// os-release reports the reference release.
+    Release,
+    /// `/etc/wsl.conf` enables systemd under `[boot]`.
+    SystemdEnabled,
+    /// The output equals this text, ignoring surrounding whitespace.
+    Exactly(String),
+}
+
+impl Expect {
+    /// Stable name of the expectation, used in the journal and in the plan.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::WslVersion => "wsl-version",
+            Self::Listed { .. } => "listed",
+            Self::UidNonZero => "uid-non-zero",
+            Self::Release => "release",
+            Self::SystemdEnabled => "systemd-enabled",
+            Self::Exactly(_) => "exactly",
+        }
+    }
+
+    /// The encoded extra data of the expectation, or `None`. Distro names cannot contain `|`.
+    pub fn arg(&self) -> Option<String> {
+        match self {
+            Self::Listed { distro, default } => {
+                Some(format!("{}|{}", distro, default.clone().unwrap_or_else(|| "-".into())))
+            }
+            Self::Exactly(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// Rebuilds an expectation from its journal fields.
+    pub fn parse(kind: &str, arg: Option<&str>) -> Option<Self> {
+        match (kind, arg) {
+            ("wsl-version", _) => Some(Self::WslVersion),
+            ("listed", Some(arg)) => {
+                let (distro, default) = arg.split_once('|')?;
+                Some(Self::Listed {
+                    distro: distro.to_string(),
+                    default: (default != "-").then(|| default.to_string()),
+                })
+            }
+            ("uid-non-zero", _) => Some(Self::UidNonZero),
+            ("release", _) => Some(Self::Release),
+            ("systemd-enabled", _) => Some(Self::SystemdEnabled),
+            ("exactly", Some(text)) => Some(Self::Exactly(text.to_string())),
+            _ => None,
+        }
+    }
+
+    /// The text shown to the user. Derived here so it can never differ from the machine rule.
+    pub fn text(&self) -> String {
+        match self {
+            Self::WslVersion => "a WSL version, after restarting Windows if it asks for it".to_string(),
+            Self::Listed { distro, default: Some(default) } => {
+                format!("{distro} exists with version 2, and the default distro is still {default}")
+            }
+            Self::Listed { distro, default: None } => format!("{distro} exists with version 2"),
+            Self::UidNonZero => "a number other than 0 (not root)".to_string(),
+            Self::Release => format!("VERSION_ID=\"{}\"", release_version()),
+            Self::SystemdEnabled => "[boot] with systemd=true".to_string(),
+            Self::Exactly(text) => text.clone(),
+        }
+    }
+
+    /// Decides the expectation from captured command output, whatever the exit code.
+    pub fn holds(&self, output: &CommandOutput) -> bool {
+        if output.exit_code != Some(0) || output.timed_out || output.truncated {
+            return false;
+        }
+        let text = decode_windows_text(&output.stdout);
+        match self {
+            Self::WslVersion => parse_wsl_version(&text).is_some(),
+            Self::Listed { distro, default } => {
+                let Ok(list) = parse_wsl_list(&text) else { return false };
+                let present = list
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(distro))
+                    .is_some_and(|d| d.version == WslVersion::V2);
+                present
+                    && default.as_ref().is_none_or(|name| {
+                        list.iter().find(|d| d.is_default).is_some_and(|d| d.name.eq_ignore_ascii_case(name))
+                    })
+            }
+            Self::UidNonZero => text.trim().parse::<u32>().is_ok_and(|uid| uid != 0),
+            Self::Release => text.contains(&format!("VERSION_ID=\"{}\"", release_version())),
+            Self::SystemdEnabled => matches!(wsl_conf(Some(text.trim())), WslConf::Keep),
+            Self::Exactly(want) => text.trim() == want,
+        }
+    }
+}
+
+fn release_version() -> &'static str {
+    RELEASE.strip_prefix("Ubuntu-").unwrap_or(RELEASE)
 }
 
 /// A managed block the durable core would write inside the distro, exactly as it would look.
@@ -126,6 +240,10 @@ pub struct Step {
     pub summary: String,
     /// Windows program and arguments; empty when the step runs none.
     pub command: Vec<String>,
+    /// A second command, for the two-command guest step: deliver the program, then run it.
+    pub run: Option<Vec<String>>,
+    /// The first command receives the guest program on stdin.
+    pub stdin: bool,
     pub file: Option<FileChange>,
     pub condition: Option<&'static str>,
     /// The user types in a visible window.
@@ -142,6 +260,8 @@ impl Step {
             id,
             summary,
             command,
+            run: None,
+            stdin: false,
             file: None,
             condition: None,
             interactive: false,
@@ -152,7 +272,7 @@ impl Step {
         }
     }
 
-    fn check(mut self, args: &[&str], expect: String) -> Self {
+    fn check(mut self, args: &[&str], expect: Expect) -> Self {
         self.verify.push(Check { command: wsl(args), expect });
         self
     }
@@ -165,15 +285,12 @@ impl Step {
         let file = self.file.as_ref().map_or("null".to_string(), |f| {
             format!("{{\"path\":{},\"text\":{}}}", quote(&f.path), quote(&f.text))
         });
-        let verify: Vec<_> = self
-            .verify
-            .iter()
-            .map(|c| format!("{{\"command\":{},\"expect\":{}}}", quote_list(&c.command), quote(&c.expect)))
-            .collect();
+        let run = self.run.as_ref().map_or("null".to_string(), |argv| quote_list(argv));
+        let verify: Vec<_> = self.verify.iter().map(|c| format!("{{\"command\":{},\"expect\":{{\"kind\":{},\"text\":{}}}}}", quote_list(&c.command), quote(c.expect.kind()), quote(&c.expect.text()))).collect();
         format!(
-            "{{\"id\":{},\"summary\":{},\"recordedBy\":{},\"command\":{},\"file\":{file},\"condition\":{},\"interactive\":{},\"needsAdmin\":{},\"mayRestartWindows\":{},\"verify\":[{}],\"undo\":{}}}",
+            "{{\"id\":{},\"summary\":{},\"recordedBy\":{},\"command\":{},\"run\":{run},\"stdin\":{},\"file\":{file},\"condition\":{},\"interactive\":{},\"needsAdmin\":{},\"mayRestartWindows\":{},\"verify\":[{}],\"undo\":{}}}",
             quote(self.id), quote(&self.summary), quote(self.recorded_by()), quote_list(&self.command),
-            self.condition.map_or("null".to_string(), quote), self.interactive, self.needs_admin,
+            self.stdin, self.condition.map_or("null".to_string(), quote), self.interactive, self.needs_admin,
             self.may_restart_windows, verify.join(","), quote(&self.undo)
         )
     }
@@ -201,13 +318,9 @@ impl Preparation {
         format!("[{}]", self.steps.iter().map(Step::to_json).collect::<Vec<_>>().join(","))
     }
 
-    /// Changes whenever anything shown to the user changes, so consent can be tied to it.
-    pub fn plan_id(&self) -> String {
-        let fields = [quote(&self.profile), quote(&self.distro), self.steps_json(), self.replan.to_string()];
-        sha256_hex(fields.join("\n").as_bytes())
-    }
-
-    pub fn to_json(&self) -> String {
+    /// The complete JSON, with `planId` filled in by the caller. `plan_id` hashes this text with
+    /// the placeholder `null`, so the identifier covers every field shown except itself.
+    fn to_json_with(&self, plan_id: &str) -> String {
         let problems: Vec<_> = self
             .problems
             .iter()
@@ -216,11 +329,20 @@ impl Preparation {
         let excluded: Vec<_> =
             EXCLUDED.iter().map(|(id, why)| format!("{{\"id\":{},\"reason\":{}}}", quote(id), quote(why))).collect();
         format!(
-            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":false,\"missing\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{},\"problems\":[{}],\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
+            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":false,\"missing\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{plan_id},\"problems\":[{}],\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
             quote_list(&MISSING.map(String::from)), quote(&self.profile), quote(&self.distro), quote(RELEASE),
-            quote(if self.problems.is_empty() { "ready" } else { "blocked" }), quote(&self.plan_id()),
+            quote(if self.problems.is_empty() { "ready" } else { "blocked" }),
             problems.join(","), self.steps_json(), self.replan, excluded.join(","), quote_list(&self.later)
         )
+    }
+
+    /// Changes whenever anything shown to the user changes, so consent can be tied to it.
+    pub fn plan_id(&self) -> String {
+        sha256_hex(self.to_json_with("null").as_bytes())
+    }
+
+    pub fn to_json(&self) -> String {
+        self.to_json_with(&quote(&self.plan_id()))
     }
 }
 
@@ -260,6 +382,9 @@ pub fn prepare(
         Ok((steps, replan)) => (out.steps, out.replan) = (steps, replan),
         Err(problems) => out.problems = problems,
     }
+    // Detection must run again after any step: the distro now exists, and the rest of the
+    // profile needs fresh facts (previous review R3-2).
+    out.replan |= !out.steps.is_empty();
     Ok(out)
 }
 
@@ -334,43 +459,57 @@ fn install_platform() -> Step {
         wsl(&["--install", "--no-distribution"]),
         "Not undone automatically: Windows features may be used by other programs",
     )
-    .check(&["--version"], "a WSL version, after restarting Windows if it asks for it".to_string());
+    .check(&["--version"], Expect::WslVersion);
     step.needs_admin = true;
     step.may_restart_windows = true;
     step
 }
 
 fn distro_steps(name: &str, default: Option<String>, path: String, text: String) -> Vec<Step> {
+    // Read-only checks run as the distro's own user; only the guest commands run as root.
     let inside = |args: &[&'static str]| -> Vec<String> {
-        wsl(&[&["--distribution", name, "--user", "root", "--exec"], args].concat())
+        wsl(&[&["--distribution", name, "--exec"], args].concat())
     };
-    let listed = match default {
-        Some(default) => format!("{name} exists with version 2, and the default distro is still {default}"),
-        None => format!("{name} exists with version 2"),
-    };
+    let listed = Expect::Listed { distro: name.to_string(), default };
     let mut user = Step::new(
         "linux-user",
         "First start: you choose the Linux user and password in a visible window, then type exit".to_string(),
         wsl(&["--distribution", name]),
         "Removed together with the distro",
     )
-    .check(&["--distribution", name, "--exec", "/usr/bin/id", "-u"], "a number other than 0 (not root)".to_string())
-    .check(&["--distribution", name, "--exec", "/usr/bin/cat", "/etc/os-release"], "VERSION_ID=\"26.04\"".to_string());
+    .check(&["--distribution", name, "--exec", "/usr/bin/id", "-u"], Expect::UidNonZero)
+    .check(&["--distribution", name, "--exec", "/usr/bin/cat", "/etc/os-release"], Expect::Release);
     user.interactive = true;
 
     let mut conf = Step::new(
         "wsl-conf",
-        "Enable systemd in the new distro's /etc/wsl.conf".to_string(),
-        Vec::new(),
+        format!(
+            "Send the wwm-guest program to {name} over stdin, install it and run it there as root: it enables systemd in /etc/wsl.conf through the durable core"
+        ),
+        wsl(&[
+            "--distribution",
+            name,
+            "--user",
+            "root",
+            "--exec",
+            "/usr/bin/install",
+            "-D",
+            "-m",
+            "0755",
+            "/dev/stdin",
+            GUEST_INSTALL_PATH,
+        ]),
         "The durable core removes only this block",
     );
+    conf.stdin = true;
+    conf.run = Some(wsl(&["--distribution", name, "--user", "root", "--exec", GUEST_INSTALL_PATH, name]));
     conf.file = Some(FileChange { path, text });
     conf.condition = Some(
-        "Decided by reading the file once the distro exists: nothing is written if systemd is already enabled, and a [boot] section with another intent is left for review",
+        "Decided by wwm-guest reading the file once the distro exists: nothing is written if systemd is already enabled, and a [boot] section with another intent is left for review",
     );
     conf.verify.push(Check {
         command: inside(&["/usr/bin/cat", "/etc/wsl.conf"]),
-        expect: "[boot] with systemd=true".to_string(),
+        expect: Expect::SystemdEnabled,
     });
 
     let mut restart = Step::new(
@@ -379,14 +518,15 @@ fn distro_steps(name: &str, default: Option<String>, path: String, text: String)
         wsl(&["--terminate", name]),
         "Nothing to undo",
     );
-    restart.condition = Some("Only if wsl-conf wrote the file");
+    restart.condition = Some("Only if wsl-conf wrote the file in this run");
     restart.verify.push(Check {
         command: inside(&["/usr/bin/ps", "-p", "1", "-o", "comm="]),
-        expect: "systemd".to_string(),
+        expect: Expect::Exactly("systemd".to_string()),
     });
 
     vec![
-        Step::new("wsl2", "WSL is already installed: nothing to do".to_string(), Vec::new(), "Nothing to undo"),
+        Step::new("wsl2", "WSL is already installed: nothing to do".to_string(), Vec::new(), "Nothing to undo")
+            .check(&["--version"], Expect::WslVersion),
         Step::new(
             "distro",
             format!("Download {RELEASE} and register it as {name}, without starting it"),

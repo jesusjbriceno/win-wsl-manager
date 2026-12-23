@@ -16,3 +16,7 @@ path = "src/main.rs"
 [[bin]]
 name = "wwm-plan"
 path = "src/bin/wwm-plan.rs"
+
+[[bin]]
+name = "wwm-guest"
+path = "src/bin/wwm-guest.rs"

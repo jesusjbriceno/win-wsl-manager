@@ -1,11 +1,13 @@
 pub mod apply;
+pub mod guest;
 pub mod plan;
 pub mod provision;
 pub mod store;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -182,75 +184,109 @@ impl SystemProbe for RealSystem {
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<CommandOutput, String> {
-        let mut child = Command::new(absolute_program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("spawn {absolute_program}: {err}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("stdout unavailable for {absolute_program}"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| format!("stderr unavailable for {absolute_program}"))?;
-
-        let (out_tx, out_rx) = mpsc::channel();
-        let (err_tx, err_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = out_tx.send(read_capped(stdout, max_bytes));
-        });
-        thread::spawn(move || {
-            let _ = err_tx.send(read_capped(stderr, max_bytes));
-        });
-
-        let start = Instant::now();
-        let mut timed_out = false;
-        let mut exit_code = None;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_code = status.code();
-                    break;
-                }
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        timed_out = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("wait {absolute_program}: {err}"));
-                }
-            }
-        }
-
-        let grace = Duration::from_millis(500);
-        let (stdout, out_truncated) = out_rx
-            .recv_timeout(grace)
-            .unwrap_or_else(|_| (Vec::new(), true));
-        let (stderr, err_truncated) = err_rx
-            .recv_timeout(grace)
-            .unwrap_or_else(|_| (Vec::new(), true));
-        Ok(CommandOutput {
-            exit_code,
-            stdout,
-            stderr,
-            timed_out,
-            truncated: out_truncated || err_truncated,
-        })
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        run_captured(Path::new(absolute_program), &args, None, Some(timeout), None, max_bytes)
     }
 }
 
-fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+/// Captures one program run: optional bytes on stdin, an optional timeout that kills the
+/// process, and a cap on captured output. Never goes through a shell.
+pub(crate) fn run_captured(
+    absolute_program: &Path,
+    args: &[String],
+    stdin: Option<&[u8]>,
+    timeout: Option<Duration>,
+    dir: Option<&Path>,
+    max_bytes: usize,
+) -> Result<CommandOutput, String> {
+    let mut command = Command::new(absolute_program);
+    command.args(args);
+    command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("spawn {}: {err}", absolute_program.display()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("stdout unavailable for {}", absolute_program.display()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("stderr unavailable for {}", absolute_program.display()))?;
+
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = out_tx.send(read_capped(stdout, max_bytes));
+    });
+    thread::spawn(move || {
+        let _ = err_tx.send(read_capped(stderr, max_bytes));
+    });
+
+    // The bytes go out before the exit is awaited, so the child never waits on its stdin pipe.
+    if let Some(bytes) = stdin {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("stdin unavailable for {}", absolute_program.display()))?;
+        match pipe.write_all(bytes) {
+            // The program ended without reading everything: its exit code tells why.
+            Err(err) if err.kind() != ErrorKind::BrokenPipe => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("stdin {}: {err}", absolute_program.display()));
+            }
+            _ => drop(pipe),
+        }
+    }
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut exit_code = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait {}: {err}", absolute_program.display()));
+            }
+        }
+    }
+
+    let grace = Duration::from_millis(500);
+    let (stdout, out_truncated) = out_rx
+        .recv_timeout(grace)
+        .unwrap_or_else(|_| (Vec::new(), true));
+    let (stderr, err_truncated) = err_rx
+        .recv_timeout(grace)
+        .unwrap_or_else(|_| (Vec::new(), true));
+    Ok(CommandOutput {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        truncated: out_truncated || err_truncated,
+    })
+}
+
+pub(crate) fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
     let mut truncated = false;

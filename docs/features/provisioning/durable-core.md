@@ -2,7 +2,7 @@
 
 *[Español](#núcleo-durable-g2)*
 
-Changes managed files so that any change can be cancelled, resumed after a crash or undone. It is a library in `engine/` (`apply.rs`, `store.rs`): no command or installer uses it yet.
+Changes managed files so that any change can be cancelled, resumed after a crash or undone. It is a library in `engine/` (`apply.rs`, `store.rs`): inside a new distro, `wwm-guest` uses it to change `/etc/wsl.conf` ([G3](wsl-provisioning.md)).
 
 ## Flow
 
@@ -57,7 +57,7 @@ Final states: `done`, `partial`, `cancelled`, `rolled-back` and `rollback-incomp
 
 *[English](#durable-core-g2)*
 
-Modifica archivos gestionados de forma que cualquier cambio se pueda cancelar, reanudar tras un corte o deshacer. Es una biblioteca dentro de `engine/` (`apply.rs`, `store.rs`): todavía no la usa ningún comando ni instalador.
+Modifica archivos gestionados de forma que cualquier cambio se pueda cancelar, reanudar tras un corte o deshacer. Es una biblioteca dentro de `engine/` (`apply.rs`, `store.rs`): dentro de una distro nueva, la usa `wwm-guest` para cambiar `/etc/wsl.conf` ([G3](wsl-provisioning.md#wsl2-y-distro-g3)).
 
 ## Flujo
 
