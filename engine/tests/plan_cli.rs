@@ -116,7 +116,7 @@ fn new_distro_preview_prints_steps_without_running_them() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for needle in ["\"mode\":\"dry-run\"", "\"executable\":false", "\"distro\":\"wwm-cli-test\"", "\"steps\":["] {
+    for needle in ["\"mode\":\"dry-run\"", "\"executable\":", "\"distro\":\"wwm-cli-test\"", "\"steps\":["] {
         assert!(stdout.contains(needle), "missing {needle}\n{stdout}");
     }
 }

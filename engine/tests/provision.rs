@@ -233,7 +233,7 @@ fn json_is_a_preview_with_the_record_of_each_step() {
     let p = prepared(&devtop(), &facts(), "wwm-lab");
     let json = p.to_json();
     for needle in [
-        "\"mode\":\"dry-run\"", "\"readOnly\":true", "\"executable\":false", "\"status\":\"ready\"",
+        "\"mode\":\"dry-run\"", "\"readOnly\":true", "\"executable\":true", "\"status\":\"ready\"",
         "\"distro\":\"wwm-lab\"", "\"recordedBy\":\"host-journal\"", "\"recordedBy\":\"durable-core\"",
         "/etc/wsl.conf", "systemd=true", "\"id\":\"wsl-resources\"", "\"id\":\"distro-backup\"",
         "\"stdin\":true", "\"replanAfter\":true",

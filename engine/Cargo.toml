@@ -20,3 +20,7 @@ path = "src/bin/wwm-plan.rs"
 [[bin]]
 name = "wwm-guest"
 path = "src/bin/wwm-guest.rs"
+
+[[bin]]
+name = "wwm-run"
+path = "src/bin/wwm-run.rs"

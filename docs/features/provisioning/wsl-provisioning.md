@@ -2,13 +2,13 @@
 
 *[Español](#wsl2-y-distro-g3)*
 
-Shows every step needed to prepare WSL2 and a new distro, and contains the code that would run them. **No command starts it yet**, so the output still says `"executable": false`.
+Shows every step needed to prepare WSL2 and a new distro (`wwm-plan`) and runs them (`wwm-run`). **It has not been used with a real `wsl.exe` yet.**
 
 ```bash
 cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --profile wsl-base --new-distro wwm-lab
 ```
 
-It only runs read-only queries (`wsl.exe --version`, `--help`, `--list --verbose`, `--list --online` and the Windows version). `--list --online` downloads Microsoft's list of distros.
+`wwm-plan` only runs read-only queries (`wsl.exe --version`, `--help`, `--list --verbose`, `--list --online` and the Windows version). `--list --online` downloads Microsoft's list of distros.
 
 ## Steps
 
@@ -46,8 +46,10 @@ The host journal lives in Windows because the distro may not exist yet, may be r
 
 ## The executor
 
-The executor is a library in `engine/src/host.rs`. `wwm-guest` (`engine/src/guest.rs`) is the small program it sends to the new distro.
+The executor is `engine/src/host.rs`, and its command `engine/src/run_cli.rs`. `wwm-guest` (`engine/src/guest.rs`) is the small program it sends to the new distro.
 
+- **Command**: `wwm-run --profile <p> --new-distro <new> --plan <planId>` runs the plan with that identifier; `--list`, `--resume <run>` and `--close <run>` manage executions. `--remove <run>` only shows what would be deleted and the identifier that confirms it; nothing is deleted without `--confirm <identifier>`. It needs `wwm-guest` next to it, and records executions in `%LOCALAPPDATA%\WinWslManager` or, on Linux, `~/.local/state/win-wsl-manager`.
+- **Time limits**: checks stop after 60 seconds and commands that receive data, or remove a distro, after 10 minutes. The windows the user sees have none. After a timeout the real state decides.
 - **Apply** plans again with fresh detection, refuses when the consented `planId` no longer matches (`authorization-stale`) or the plan is blocked (`plan-blocked`), refuses a name that is registered even if the list does not show it, refuses while another run is unsettled, and then records everything (plan, checks, GUIDs that already existed) before the first command.
 - **States**: `done`, `partial` (a step's check failed), `cancelled`, `interrupted` (the process died), `uncertain` (an unowned distro with the planned name appeared, or the run stopped during the installation without being able to rule it out), `pending-restart` (the platform needs a Windows restart; resuming only checks again), `removal-incomplete`, `removed`, `closed`. Interrupted, pending-restart, uncertain and removal-incomplete runs block a new apply until they are settled with `resume`, `close` or `remove`.
 - **The guest** answers one fixed line: `kept`, `applied <G2 run id>`, `review` (the run stops as partial without writing), or `error <code>`. It refuses to run in a different distro than the one given as argument, and repeats the applied answer after a crash.
@@ -62,6 +64,7 @@ The executor is a library in `engine/src/host.rs`. `wwm-guest` (`engine/src/gues
 - The contents of `wwm-guest` are not part of the `planId`: whatever command runs the plan must supply its own copy.
 - `/etc/wsl.conf` is unknown until the distro exists. The preview shows the block that would be written and the condition.
 - The image is not pinned to a version. WSL downloads the current one and checks its SHA-256 against Microsoft's list.
+- A damaged journal blocks new executions. The error names the execution; its folder has to be moved out of `runs` by hand.
 - WSL-03 (backup and test import) and `.wslconfig` remain pending in G3.
 
 ---
@@ -70,13 +73,13 @@ The executor is a library in `engine/src/host.rs`. `wwm-guest` (`engine/src/gues
 
 *[English](#wsl2-and-distro-g3)*
 
-Muestra cada paso necesario para preparar WSL2 y una distro nueva, y contiene el código que los ejecutaría. **Ningún comando lo inicia todavía**, así que la salida sigue indicando `"executable": false`.
+Muestra cada paso necesario para preparar WSL2 y una distro nueva (`wwm-plan`) y los ejecuta (`wwm-run`). **Todavía no se ha usado con un `wsl.exe` real.**
 
 ```bash
 cargo run --offline --manifest-path engine/Cargo.toml --bin wwm-plan -- --profile wsl-base --new-distro wwm-lab
 ```
 
-Solo hace consultas de lectura (`wsl.exe --version`, `--help`, `--list --verbose`, `--list --online` y la versión de Windows). `--list --online` descarga la lista de distros de Microsoft.
+`wwm-plan` solo hace consultas de lectura (`wsl.exe --version`, `--help`, `--list --verbose`, `--list --online` y la versión de Windows). `--list --online` descarga la lista de distros de Microsoft.
 
 ## Pasos
 
@@ -114,8 +117,10 @@ El registro vive en Windows porque la distro puede no existir todavía, puede el
 
 ## El ejecutor
 
-El ejecutor es una biblioteca en `engine/src/host.rs`. `wwm-guest` (`engine/src/guest.rs`) es el programa pequeño que envía a la distro nueva.
+El ejecutor es `engine/src/host.rs`, y su comando `engine/src/run_cli.rs`. `wwm-guest` (`engine/src/guest.rs`) es el programa pequeño que envía a la distro nueva.
 
+- **Comando**: `wwm-run --profile <p> --new-distro <nueva> --plan <planId>` ejecuta el plan con ese identificador; `--list`, `--resume <ejecución>` y `--close <ejecución>` gestionan las ejecuciones. `--remove <ejecución>` solo muestra qué se borraría y el identificador que lo confirma; nada se borra sin `--confirm <identificador>`. Necesita `wwm-guest` a su lado y anota las ejecuciones en `%LOCALAPPDATA%\WinWslManager` o, en Linux, en `~/.local/state/win-wsl-manager`.
+- **Límites de tiempo**: las comprobaciones se detienen a los 60 segundos, y los comandos que reciben datos o eliminan una distro, a los 10 minutos. Las ventanas que ve el usuario no tienen límite. Tras agotarse el tiempo decide el estado real.
 - **Apply** vuelve a planificar con detección nueva, se niega cuando el `planId` consentido ya no coincide (`authorization-stale`) o el plan está bloqueado (`plan-blocked`), se niega ante un nombre registrado aunque la lista no lo muestre, se niega mientras otra ejecución esté sin cerrar, y solo entonces anota todo (plan, comprobaciones, GUIDs que ya existían) antes del primer comando.
 - **Estados**: `done`, `partial` (falló la comprobación de un paso), `cancelled`, `interrupted` (murió el proceso), `uncertain` (apareció una distro con el nombre previsto sin dueño, o la ejecución se detuvo durante la instalación sin poder descartarlo), `pending-restart` (la plataforma pide reiniciar Windows; al reanudar solo se vuelve a comprobar), `removal-incomplete`, `removed`, `closed`. Las ejecuciones interrupted, pending-restart, uncertain y removal-incomplete bloquean un nuevo apply hasta cerrarse con `resume`, `close` o `remove`.
 - **El invitado** responde una línea fija: `kept`, `applied <id de G2>`, `review` (la ejecución se detiene como partial sin escribir) o `error <código>`. Se niega a correr en una distro distinta de la dada como argumento y repite la respuesta aplicada tras un corte.
@@ -130,4 +135,5 @@ El ejecutor es una biblioteca en `engine/src/host.rs`. `wwm-guest` (`engine/src/
 - El contenido de `wwm-guest` no forma parte del `planId`: el comando que ejecute el plan debe aportar su propia copia.
 - `/etc/wsl.conf` no se conoce hasta que existe la distro. La vista previa muestra el bloque que se escribiría y la condición.
 - La imagen no está fijada a una versión. WSL descarga la actual y comprueba su SHA-256 con la lista de Microsoft.
+- Un registro dañado bloquea las ejecuciones nuevas. El error indica cuál es; hay que sacar su carpeta de `runs` a mano.
 - WSL-03 (copia e importación de prueba) y `.wslconfig` siguen pendientes en G3.

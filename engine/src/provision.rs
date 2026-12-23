@@ -29,8 +29,6 @@ const EXCLUDED: [(&str, &str); 2] = [
     ("wsl-resources", ".wslconfig is shared by every distro and applying it stops them all; it needs its own consent"),
     ("distro-backup", "a new distro has nothing to back up; the existing ones are not touched"),
 ];
-/// What must exist before any plan can be executed: no command starts the executor yet.
-const MISSING: [&str; 1] = ["a command that runs this plan"];
 
 /// What the installed WSL can do, beyond the general inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,8 +327,8 @@ impl Preparation {
         let excluded: Vec<_> =
             EXCLUDED.iter().map(|(id, why)| format!("{{\"id\":{},\"reason\":{}}}", quote(id), quote(why))).collect();
         format!(
-            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":false,\"missing\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{plan_id},\"problems\":[{}],\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
-            quote_list(&MISSING.map(String::from)), quote(&self.profile), quote(&self.distro), quote(RELEASE),
+            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{plan_id},\"problems\":[{}],\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
+            !self.steps.is_empty(), quote(&self.profile), quote(&self.distro), quote(RELEASE),
             quote(if self.problems.is_empty() { "ready" } else { "blocked" }),
             problems.join(","), self.steps_json(), self.replan, excluded.join(","), quote_list(&self.later)
         )

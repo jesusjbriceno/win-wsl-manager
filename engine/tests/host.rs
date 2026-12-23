@@ -15,6 +15,7 @@ use win_wsl_manager_engine::guest;
 use win_wsl_manager_engine::host::{Executor, Event, Host, RealHost, Registered, Removal, RunState};
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{prepare, probe_host};
+use win_wsl_manager_engine::run_cli;
 use win_wsl_manager_engine::store::{sha256_hex, Journal, Store, StoreError};
 use win_wsl_manager_engine::{detect_with, CommandOutput, SystemProbe, POWERSHELL_EXE, WSL_EXE};
 
@@ -662,6 +663,104 @@ fn removing_reports_its_progress() {
             Event::Checked(step()),
         ]
     );
+}
+
+/// Runs `wwm-run` with the simulated host: exit code, output and errors.
+fn cli(fake: &Fake, state: &Path, args: &[&str]) -> (u8, String, String) {
+    let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_cli::run(&args, fake, state, &|| Ok(GUEST.to_vec()), &mut out, &mut err).unwrap();
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+#[test]
+fn the_command_runs_lists_and_removes_only_with_the_right_identifiers() {
+    let (temp, fake) = Fake::new("cli");
+    let state = temp.0.join("state");
+    let plan = consented_plan_id(&fake, LAB);
+    let before = fake.0.registry.borrow().clone();
+
+    let start = |plan: &str| cli(&fake, &state, &["--profile", "wsl-base", "--new-distro", LAB, "--plan", plan]);
+    let (code, out, err) = start("0000");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.starts_with("authorization-stale: "), "{err}");
+    assert_eq!(*fake.0.registry.borrow(), before);
+    assert_eq!(cli(&fake, &state, &["--list"]), (0, String::new(), String::new()));
+
+    let (code, out, err) = start(&plan);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let run = out.lines().last().unwrap().strip_prefix("done ").unwrap().to_string();
+    assert_eq!(out.lines().next(), Some("started wsl2"));
+    assert_eq!(cli(&fake, &state, &["--list"]).1, format!("{run} done {LAB}\n"));
+
+    let guid = fake.0.registry.borrow()[1].0.clone();
+    let created = fake.0.registry.borrow().clone();
+    let (code, out, _) = cli(&fake, &state, &["--remove", &run]);
+    assert_eq!(code, 0);
+    assert!(out.contains(LAB) && out.contains(&format!("--confirm {guid}")), "{out}");
+    let other = before[0].0.as_str();
+    let (code, out, err) = cli(&fake, &state, &["--remove", &run, "--confirm", other]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.starts_with("authorization-stale: "), "{err}");
+    assert_eq!(*fake.0.registry.borrow(), created, "nothing was deleted");
+
+    let (code, out, _) = cli(&fake, &state, &["--remove", &run, "--confirm", &guid]);
+    assert_eq!((code, out), (0, format!("started remove\nchecked remove\nremoved {run}\n")));
+    assert_eq!(*fake.0.registry.borrow(), before);
+}
+
+#[test]
+fn the_command_resumes_and_closes_unfinished_runs() {
+    let (temp, fake) = Fake::new("cli-resume");
+    let state = temp.0.join("state");
+    let plan = consented_plan_id(&fake, LAB);
+    fake.fail_next("delivery");
+    let (code, out, _) = cli(&fake, &state, &["--profile", "wsl-base", "--new-distro", LAB, "--plan", &plan]);
+    assert_eq!(code, 1);
+    assert!(out.contains("failed wsl-conf guest-delivery\npartial "), "{out}");
+    let run = out.lines().last().unwrap().strip_prefix("partial ").unwrap();
+    assert_eq!(cli(&fake, &state, &["--resume", run]).0, 0);
+    let (code, _, err) = cli(&fake, &state, &["--close", run]);
+    assert_eq!((code, err.split(':').next()), (1, Some("not-closable")));
+
+    truncate_after(&state, run, "owned\t", 1);
+    let before = fake.0.registry.borrow().clone();
+    assert_eq!(cli(&fake, &state, &["--close", run]), (0, format!("closed {run}\n"), String::new()));
+    assert_eq!(*fake.0.registry.borrow(), before);
+}
+
+#[test]
+fn wrong_usage_runs_nothing() {
+    let (temp, fake) = Fake::new("cli-usage");
+    let state = temp.0.join("state");
+    let bad: [&[&str]; 6] = [
+        &[],
+        &["--remove"],
+        &["--profile", "wsl-base", "--new-distro", LAB],
+        &["--profile", "nope", "--new-distro", LAB, "--plan", "x"],
+        &["--profile", "wsl-base", "--new-distro", "--all", "--plan", "x"],
+        &["--list", "extra"],
+    ];
+    for args in bad {
+        assert_eq!(cli(&fake, &state, args), (2, String::new(), run_cli::HELP.to_string()), "{args:?}");
+    }
+    assert_eq!(cli(&fake, &state, &["--help"]), (0, run_cli::HELP.to_string(), String::new()));
+    let (code, _, err) = cli(&fake, &state, &["--resume", "../x"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(fake.wsl_commands().is_empty());
+}
+
+#[test]
+fn executions_are_recorded_in_the_users_own_folder() {
+    let env = |known: &'static [(&str, &str)]| {
+        move |key: &str| known.iter().find(|(name, _)| *name == key).map(|(_, value)| value.to_string())
+    };
+    let dir = |windows, known| run_cli::default_state(windows, env(known));
+    assert_eq!(dir(true, &[("LOCALAPPDATA", "/l"), ("HOME", "/h")]), Some("/l/WinWslManager".into()));
+    assert_eq!(dir(true, &[("HOME", "/h")]), None);
+    assert_eq!(dir(false, &[("HOME", "/h")]), Some("/h/.local/state/win-wsl-manager".into()));
+    assert_eq!(dir(false, &[("HOME", "/h"), ("XDG_STATE_HOME", "/s")]), Some("/s/win-wsl-manager".into()));
+    assert_eq!(dir(false, &[("HOME", "/h"), ("XDG_STATE_HOME", "rel")]), Some("/h/.local/state/win-wsl-manager".into()));
 }
 
 #[test]
