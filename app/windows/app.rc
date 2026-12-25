@@ -1,0 +1,24 @@
+1 ICON "assets/app-icon.ico"
+1 24 "windows/app.manifest"
+
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEOS 0x40004
+FILETYPE 1
+{
+  BLOCK "StringFileInfo"
+  {
+    BLOCK "040904B0"
+    {
+      VALUE "FileDescription", "Win WSL Manager"
+      VALUE "FileVersion", VERSION_TEXT
+      VALUE "InternalName", "win-wsl-manager"
+      VALUE "LegalCopyright", "MIT License"
+      VALUE "OriginalFilename", "win-wsl-manager.exe"
+      VALUE "ProductName", "Win WSL Manager"
+      VALUE "ProductVersion", VERSION_TEXT
+    }
+  }
+  BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 1200 }
+}

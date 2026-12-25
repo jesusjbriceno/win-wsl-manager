@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="wwmIconTitle wwmIconDesc">
+  <title id="wwmIconTitle">Win WSL Manager</title>
+  <desc id="wwmIconDesc">Icono de la aplicación: una ventana de terminal con un indicador de escritura y un anillo de aprovisionamiento.</desc>
+  <defs>
+    <linearGradient id="wwmBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#141B36"/>
+      <stop offset="0.55" stop-color="#0F3557"/>
+      <stop offset="1" stop-color="#0B5E73"/>
+    </linearGradient>
+    <radialGradient id="wwmGlow" cx="0.22" cy="0.14" r="0.9">
+      <stop offset="0" stop-color="#93C5FD" stop-opacity="0.34"/>
+      <stop offset="0.45" stop-color="#93C5FD" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#93C5FD" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wwmPrompt" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FEF3C7"/>
+      <stop offset="1" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="wwmCursor" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7DD3FC"/>
+      <stop offset="1" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="wwmPaneLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="wwmPaneRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FBBF24" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#FBBF24" stop-opacity="0.05"/>
+    </linearGradient>
+    <clipPath id="wwmWinClip">
+      <rect x="46" y="62" width="164" height="132" rx="26"/>
+    </clipPath>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#wwmBg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#wwmGlow)"/>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.6"/>
+
+  <g transform="rotate(-24 128 128)" opacity="0.9">
+    <ellipse cx="128" cy="128" rx="101" ry="42" fill="none" stroke="#E0F2FE" stroke-opacity="0.22" stroke-width="3"/>
+    <circle cx="29" cy="128" r="7" fill="#7DD3FC"/>
+    <circle cx="227" cy="128" r="7" fill="#FBBF24"/>
+  </g>
+
+  <g clip-path="url(#wwmWinClip)">
+    <rect x="46" y="62" width="82" height="132" fill="url(#wwmPaneLeft)"/>
+    <rect x="128" y="62" width="82" height="132" fill="url(#wwmPaneRight)"/>
+  </g>
+  <rect x="46" y="62" width="164" height="132" rx="26" fill="none" stroke="#F8FAFC" stroke-opacity="0.94" stroke-width="9"/>
+  <path d="M128 62V194" stroke="#E2E8F0" stroke-opacity="0.28" stroke-width="4"/>
+
+  <path d="M82 102L113 128L82 154" fill="none" stroke="url(#wwmPrompt)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="126" y="143" width="44" height="14" rx="7" fill="url(#wwmCursor)"/>
+</svg>

@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Win WSL Manager</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <img src="/app-icon.svg" alt="" width="30" height="30">
+  <span class="brand">Win WSL Manager</span>
+  <div class="languages" role="group" aria-label="Idioma / Language">
+    <button type="button" data-lang="es" aria-label="Español">ES</button>
+    <button type="button" data-lang="en" aria-label="English">EN</button>
+  </div>
+</header>
+<main>
+  <h1 data-text="title"></h1>
+  <p class="lede" data-text="lede"></p>
+  <div id="status" role="status"></div>
+  <dl id="facts" hidden>
+    <div><dt>Windows</dt><dd id="windows"></dd></div>
+    <div><dt>WSL</dt><dd id="wsl"></dd></div>
+  </dl>
+  <section id="distros" aria-labelledby="distrosTitle" hidden>
+    <h2 id="distrosTitle" data-text="distros"></h2>
+    <ul id="list"></ul>
+  </section>
+  <p id="next" hidden></p>
+  <button type="button" id="again" data-text="again" hidden></button>
+</main>
+<footer data-text="readOnly"></footer>
+</body>
+</html>

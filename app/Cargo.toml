@@ -1,0 +1,22 @@
+[package]
+name = "win-wsl-manager"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+win-wsl-manager-engine = { path = "../engine" }
+
+# Only the window needs other crates; the logic is tested on any system.
+[target.'cfg(windows)'.dependencies]
+tao = { version = "0.34", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.53", default-features = false, features = ["os-webview", "protocol"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
