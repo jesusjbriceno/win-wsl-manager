@@ -623,6 +623,15 @@ fn a_wsl_without_its_package_is_only_absent_when_nothing_is_registered() {
     assert_eq!(detect_host(&fake).wsl, Probe::Absent);
 }
 
+#[test]
+fn an_unreadable_registry_without_the_package_is_not_absent() {
+    let (_temp, mut fake) = Fake::new("unreadable-old");
+    Rc::get_mut(&mut fake.0).unwrap().os = "windows";
+    fake.0.wsl_installed.set(false);
+    *fake.0.registry_error.borrow_mut() = Some("x".into());
+    assert!(matches!(detect_host(&fake).wsl, Probe::Unknown(_)));
+}
+
 /// The program never reads its input, so sending more than a pipe holds would wait forever.
 #[test]
 fn sending_a_program_that_is_never_read_stops_at_the_time_limit() {

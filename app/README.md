@@ -10,9 +10,11 @@ Native window that shows the Windows version, WSL and the Linux environments alr
 
 ```bash
 cd app
-cargo test                                                # logic, on any system
-cargo build --release --target x86_64-pc-windows-gnu      # needs mingw-w64 (gcc and windres)
+cargo test                      # logic, on any system
+python3 package.py <folder>     # needs mingw-w64 (gcc and windres)
 ```
+
+`package.py` builds the application and gathers the executable, the DLL and the licenses in an empty folder. `cargo build` alone leaves the DLL out, and the executable does not start without it.
 
 ---
 
@@ -28,6 +30,8 @@ Ventana nativa que muestra la versión de Windows, WSL y los entornos de Linux q
 
 ```bash
 cd app
-cargo test                                                # lógica, en cualquier sistema
-cargo build --release --target x86_64-pc-windows-gnu      # necesita mingw-w64 (gcc y windres)
+cargo test                      # lógica, en cualquier sistema
+python3 package.py <carpeta>    # necesita mingw-w64 (gcc y windres)
 ```
+
+`package.py` compila la aplicación y reúne el ejecutable, la DLL y las licencias en una carpeta vacía. `cargo build` por sí solo no incluye la DLL, y el ejecutable no arranca sin ella.

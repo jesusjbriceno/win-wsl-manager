@@ -15,7 +15,7 @@ use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
 const TITLE: &str = "Win WSL Manager";
 /// WebView2 serves the `wwm` scheme from this address, which never leaves the process.
-const ORIGIN: &str = "http://wwm.app/";
+const ORIGIN: &str = "http://wwm.localhost/";
 /// The icon's identifier in `windows/app.rc`.
 const ICON: u16 = 1;
 
@@ -49,10 +49,10 @@ pub fn open() -> Result<(), String> {
                 }
             });
         })
-        .with_navigation_handler(|url| url.starts_with(ORIGIN) || url.starts_with("wwm://app/"))
+        .with_navigation_handler(|url| url.starts_with(ORIGIN) || url.starts_with("wwm://localhost/"))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_devtools(cfg!(debug_assertions))
-        .with_url("wwm://app/")
+        .with_url("wwm://localhost/")
         .build(&window)
         .map_err(|error| text(&error))?;
 
