@@ -6,9 +6,9 @@ Library part only, in `engine/src/backup.rs`: it previews and runs the backup of
 
 ## What it does
 
-`plan(host, destination)` changes nothing and reports: every registered distro (GUID and name, from the registry), an estimate of the space each copy needs (the size of the distro's virtual disk, read from `BasePath` in its `Lxss` registry key, honouring `VhdFileName`, with one constant read-only PowerShell script). The estimate is not an upper bound: a tar can expand sparse files, so a copy that runs out of space fails and is reported as such, the free space, the new folder, the exact export commands, and a `backupId` that covers the distros, the folder and the commands — not the sizes.
+`plan(host, destination)` changes nothing and reports: every registered distro (GUID and name, from the registry), an estimate of the space each copy needs, the free space, the new folder, the exact export commands, and a `backupId` that covers the distros, the folder and the commands — not the sizes. The estimate is the size of the distro's virtual disk, read from its `Lxss` registry key (`BasePath` and `VhdFileName`) with one constant read-only PowerShell script. It is not a maximum: a tar can expand sparse files, so a copy may still run out of space; it then fails and is reported.
 
-`run(host, plan, backupId, cancel, observe)` looks again at the distros and the space (any difference is `authorization-stale`), creates a folder that **must not exist**, because WSL overwrites files, and then, for each distro:
+`run(host, plan, backupId, cancel, observe)` looks again at the distros (any difference is `authorization-stale`), measures the disks and the free space again (`not-enough-space`), creates a folder that **must not exist**, because WSL overwrites files, and then, for each distro:
 
 1. checks that its name still belongs to the same GUID;
 2. exports it to `<name>.tar.partial` — with no time limit, but cancelling kills the export process;
@@ -25,7 +25,7 @@ The check proves that the copy is a tar that can be read from start to end with 
 
 - **Inside WSL**: exporting stops every distro, so a backup cannot run from inside one (`inside-wsl`).
 - **Existing folder**: WSL would overwrite the copies (`destination-exists`).
-- **A folder inside a distro, or a relative folder**: removing the distro would delete the copies (`destination-inside-wsl`); only absolute folders are accepted (`invalid-path`).
+- **A folder inside a distro, or a relative folder**: also through a link or a mapped drive: removing the distro would delete the copies (`destination-inside-wsl`); only absolute folders are accepted (`invalid-path`).
 - **Unreadable registry or no distros**: an error, never an empty backup (`registry-unreadable`, `no-distros`).
 - **Unusable names**: distro names that Windows cannot use as a file name (reserved device names, trailing dots or spaces, separators, control characters) or that collide ignoring case are refused, not encoded (`bad-name`, `name-collision`).
 - **Unknown sizes**: a disk size or free space that cannot be read is an error, never zero (`disk-size-unknown`, `space-unknown`).
@@ -50,9 +50,9 @@ Parte de biblioteca, en `engine/src/backup.rs`: muestra y ejecuta la copia de se
 
 ## Qué hace
 
-`plan(host, destination)` no cambia nada e informa: todas las distros registradas (GUID y nombre, del registro), una estimación del espacio que necesita cada copia (el tamaño del disco virtual de la distro, leído del `BasePath` de su clave `Lxss`, respetando `VhdFileName`, con un guion de PowerShell constante y de solo lectura). La estimación no es un máximo: un tar puede expandir archivos dispersos, así que una copia que se quede sin espacio falla y se informa como tal, el espacio libre, la carpeta nueva, los comandos exactos de exportación y un `backupId` que cubre las distros, la carpeta y los comandos — no los tamaños.
+`plan(host, destination)` no cambia nada e informa: todas las distros registradas (GUID y nombre, del registro), una estimación del espacio que necesita cada copia, el espacio libre, la carpeta nueva, los comandos exactos de exportación y un `backupId` que cubre las distros, la carpeta y los comandos — no los tamaños. La estimación es el tamaño del disco virtual de la distro, leído de su clave `Lxss` del registro (`BasePath` y `VhdFileName`) con un guion de PowerShell constante y de solo lectura. No es un máximo: un tar puede expandir archivos dispersos, así que una copia aún puede quedarse sin espacio; entonces falla y se informa.
 
-`run(host, plan, backupId, cancel, observe)` vuelve a mirar las distros y el espacio (cualquier diferencia es `authorization-stale`), crea una carpeta que **no debe existir**, porque WSL sobrescribe los archivos, y luego, para cada distro:
+`run(host, plan, backupId, cancel, observe)` vuelve a mirar las distros (cualquier diferencia es `authorization-stale`), mide otra vez los discos y el espacio libre (`not-enough-space`), crea una carpeta que **no debe existir**, porque WSL sobrescribe los archivos, y luego, para cada distro:
 
 1. comprueba que su nombre sigue perteneciendo al mismo GUID;
 2. la exporta a `<name>.tar.partial` — sin límite de tiempo, pero cancelar mata el proceso de exportación;
@@ -69,7 +69,7 @@ La comprobación prueba que la copia es un tar legible de principio a fin con su
 
 - **Dentro de WSL**: exportar detiene todas las distros, así que una copia no puede ejecutarse desde dentro de una (`inside-wsl`).
 - **Carpeta existente**: WSL sobrescribiría las copias (`destination-exists`).
-- **Una carpeta dentro de una distro, o una carpeta relativa**: eliminar la distro borraría las copias (`destination-inside-wsl`); solo se aceptan rutas absolutas (`invalid-path`).
+- **Una carpeta dentro de una distro, o una carpeta relativa**: también a través de un enlace o una unidad de red: eliminar la distro borraría las copias (`destination-inside-wsl`); solo se aceptan rutas absolutas (`invalid-path`).
 - **Registro ilegible o sin distros**: es un error, nunca una copia vacía (`registry-unreadable`, `no-distros`).
 - **Nombres inutilizables**: los nombres de distro que Windows no puede usar como nombre de archivo (nombres de dispositivo reservados, puntos o espacios finales, separadores, caracteres de control) o que colisionan ignorando mayúsculas se rechazan, no se codifican (`bad-name`, `name-collision`).
 - **Tamaños desconocidos**: un tamaño de disco o un espacio libre que no se puede leer es un error, nunca cero (`disk-size-unknown`, `space-unknown`).

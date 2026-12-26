@@ -5,7 +5,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -1564,14 +1563,7 @@ fn real_host_passes_argv_as_an_array_and_never_a_shell() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-argv", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("wsl-fake");
-    fs::write(
-        &script,
-        "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"$0.log\"; done\necho captured\nexit 7\n",
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\nfor arg in \"$@\"; do echo \"$arg\" >> \"$0.log\"; done\necho captured\nexit 7\n");
     let host = win_wsl_manager_engine::host::RealHost {
         wsl: script.clone(),
         powershell: script.clone(),
@@ -1591,17 +1583,14 @@ fn real_host_delivers_stdin_and_propagates_the_exit() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-stdin", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("wsl-fake");
-    fs::write(&script, "#!/bin/sh\ncat > \"$0.out\"\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\ncat > \"$0.out\"\n");
     let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
     let args: Vec<String> = ["--distribution", "x", "--exec", "install"].iter().map(|s| s.to_string()).collect();
     let output = host.run_stdin(&args, GUEST, Duration::from_secs(5)).unwrap();
     assert_eq!(output.exit_code, Some(0));
     assert_eq!(fs::read(dir.join("wsl-fake.out")).unwrap(), GUEST);
     // Attached commands run without a timeout and report the exit code.
-    fs::write(&script, "#!/bin/sh\nexit 3\n").unwrap();
+    write_script(&script, "#!/bin/sh\nexit 3\n");
     let output = host.run_attached(&args).unwrap();
     assert_eq!(output.exit_code, Some(3));
     let _ = fs::remove_dir_all(&dir);
@@ -1612,10 +1601,7 @@ fn real_host_times_out_and_refuses_foreign_programs() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-time", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("wsl-fake");
-    fs::write(&script, "#!/bin/sh\nsleep 2\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\nsleep 2\n");
     let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
     let args: Vec<String> = ["--sleep"].iter().map(|s| s.to_string()).collect();
     let output = host.run_read_only(&args, Duration::from_millis(300)).unwrap();
@@ -1633,10 +1619,7 @@ fn real_host_parses_the_registry_and_refuses_damage() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-reg", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("ps-fake");
-    fs::write(&script, "#!/bin/sh\ncat \"$0.out\"\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\ncat \"$0.out\"\n");
     fs::write(
         dir.join("ps-fake.out"),
         "default=aaaaaaaa-0001-0002-0003-000000000001\n\
@@ -1662,7 +1645,7 @@ fn real_host_parses_the_registry_and_refuses_damage() {
     assert!(host.registered().is_err());
     fs::write(dir.join("ps-fake.out"), "").unwrap();
     // Exit 0 with no distros is fine; a failing query is an error.
-    fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    write_script(&script, "#!/bin/sh\nexit 1\n");
     assert!(host.registered().is_err());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1684,10 +1667,7 @@ fn disk_size_queries_a_fake_powershell_and_never_measures_the_path() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-disk", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("ps-fake");
-    fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.size\"\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.size\"\n");
     fs::write(dir.join("ps-fake.size"), b"74697408512\n").unwrap();
     let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
     let guid = "cccccccc-0001-0002-0003-000000000003";
@@ -1707,10 +1687,7 @@ fn disk_size_queries_a_fake_powershell_and_never_measures_the_path() {
     assert!(text.contains("VhdFileName"), "{text}");
     assert!(text.contains("ext4.vhdx"), "{text}");
     // A failing query is an error, never zero.
-    fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\nexit 1\n");
     assert!(host.disk_size(guid).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1721,10 +1698,7 @@ fn real_host_export_passes_arguments_and_reports_the_exit_code() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-export", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("wsl-fake");
-    fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nexit 3\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nexit 3\n");
     let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
     let target = dir.join("out.tar");
     let output = host.export(DEVTOP, &target, &Cancel::default()).unwrap();
@@ -1740,10 +1714,7 @@ fn cancelling_kills_an_export_without_a_time_limit() {
     let dir = std::env::temp_dir().join(format!("wwm-real-{}-kill", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let script = dir.join("wsl-fake");
-    fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    write_script(&script, "#!/bin/sh\nsleep 30\n");
     let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
     let cancel = Cancel::default();
     let waiter = cancel.clone();
@@ -1759,3 +1730,16 @@ fn cancelling_kills_an_export_without_a_time_limit() {
 }
 
 
+
+/// Writes an executable script from another process. Written from here, its descriptor could leak
+/// into a program another test starts at the same time, and running it would fail with "Text file
+/// busy".
+fn write_script(path: &Path, text: &str) {
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(text)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

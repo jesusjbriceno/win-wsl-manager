@@ -28,7 +28,8 @@ const MANIFEST_VERSION: &str = "backup-manifest-1";
 /// Upper bound for the payload of a long-name or pax header; anything larger is corrupt.
 const MAX_META_PAYLOAD: u64 = 1024 * 1024;
 /// What the user is told before consenting (B3, L20).
-pub const WARNING: &str = "every distro will be stopped and unsaved work will be lost";
+pub const WARNING: &str = "every distro will be stopped and unsaved work will be lost; \
+     each copy is checked, which does not prove that it can be imported";
 
 /// One distro of a backup: its identifier, its name and the size of its virtual disk, which is
 /// an estimate of the space its copy needs, not an upper bound (a tar can expand sparse files).
@@ -153,9 +154,7 @@ pub fn plan(host: &dyn Host, destination: &Path) -> Result<BackupPlan> {
     let mut distros = Vec::with_capacity(registered.len());
     let mut needed: u64 = 0;
     for entry in &registered {
-        let size = host
-            .disk_size(&entry.guid)
-            .map_err(|error| StoreError::new("disk-size-unknown", format!("{}: {error}", entry.name)))?;
+        let size = measure(host, &entry.guid, &entry.name)?;
         needed = needed.saturating_add(size);
         distros.push(BackupDistro { guid: entry.guid.clone(), name: entry.name.clone(), size });
     }
@@ -227,7 +226,11 @@ pub fn run(
             cleanup_failed: Vec::new(),
         });
     }
-    let needed: u64 = plan.distros.iter().map(|distro| distro.size).sum();
+    // The disks may have grown since the preview, so the plan's sizes are not trusted.
+    let mut needed: u64 = 0;
+    for distro in &plan.distros {
+        needed = needed.saturating_add(measure(host, &distro.guid, &distro.name)?);
+    }
     let free = host
         .free_space(&plan.destination)
         .map_err(|error| StoreError::new("space-unknown", error))?;
@@ -465,7 +468,7 @@ pub fn verified(folder: &Path, guid: &str) -> bool {
         return false;
     }
     let path = folder.join(&file);
-    let Ok(meta) = fs::metadata(&path) else { return false };
+    let Ok(meta) = fs::symlink_metadata(&path) else { return false };
     if !meta.is_file() || meta.len() != size {
         return false;
     }
@@ -493,19 +496,36 @@ fn refuse_inside_wsl(host: &dyn Host) -> Result<()> {
     Ok(())
 }
 
-/// Refuses destinations the copies could not survive in: inside a distro (`\\wsl.localhost\\...`,
-/// `\\wsl$\\...`, any case, `/` or `\\`, also `\\?\\UNC\\wsl...` — removing the distro would
-/// delete them) and relative paths.
+/// The size of a distro's virtual disk; unknown is an error, never zero (B3).
+fn measure(host: &dyn Host, guid: &str, name: &str) -> Result<u64> {
+    host.disk_size(guid).map_err(|error| StoreError::new("disk-size-unknown", format!("{name}: {error}")))
+}
+
+/// Refuses relative paths and folders inside a distro, because removing the distro would delete
+/// the copies. The text is checked first (`\\wsl.localhost\...`, `\\wsl$\...`), then the real
+/// location of the nearest existing folder, since a link or a mapped drive hides it.
 fn check_destination(destination: &Path) -> Result<()> {
-    let normalized = destination.to_string_lossy().replace('\\', "/").to_lowercase();
-    if normalized.contains("wsl.localhost/") || normalized.contains("wsl$/") {
-        return Err(StoreError::new(
-            "destination-inside-wsl",
-            "the backup folder is inside a distro; removing the distro would delete the copies",
-        ));
+    let inside_wsl = |path: &Path| {
+        let text = path.to_string_lossy().replace('\\', "/").to_lowercase() + "/";
+        text.contains("wsl.localhost/") || text.contains("wsl$/")
+    };
+    let refused = StoreError::new(
+        "destination-inside-wsl",
+        "the backup folder is inside a distro; removing the distro would delete the copies",
+    );
+    if inside_wsl(destination) {
+        return Err(refused);
     }
     if !destination.is_absolute() {
         return Err(StoreError::new("invalid-path", "the backup folder must be an absolute path"));
+    }
+    let real = destination
+        .ancestors()
+        .find(|path| path.exists())
+        .and_then(|path| fs::canonicalize(path).ok())
+        .ok_or_else(|| StoreError::new("invalid-path", "cannot tell where the backup folder really is"))?;
+    if inside_wsl(&real) {
+        return Err(refused);
     }
     Ok(())
 }
@@ -790,7 +810,7 @@ fn parse_pax(data: &[u8]) -> std::result::Result<Pax, &'static str> {
         let Ok(length) = std::str::from_utf8(&data[position..space]).map_err(|_| "tar-corrupt")?.parse::<usize>() else {
             return Err("tar-corrupt");
         };
-        if length == 0 || position + length > data.len() {
+        if length == 0 || length > data.len() - position {
             return Err("tar-corrupt");
         }
         let text = String::from_utf8_lossy(&data[position..position + length]);

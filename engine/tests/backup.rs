@@ -39,6 +39,8 @@ enum Behavior {
     ErrorAndLockDir,
     /// Writes the tar bytes and leaves something where the manifest goes.
     TarAndBlockManifest(Vec<u8>),
+    /// Writes the tar bytes and also a file where another copy would go.
+    TarAndOccupy(Vec<u8>, &'static str),
     /// Writes the tar bytes and then renames a distro in the registry, mid-run.
     TarThenRename(Vec<u8>, String, String),
 }
@@ -238,6 +240,11 @@ impl Host for Fake {
                 fs::create_dir(target.with_file_name("manifest")).unwrap();
                 Ok(output(Some(0)))
             }
+            Behavior::TarAndOccupy(bytes, other) => {
+                fs::write(target, bytes).unwrap();
+                fs::write(target.with_file_name(other), b"mine").unwrap();
+                Ok(output(Some(0)))
+            }
             Behavior::TarThenRename(bytes, old, new) => {
                 fs::write(target, bytes).unwrap();
                 if let Some(entry) = self.0.registry.borrow_mut().iter_mut().find(|(_, name)| *name == old) {
@@ -409,6 +416,7 @@ fn preview_reports_everything_and_the_id_ignores_sizes() {
     // The user must be told that every distro stops and unsaved work is lost (L20).
     assert!(plan.warning.contains("stopped"), "{}", plan.warning);
     assert!(plan.warning.contains("unsaved"), "{}", plan.warning);
+    assert!(plan.warning.contains("does not prove"), "{}", plan.warning);
     // The id covers distros, folder and commands, not sizes.
     let id = plan.id.clone();
     assert!(id.starts_with("backup-"));
@@ -1008,6 +1016,109 @@ fn a_pax_size_is_not_used_for_a_metadata_header_in_between() {
     let plan = backup::plan(&fake, &fake.destination()).unwrap();
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
+}
+
+/// A bad copy fails with this code and leaves no partial, manifest or finished file.
+fn expect_bad_tar(name: &str, tar: Vec<u8>, code: &str) {
+    let (_temp, fake) = Fake::new(name);
+    fake.with_distro(GUID_A, ALPHA, 1000).behavior(ALPHA, Behavior::Tar(tar));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    assert_eq!(outcome.problem.unwrap().code, code);
+    assert_eq!(fs::read_dir(fake.destination()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_tar_without_its_whole_end_marker_or_with_data_after_it_fails() {
+    let entry = file_entry("etc/a", b"a");
+    expect_bad_tar("no-end", entry.clone(), "tar-truncated");
+    let mut half = entry.clone();
+    half.extend([0u8; 512]);
+    expect_bad_tar("half-end", half, "tar-truncated");
+    let mut trailing = tar_bytes(&[&entry]);
+    trailing.extend([1u8; 512]);
+    expect_bad_tar("trailing", trailing, "tar-corrupt");
+}
+
+#[test]
+fn a_huge_pax_length_fails_without_a_panic() {
+    let records = b"8 a=bcd\n18446744073709551615 x=y\n";
+    let mut entry = ustar_header("p", records.len() as u64, b'x').to_vec();
+    entry.extend(pad512(records));
+    expect_bad_tar("pax-huge", tar_bytes(&[&entry]), "tar-corrupt");
+}
+
+#[test]
+fn a_file_that_appears_where_a_copy_goes_is_never_overwritten() {
+    for other in ["Beta.tar", "Beta.tar.partial"] {
+        let (_temp, fake) = Fake::new(&format!("occupied-{other}"));
+        fake.two_distros();
+        fake.behavior(ALPHA, Behavior::TarAndOccupy(tar_bytes(&[&file_entry("etc/a", b"a")]), other));
+        fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b")])));
+        let plan = backup::plan(&fake, &fake.destination()).unwrap();
+        let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
+        assert_eq!(outcome.state, BackupState::Failed);
+        assert_eq!(outcome.problem.unwrap().code, "target-exists");
+        assert_eq!(fake.exports().len(), 1, "Beta was not exported");
+        assert_eq!(fs::read(fake.destination().join(other)).unwrap(), b"mine");
+    }
+}
+
+/// A link or a mapped drive hides a distro behind an ordinary path: the real folder decides.
+#[test]
+fn a_destination_that_leads_inside_a_distro_is_refused() {
+    let (_temp, fake) = Fake::new("linked");
+    fake.two_distros();
+    let share = fake.0.base.join("wsl.localhost/Ubuntu");
+    fs::create_dir_all(&share).unwrap();
+    let link = fake.0.base.join("drive");
+    std::os::unix::fs::symlink(&share, &link).unwrap();
+    for destination in [link.join("backup"), link.join("missing/backup")] {
+        let error = backup::plan(&fake, &destination).unwrap_err();
+        assert_eq!(error.code, "destination-inside-wsl");
+    }
+    // The link may also appear after the preview.
+    let folder = fake.0.base.join("later");
+    fs::create_dir(&folder).unwrap();
+    let plan = backup::plan(&fake, &folder.join("backup")).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    std::os::unix::fs::symlink(&share, &folder).unwrap();
+    assert_eq!(run_plan(&fake, &plan, &Cancel::default()).unwrap_err().code, "destination-inside-wsl");
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 0);
+    assert!(fake.exports().is_empty());
+}
+
+#[test]
+fn a_disk_that_grew_since_the_preview_is_measured_again() {
+    let (_temp, fake) = Fake::new("grown");
+    fake.two_distros();
+    let mut plan = backup::plan(&fake, &fake.destination()).unwrap();
+    // Sizes are outside the id: absurd ones in the plan must neither count nor overflow.
+    plan.distros.iter_mut().for_each(|distro| distro.size = u64::MAX);
+    for size in [2_000_000, u64::MAX] {
+        fake.0.sizes.borrow_mut().insert(GUID_B.to_string(), size);
+        assert_eq!(run_plan(&fake, &plan, &Cancel::default()).unwrap_err().code, "not-enough-space");
+    }
+    fake.0.sizes.borrow_mut().remove(GUID_B);
+    assert_eq!(run_plan(&fake, &plan, &Cancel::default()).unwrap_err().code, "disk-size-unknown");
+    assert!(fs::metadata(fake.destination()).is_err());
+    assert!(fake.exports().is_empty());
+}
+
+#[test]
+fn a_link_in_place_of_the_copy_is_not_a_verified_copy() {
+    let (_temp, fake) = Fake::new("copy-link");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a")])));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    run_plan(&fake, &plan, &Cancel::default()).unwrap();
+    assert!(backup::verified(&fake.destination(), GUID_A));
+    let copy = fake.destination().join("Alpha.tar");
+    let elsewhere = fake.0.base.join("elsewhere.tar");
+    fs::rename(&copy, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &copy).unwrap();
+    assert!(!backup::verified(&fake.destination(), GUID_A));
 }
 
 #[test]
