@@ -56,43 +56,104 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// Streaming SHA-256 sharing the compression of [`sha256_hex`], for files too large to hold
+/// in memory (B5). Checked against the whole-slice hash by the tests below.
+pub struct Sha256 {
+    h: [u32; 8],
+    len: u64,
+    buf: [u8; 64],
+    filled: usize,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            len: 0,
+            buf: [0; 64],
+            filled: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        self.absorb(&mut data);
+    }
+
+    /// Absorbs bytes without touching the counted length, so padding can reuse it.
+    fn absorb(&mut self, data: &mut &[u8]) {
+        if self.filled > 0 {
+            let take = (64 - self.filled).min(data.len());
+            self.buf[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            *data = &data[take..];
+            if self.filled == 64 {
+                let block = self.buf;
+                compress(&mut self.h, &block);
+                self.filled = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            compress(&mut self.h, &block);
+            *data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[self.filled..self.filled + data.len()].copy_from_slice(data);
+            self.filled += data.len();
+        }
+    }
+
+    /// Pads, compresses the final block and returns the lowercase hex digest.
+    pub fn finish_hex(mut self) -> String {
+        let bits = self.len.wrapping_mul(8);
+        let mut tail = vec![0x80u8];
+        while (self.filled + tail.len()) % 64 != 56 {
+            tail.push(0);
+        }
+        tail.extend_from_slice(&bits.to_be_bytes());
+        self.absorb(&mut tail.as_slice());
+        debug_assert_eq!(self.filled, 0);
+        self.h.iter().map(|word| format!("{word:08x}")).collect()
+    }
+}
+
+fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+        *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(s1).wrapping_add(w[i - 7]);
+    }
+    let mut v = *h;
+    for i in 0..64 {
+        let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+        let choice = (v[4] & v[5]) ^ (!v[4] & v[6]);
+        let t1 = v[7].wrapping_add(s1).wrapping_add(choice).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+        let majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+        v = [t1.wrapping_add(s0.wrapping_add(majority)), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+    }
+    for (total, part) in h.iter_mut().zip(v) {
+        *total = total.wrapping_add(part);
+    }
+}
+
 /// SHA-256 (FIPS 180-4), used to detect changes and corruption, not to authenticate anything.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let whole = data.len() - data.len() % 64;
-    let mut tail = data[whole..].to_vec();
-    tail.push(0x80);
-    while tail.len() % 64 != 56 {
-        tail.push(0);
-    }
-    tail.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-
-    for block in data[..whole].chunks_exact(64).chain(tail.chunks_exact(64)) {
-        let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let mut v = h;
-        for i in 0..64 {
-            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-            let choice = (v[4] & v[5]) ^ (!v[4] & v[6]);
-            let t1 = v[7].wrapping_add(s1).wrapping_add(choice).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-            let majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-            v = [t1.wrapping_add(s0.wrapping_add(majority)), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
-        }
-        for (total, part) in h.iter_mut().zip(v) {
-            *total = total.wrapping_add(part);
-        }
-    }
-    h.iter().map(|word| format!("{word:08x}")).collect()
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish_hex()
 }
 
 pub(crate) fn now_ms() -> u128 {
@@ -145,7 +206,8 @@ thread_local! {
     pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
+/// Creates a directory, private to this user on Unix.
+pub(crate) fn private_dir(path: &Path, recursive: bool) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(recursive);
     #[cfg(unix)]
@@ -372,5 +434,35 @@ mod tests {
         assert_eq!(journal.append(&["a"]).unwrap_err().code, "io");
         journal.file = OpenOptions::new().write(true).open("/dev/null").unwrap();
         assert_eq!(journal.append(&["b"]).unwrap_err().code, "journal-unwritable");
+    }
+}
+
+/// The streaming hasher must agree with the whole-slice hash it shares its code with.
+#[cfg(test)]
+mod streaming {
+    use super::*;
+
+    #[test]
+    fn streaming_sha256_matches_the_one_shot_hash() {
+        assert_eq!(Sha256::new().finish_hex(), sha256_hex(b""));
+        assert_eq!(
+            Sha256::new().finish_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        assert_eq!(hasher.finish_hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // Every length around the block boundaries, fed in odd-sized pieces.
+        let data: Vec<u8> = (0..300u32).map(|step| (step * 37 % 251) as u8).collect();
+        for len in 0..=300 {
+            for chunk in [1usize, 7, 31, 64, 65, 128, 300] {
+                let mut hasher = Sha256::new();
+                for piece in data[..len].chunks(chunk) {
+                    hasher.update(piece);
+                }
+                assert_eq!(hasher.finish_hex(), sha256_hex(&data[..len]), "len {len} chunk {chunk}");
+            }
+        }
     }
 }
