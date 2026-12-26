@@ -25,6 +25,23 @@ use crate::{
 const JOURNAL_VERSION: &str = "host-1";
 /// The registry query: one constant read-only PowerShell script.
 const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss';if(-not (Test-Path -LiteralPath $base)){exit 0};$d=(Get-ItemProperty -LiteralPath $base).DefaultDistribution;if($null -ne $d){Write-Output ('default='+$d)};Get-ChildItem -LiteralPath $base | ForEach-Object { $p=Get-ItemProperty -LiteralPath $_.PSPath; if($null -ne $p.DistributionName){Write-Output ($_.PSChildName+'='+$p.DistributionName)} }"#;
+/// One constant read-only PowerShell script for an estimate of a distro's virtual disk size
+/// (B3): the `BasePath` of its `Lxss` key, its `VhdFileName` when present (falling back to
+/// `ext4.vhdx`), then the length of that FILE — never of the path string, and it is an
+/// estimate, not an upper bound (a tar can expand sparse files). The identifier arrives as a
+/// separate argument, validated as a GUID by `valid_guid`.
+const DISK_SIZE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};$n=if($null -ne $p.VhdFileName){$p.VhdFileName}else{'ext4.vhdx'};$v=Join-Path $p.BasePath $n;if(-not (Test-Path -LiteralPath $v)){exit 2};Write-Output (Get-Item -LiteralPath $v -Force).Length}"#;
+
+// Free space of a volume, through the Windows API directly.
+#[cfg(windows)]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_bytes_available: *mut u64,
+        total_bytes: *mut u64,
+        total_free_bytes: *mut u64,
+    ) -> i32;
+}
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first check after a stop also starts the distro.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -51,6 +68,31 @@ pub trait Host: SystemProbe {
     /// Runs a command with bytes on stdin, bounded and with captured output.
     fn run_stdin(&self, args: &[String], stdin: &[u8], timeout: Duration)
         -> std::result::Result<CommandOutput, String>;
+
+    /// Size in bytes of the distro's virtual disk, an estimate of its export's size — never an
+    /// upper bound, since a tar can expand sparse files. Unknown is an error, never zero (B3).
+    fn disk_size(&self, guid: &str) -> std::result::Result<u64, String> {
+        let _ = guid;
+        Err("the disk size is not available".to_string())
+    }
+
+    /// Free bytes on the volume that would hold `folder`. Unknown is an error, never zero (B3).
+    fn free_space(&self, folder: &Path) -> std::result::Result<u64, String> {
+        let _ = folder;
+        Err("the free space is not available".to_string())
+    }
+
+    /// Exports the distro's files to `target` with no time limit; cancelling kills the export
+    /// process (B8).
+    fn export(
+        &self,
+        distro: &str,
+        target: &Path,
+        cancel: &Cancel,
+    ) -> std::result::Result<CommandOutput, String> {
+        let _ = (distro, target, cancel);
+        Err("export is not available".to_string())
+    }
 }
 
 /// The real backend. The programs are fields so tests can point them at a fake script; the
@@ -120,7 +162,7 @@ impl SystemProbe for RealHost {
     ) -> std::result::Result<CommandOutput, String> {
         let program = self.program(absolute_program)?;
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        run_captured(Path::new(&program), &args, None, Some(timeout), self.dir.as_deref(), max_bytes)
+        run_captured(Path::new(&program), &args, None, Some(timeout), self.dir.as_deref(), max_bytes, None)
     }
 }
 
@@ -137,6 +179,7 @@ impl Host for RealHost {
             Some(REGISTRY_TIMEOUT),
             self.dir.as_deref(),
             MAX_COMMAND_BYTES,
+            None,
         )?;
         if output.timed_out || output.truncated {
             return Err("incomplete registry output".to_string());
@@ -167,7 +210,7 @@ impl Host for RealHost {
         args: &[String],
         timeout: Duration,
     ) -> std::result::Result<CommandOutput, String> {
-        run_captured(&self.wsl, args, None, Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES)
+        run_captured(&self.wsl, args, None, Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES, None)
     }
 
     fn run_stdin(
@@ -176,7 +219,73 @@ impl Host for RealHost {
         stdin: &[u8],
         timeout: Duration,
     ) -> std::result::Result<CommandOutput, String> {
-        run_captured(&self.wsl, args, Some(stdin), Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES)
+        run_captured(&self.wsl, args, Some(stdin), Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES, None)
+    }
+
+    /// The virtual disk behind the GUID, read from its `Lxss` key's `BasePath` (B3). The value
+    /// is an estimate of the copy's size, not an upper bound.
+    fn disk_size(&self, guid: &str) -> std::result::Result<u64, String> {
+        if !valid_guid(guid) {
+            return Err("not a valid distro identifier".to_string());
+        }
+        // The script adds the braces of the registry key itself.
+        let guid = guid.trim_start_matches('{').trim_end_matches('}');
+        let args: Vec<String> = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", DISK_SIZE_SCRIPT, guid]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let output = run_captured(
+            &self.powershell,
+            &args,
+            None,
+            Some(REGISTRY_TIMEOUT),
+            self.dir.as_deref(),
+            MAX_COMMAND_BYTES,
+            None,
+        )?;
+        if output.timed_out || output.truncated {
+            return Err("incomplete disk size output".to_string());
+        }
+        if output.exit_code != Some(0) {
+            return Err(format!("disk size query exited with {:?}", output.exit_code));
+        }
+        let text = decode_windows_text(&output.stdout);
+        text.trim().parse::<u64>().map_err(|_| "the virtual disk size is unknown".to_string())
+    }
+
+    /// Free bytes on the volume of the nearest existing ancestor of `folder` (B3).
+    #[cfg(windows)]
+    fn free_space(&self, folder: &Path) -> std::result::Result<u64, String> {
+        use std::os::windows::ffi::OsStrExt;
+        let existing = folder
+            .ancestors()
+            .find(|path| path.exists())
+            .ok_or_else(|| "no existing folder to query".to_string())?;
+        let wide = existing.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let mut free: u64 = 0;
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err("the free space query failed".to_string());
+        }
+        Ok(free)
+    }
+
+    #[cfg(not(windows))]
+    fn free_space(&self, folder: &Path) -> std::result::Result<u64, String> {
+        let _ = folder;
+        Err("the free space needs Windows".to_string())
+    }
+
+    /// Exports the distro with no time limit; cancelling kills the export process (B8, L20).
+    fn export(
+        &self,
+        distro: &str,
+        target: &Path,
+        cancel: &Cancel,
+    ) -> std::result::Result<CommandOutput, String> {
+        let args = vec!["--export".to_string(), distro.to_string(), target.to_string_lossy().into_owned()];
+        run_captured(&self.wsl, &args, None, None, self.dir.as_deref(), MAX_COMMAND_BYTES, Some(cancel))
     }
 }
 

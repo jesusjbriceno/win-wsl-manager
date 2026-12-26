@@ -1,0 +1,1065 @@
+//! The backup of every registered distro (T9, B1-B8), tested only against a simulated host:
+//! exports are a fake that writes tar bytes or fails, never a real `wsl.exe`. Nothing here
+//! reaches the real WSL of this machine.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
+
+use win_wsl_manager_engine::apply::Cancel;
+use win_wsl_manager_engine::backup::{self, BackupEvent, BackupState};
+use win_wsl_manager_engine::host::{Host, Registered};
+use win_wsl_manager_engine::provision::WSL_PROGRAM;
+use win_wsl_manager_engine::store::{sha256_hex, Journal, StoreError};
+use win_wsl_manager_engine::{CommandOutput, SystemProbe};
+
+const ALPHA: &str = "Alpha";
+const BETA: &str = "Beta";
+const GUID_A: &str = "11111111-1111-1111-1111-111111111111";
+const GUID_B: &str = "22222222-2222-2222-2222-222222222222";
+
+/// What the fake export does for one distro name; behaviours are consumed in order.
+enum Behavior {
+    /// Writes the tar bytes to the export target and exits with 0.
+    Tar(Vec<u8>),
+    /// Writes a partial stub and exits with the code, like a failed export.
+    Exit(i32),
+    /// Writes a partial stub and only returns once cancelled, like a killed export.
+    WaitCancel,
+    /// Writes a partial stub, chmods the destination folder read-only and exits with the code,
+    /// like a failed export whose partial cannot be removed.
+    ExitAndLockDir(i32),
+    /// Fails and says why on stdout, in UTF-16 like WSL.
+    Says(i32, &'static str),
+    /// Fails without an exit code, in a folder where the partial cannot be removed.
+    ErrorAndLockDir,
+    /// Writes the tar bytes and leaves something where the manifest goes.
+    TarAndBlockManifest(Vec<u8>),
+    /// Writes the tar bytes and then renames a distro in the registry, mid-run.
+    TarThenRename(Vec<u8>, String, String),
+}
+
+struct Inner {
+    os: Cell<&'static str>,
+    env_distro: RefCell<Option<&'static str>>,
+    registry: RefCell<Vec<(String, String)>>,
+    registry_error: RefCell<Option<&'static str>>,
+    sizes: RefCell<BTreeMap<String, u64>>,
+    free: Cell<u64>,
+    behaviors: RefCell<BTreeMap<String, Vec<Behavior>>>,
+    log: RefCell<Vec<String>>,
+    base: PathBuf,
+}
+
+#[derive(Clone)]
+struct Fake(Rc<Inner>);
+
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn output(code: Option<i32>) -> CommandOutput {
+    CommandOutput { exit_code: code, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, truncated: false }
+}
+
+impl Fake {
+    fn new(name: &str) -> (Temp, Fake) {
+        let base = std::env::temp_dir().join(format!("wwm-backup-{}-{name}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let inner = Inner {
+            os: Cell::new("windows"),
+            env_distro: RefCell::new(None),
+            registry: RefCell::new(Vec::new()),
+            registry_error: RefCell::new(None),
+            sizes: RefCell::new(BTreeMap::new()),
+            free: Cell::new(1_000_000),
+            behaviors: RefCell::new(BTreeMap::new()),
+            log: RefCell::new(Vec::new()),
+            base: base.clone(),
+        };
+        (Temp(PathBuf::from(base)), Fake(Rc::new(inner)))
+    }
+
+    fn destination(&self) -> PathBuf {
+        self.0.base.join("backup")
+    }
+
+    fn with_distro(&self, guid: &str, name: &str, size: u64) -> &Self {
+        self.0.registry.borrow_mut().push((guid.to_string(), name.to_string()));
+        self.0.sizes.borrow_mut().insert(guid.to_string(), size);
+        self
+    }
+
+    fn two_distros(&self) -> &Self {
+        self.with_distro(GUID_A, ALPHA, 1000).with_distro(GUID_B, BETA, 2000)
+    }
+
+    fn behavior(&self, name: &str, behavior: Behavior) -> &Self {
+        self.0.behaviors.borrow_mut().entry(name.to_string()).or_default().push(behavior);
+        self
+    }
+
+    fn set_free(&self, free: u64) {
+        self.0.free.set(free);
+    }
+
+    fn registry_error(&self, error: Option<&'static str>) {
+        *self.0.registry_error.borrow_mut() = error;
+    }
+
+    fn set_os(&self, os: &'static str) {
+        self.0.os.set(os);
+    }
+
+    fn set_env_distro(&self, name: Option<&'static str>) {
+        *self.0.env_distro.borrow_mut() = name;
+    }
+
+    fn exports(&self) -> Vec<String> {
+        self.0.log.borrow().clone()
+    }
+}
+
+impl SystemProbe for Fake {
+    fn os(&self) -> String {
+        self.0.os.get().to_string()
+    }
+
+    fn env_var(&self, key: &str) -> Option<String> {
+        if key == "WSL_DISTRO_NAME" {
+            self.0.env_distro.borrow().clone().map(String::from)
+        } else {
+            None
+        }
+    }
+
+    fn file_exists(&self, _: &str) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn read_text_bounded(&self, _: &str, _: usize) -> Result<String, String> {
+        Err("no such file".to_string())
+    }
+
+    fn run_bounded(&self, _: &str, _: &[&str], _: Duration, _: usize) -> Result<CommandOutput, String> {
+        Err("refused program".to_string())
+    }
+}
+
+impl Host for Fake {
+    fn registered(&self) -> Result<Vec<Registered>, String> {
+        if let Some(error) = &*self.0.registry_error.borrow() {
+            return Err(error.to_string());
+        }
+        Ok(self
+            .0
+            .registry
+            .borrow()
+            .iter()
+            .map(|(guid, name)| Registered { guid: guid.clone(), name: name.clone() })
+            .collect())
+    }
+
+    fn run_attached(&self, _: &[String]) -> Result<CommandOutput, String> {
+        Err("refused".to_string())
+    }
+
+    fn run_read_only(&self, _: &[String], _: Duration) -> Result<CommandOutput, String> {
+        Err("refused".to_string())
+    }
+
+    fn run_stdin(&self, _: &[String], _: &[u8], _: Duration) -> Result<CommandOutput, String> {
+        Err("refused".to_string())
+    }
+
+    fn disk_size(&self, guid: &str) -> Result<u64, String> {
+        self.0.sizes.borrow().get(guid).copied().ok_or_else(|| "unknown disk".to_string())
+    }
+
+    fn free_space(&self, _: &Path) -> Result<u64, String> {
+        Ok(self.0.free.get())
+    }
+
+    fn export(&self, distro: &str, target: &Path, cancel: &Cancel) -> Result<CommandOutput, String> {
+        self.0.log.borrow_mut().push(format!("export {distro} {}", target.display()));
+        let behavior = self.0.behaviors.borrow_mut().get_mut(distro).and_then(|queue| queue.pop());
+        let Some(behavior) = behavior else {
+            return Err("no behavior prepared".to_string());
+        };
+        match behavior {
+            Behavior::Tar(bytes) => {
+                fs::write(target, bytes).unwrap();
+                Ok(output(Some(0)))
+            }
+            Behavior::Exit(code) => {
+                fs::write(target, b"tar-partial").unwrap();
+                Ok(output(Some(code)))
+            }
+            Behavior::WaitCancel => {
+                fs::write(target, b"tar-partial").unwrap();
+                let start = std::time::Instant::now();
+                while !cancel.is_cancelled() {
+                    if start.elapsed() > Duration::from_secs(10) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Ok(output(None))
+            }
+            Behavior::ExitAndLockDir(code) => {
+                fs::write(target, b"tar-partial").unwrap();
+                let mut perms = fs::metadata(target.parent().unwrap()).unwrap().permissions();
+                std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o555);
+                fs::set_permissions(target.parent().unwrap(), perms).unwrap();
+                Ok(output(Some(code)))
+            }
+            Behavior::Says(code, text) => {
+                fs::write(target, b"tar-partial").unwrap();
+                let mut output = output(Some(code));
+                output.stdout = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                Ok(output)
+            }
+            Behavior::ErrorAndLockDir => {
+                fs::write(target, b"tar-partial").unwrap();
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
+                fs::set_permissions(target.parent().unwrap(), mode).unwrap();
+                Err("wait failed".to_string())
+            }
+            Behavior::TarAndBlockManifest(bytes) => {
+                fs::write(target, bytes).unwrap();
+                fs::create_dir(target.with_file_name("manifest")).unwrap();
+                Ok(output(Some(0)))
+            }
+            Behavior::TarThenRename(bytes, old, new) => {
+                fs::write(target, bytes).unwrap();
+                if let Some(entry) = self.0.registry.borrow_mut().iter_mut().find(|(_, name)| *name == old) {
+                    entry.1 = new;
+                }
+                Ok(output(Some(0)))
+            }
+        }
+    }
+}
+
+// --- tar builders -------------------------------------------------------------
+
+fn pad512(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    while out.len() % 512 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+fn set_checksum(header: &mut [u8; 512]) {
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header.iter().map(|&byte| byte as u32).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+fn ustar_header(name: &str, size: u64, typeflag: u8) -> [u8; 512] {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263] = b'0';
+    header[264] = b'0';
+    set_checksum(&mut header);
+    header
+}
+
+/// The size field in base 256, which tar uses for sizes beyond the octal range.
+fn base256_entry(name: &str, content: &[u8]) -> Vec<u8> {
+    let mut header = ustar_header(name, content.len() as u64, b'0');
+    let mut field = [0u8; 12];
+    field[0] = 0x80;
+    field[4..12].copy_from_slice(&(content.len() as u64).to_be_bytes());
+    header[124..136].copy_from_slice(&field);
+    set_checksum(&mut header);
+    let mut out = header.to_vec();
+    out.extend(pad512(content));
+    out
+}
+
+fn file_entry(name: &str, content: &[u8]) -> Vec<u8> {
+    let mut out = ustar_header(name, content.len() as u64, b'0').to_vec();
+    out.extend(pad512(content));
+    out
+}
+
+/// A GNU long-name entry: the `L` header carries the real name of the next one.
+fn gnu_long_entry(real_name: &str, content: &[u8]) -> Vec<u8> {
+    let payload = pad512(format!("{real_name}\0").as_bytes());
+    let mut out = ustar_header("././@LongLink", payload.len() as u64, b'L').to_vec();
+    out.extend(payload);
+    out.extend(file_entry("short", content));
+    out
+}
+
+/// A pax entry: an `x` header with `<len> path=<real name>` records, then the real one.
+fn pax_entry(real_name: &str, content: &[u8]) -> Vec<u8> {
+    let body = format!("path={real_name}");
+    let mut len = body.len() + 3;
+    loop {
+        let candidate = format!("{len} {body}\n");
+        if candidate.len() == len {
+            break;
+        }
+        len = candidate.len();
+    }
+    let payload = pad512(format!("{len} {body}\n").as_bytes());
+    let mut out = ustar_header("pax-header", payload.len() as u64, b'x').to_vec();
+    out.extend(payload);
+    out.extend(file_entry("short", content));
+    out
+}
+
+fn tar_bytes(entries: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in entries {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&[0u8; 1024]); // the end marker
+    out
+}
+
+// --- B1 -----------------------------------------------------------------------
+
+#[test]
+fn plan_covers_every_distro_and_refuses_an_unreadable_or_empty_registry() {
+    let (_temp, fake) = Fake::new("b1-scope");
+    // An unreadable registry is an error, not an empty backup.
+    fake.registry_error(Some("registry unreadable"));
+    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    assert_eq!(error.code, "registry-unreadable");
+    assert!(fs::metadata(fake.destination()).is_err());
+    // No distros is an error too.
+    fake.registry_error(None);
+    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    assert_eq!(error.code, "no-distros");
+    // Every registered distro is in the plan, with the size of its virtual disk.
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(
+        plan.distros
+            .iter()
+            .map(|distro| (distro.guid.as_str(), distro.name.as_str(), distro.size))
+            .collect::<Vec<_>>(),
+        vec![(GUID_A, ALPHA, 1000), (GUID_B, BETA, 2000)]
+    );
+}
+
+// --- B2 -----------------------------------------------------------------------
+
+#[test]
+fn plan_and_run_refuse_to_run_inside_wsl() {
+    let (_temp, fake) = Fake::new("b2-inside");
+    fake.two_distros();
+    fake.set_os("linux");
+    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    assert_eq!(error.code, "inside-wsl");
+    // Even on Windows, running inside a distro is refused: exporting stops every distro.
+    fake.set_os("windows");
+    fake.set_env_distro(Some("Ubuntu-26.04"));
+    // The preview refuses as well: nothing of the backup may run from inside a distro.
+    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    assert_eq!(error.code, "inside-wsl");
+    fake.set_env_distro(None);
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    fake.set_env_distro(Some("Ubuntu-26.04"));
+    let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "inside-wsl");
+    assert!(fake.exports().is_empty());
+    assert!(fs::metadata(fake.destination()).is_err());
+}
+
+// --- B3 -----------------------------------------------------------------------
+
+#[test]
+fn preview_reports_everything_and_the_id_ignores_sizes() {
+    let (_temp, fake) = Fake::new("b3-preview");
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(plan.destination, fake.destination());
+    assert_eq!(plan.free_space, 1_000_000);
+    // The exact command of each export, to the partial file that is renamed once checked.
+    assert_eq!(plan.commands.len(), 2);
+    assert_eq!(
+        plan.commands[0],
+        vec![
+            WSL_PROGRAM.to_string(),
+            "--export".to_string(),
+            ALPHA.to_string(),
+            fake.destination().join("Alpha.tar.partial").to_string_lossy().into_owned(),
+        ]
+    );
+    // The user must be told that every distro stops and unsaved work is lost (L20).
+    assert!(plan.warning.contains("stopped"), "{}", plan.warning);
+    assert!(plan.warning.contains("unsaved"), "{}", plan.warning);
+    // The id covers distros, folder and commands, not sizes.
+    let id = plan.id.clone();
+    assert!(id.starts_with("backup-"));
+    assert_eq!(backup::plan(&fake, &fake.destination()).unwrap().id, id);
+    fake.0.sizes.borrow_mut().insert(GUID_A.to_string(), 9999);
+    assert_eq!(backup::plan(&fake, &fake.destination()).unwrap().id, id);
+    fake.0.registry.borrow_mut()[1].1 = "Gamma".to_string();
+    assert_ne!(backup::plan(&fake, &fake.destination()).unwrap().id, id);
+    fake.0.registry.borrow_mut()[1].1 = BETA.to_string();
+    let other = _temp.0.join("elsewhere");
+    assert_ne!(backup::plan(&fake, &other).unwrap().id, id);
+    // The preview changes nothing: no command ran and no folder was created.
+    assert!(fake.exports().is_empty());
+    assert!(fs::metadata(fake.destination()).is_err());
+}
+
+#[test]
+fn not_enough_space_blocks_the_plan_and_the_run() {
+    let (_temp, fake) = Fake::new("b3-space");
+    fake.two_distros();
+    fake.set_free(100);
+    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    assert_eq!(error.code, "not-enough-space");
+    assert!(fs::metadata(fake.destination()).is_err());
+    // Space that disappears between preview and run blocks the run as well.
+    fake.set_free(1_000_000);
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    fake.set_free(100);
+    let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "not-enough-space");
+    assert!(fs::metadata(fake.destination()).is_err());
+    assert!(fake.exports().is_empty());
+}
+
+// --- B4 -----------------------------------------------------------------------
+
+#[test]
+fn run_refuses_changed_distros_or_a_wrong_id() {
+    let (_temp, fake) = Fake::new("b4-stale");
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    // A wrong id is refused.
+    let error = backup::run(&fake, &plan, "backup-wrong", &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    // A distro added after the preview changes the set.
+    fake.with_distro("33333333-3333-3333-3333-333333333333", "Gamma", 100);
+    let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    // A removed distro does too.
+    fake.0.registry.borrow_mut().remove(0); // Alpha is gone
+    let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    fake.0.registry.borrow_mut().insert(0, (GUID_A.to_string(), ALPHA.to_string()));
+    // And a renamed one.
+    fake.0.registry.borrow_mut()[1].1 = "Beta2".to_string();
+    let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    assert!(fake.exports().is_empty());
+    assert!(fs::metadata(fake.destination()).is_err());
+}
+
+#[test]
+fn an_existing_destination_is_refused_and_left_unchanged() {
+    let (_temp, fake) = Fake::new("b4-destination");
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let destination = fake.destination();
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(destination.join("keep.txt"), b"keep").unwrap();
+    // The plan refuses an existing folder as well: WSL would overwrite the copies.
+    let error = backup::plan(&fake, &destination).unwrap_err();
+    assert_eq!(error.code, "destination-exists");
+    let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "destination-exists");
+    // The existing files are untouched and nothing was exported.
+    assert_eq!(fs::read_to_string(destination.join("keep.txt")).unwrap(), "keep");
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    assert!(fake.exports().is_empty());
+}
+
+#[test]
+fn names_windows_cannot_use_or_case_collisions_are_refused() {
+    let (_temp, fake) = Fake::new("b4-names");
+    let destination = fake.destination();
+    let long = "x".repeat(201);
+    let bad = [
+        "",
+        ".",
+        "..",
+        "con",
+        "CON.tar",
+        "aux",
+        "nul.txt",
+        "com1",
+        "lpt9",
+        "name.",
+        "name ",
+        "a/b",
+        "a\\b",
+        "a:b",
+        "a*b",
+        "a?b",
+        "a<b",
+        "a>b",
+        "a|b",
+        "a\"b",
+        "a\u{0007}b",
+        long.as_str(),
+    ];
+    for name in bad {
+        fake.0.registry.borrow_mut().clear();
+        fake.0.sizes.borrow_mut().clear();
+        fake.with_distro(GUID_A, name, 100);
+        let error = backup::plan(&fake, &destination).unwrap_err();
+        assert_eq!(error.code, "bad-name", "{name:?}");
+    }
+    assert!(fs::metadata(&destination).is_err());
+    assert!(fake.exports().is_empty());
+    // Names that collide ignoring case cannot both become file names.
+    fake.0.registry.borrow_mut().clear();
+    fake.0.sizes.borrow_mut().clear();
+    fake.with_distro(GUID_A, "Ubuntu", 100);
+    fake.with_distro(GUID_B, "UBUNTU", 100);
+    let error = backup::plan(&fake, &destination).unwrap_err();
+    assert_eq!(error.code, "name-collision");
+    // Ordinary names with dots and spaces inside are fine.
+    fake.0.registry.borrow_mut().clear();
+    fake.0.sizes.borrow_mut().clear();
+    fake.with_distro(GUID_A, "ubuntu-26.04 lts", 100);
+    assert!(backup::plan(&fake, &destination).is_ok());
+}
+
+// --- B5 -----------------------------------------------------------------------
+
+#[test]
+fn run_exports_checks_renames_and_writes_the_manifest_last() {
+    let (_temp, fake) = Fake::new("b5-success");
+    fake.two_distros();
+    let tar_a = tar_bytes(&[&file_entry("etc/os-release", b"PRETTY_NAME=test\n")]);
+    let tar_b = tar_bytes(&[&file_entry("etc/passwd", b"root\n")]);
+    fake.behavior(ALPHA, Behavior::Tar(tar_a.clone()));
+    fake.behavior(BETA, Behavior::Tar(tar_b.clone()));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let mut events = Vec::new();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |event| events.push(event.clone())).unwrap();
+    assert_eq!(outcome.state, BackupState::Done);
+    assert_eq!(outcome.copied, vec![ALPHA.to_string(), BETA.to_string()]);
+    assert!(outcome.missing.is_empty());
+    assert_eq!(outcome.problem, None);
+    assert_eq!(
+        events,
+        vec![
+            BackupEvent::Started(ALPHA.to_string()),
+            BackupEvent::Checked(ALPHA.to_string()),
+            BackupEvent::Started(BETA.to_string()),
+            BackupEvent::Checked(BETA.to_string()),
+        ]
+    );
+    // Exactly one export per distro, to the partial path the plan showed.
+    assert_eq!(
+        fake.exports(),
+        vec![
+            format!("export {ALPHA} {}", fake.destination().join("Alpha.tar.partial").display()),
+            format!("export {BETA} {}", fake.destination().join("Beta.tar.partial").display()),
+        ]
+    );
+    // The folder holds the two checked copies and the manifest, no partials.
+    let mut files: Vec<String> = fs::read_dir(fake.destination())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, vec!["Alpha.tar", "Beta.tar", "manifest"]);
+    assert_eq!(fs::read(fake.destination().join("Alpha.tar")).unwrap(), tar_a);
+    // The manifest, written last, records guid, name, file, size, SHA-256 and time.
+    let records = Journal::read(&outcome.manifest.unwrap()).unwrap();
+    let entries: Vec<_> = records.iter().filter(|record| record[0] == "entry").collect();
+    assert_eq!(entries.len(), 2);
+    for (index, (tar, guid, name)) in [(tar_a.as_slice(), GUID_A, ALPHA), (tar_b.as_slice(), GUID_B, BETA)]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = entries[index];
+        assert_eq!((entry[1].as_str(), entry[2].as_str(), entry[3].as_str()), (guid, name, format!("{name}.tar").as_str()));
+        assert_eq!(entry[4], tar.len().to_string(), "recorded size");
+        assert_eq!(entry[5], sha256_hex(tar), "recorded SHA-256");
+        assert!(entry[6].parse::<u128>().unwrap() > 0, "recorded time");
+    }
+    assert_eq!(records.last().unwrap()[0], "end");
+    assert!(backup::verified(&fake.destination(), GUID_A));
+}
+
+#[test]
+fn an_empty_truncated_or_corrupted_tar_fails_without_a_partial() {
+    let (_temp, fake) = Fake::new("b5-bad-tars");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fs::create_dir_all(_temp.0.join("dests")).unwrap();
+    let good = tar_bytes(&[&file_entry("etc/x", b"y")]);
+    let mut corrupted = good.clone();
+    corrupted[10] ^= 0xFF;
+    let without_etc = tar_bytes(&[&file_entry("home/x", b"y")]);
+    let cases = [
+        ("tar-empty", Vec::new()),
+        ("tar-truncated", good[..300].to_vec()),
+        ("tar-truncated", good[..good.len() - 600].to_vec()),
+        ("tar-corrupt", corrupted),
+        ("tar-missing-etc", without_etc),
+    ];
+    for (index, (code, bytes)) in cases.into_iter().enumerate() {
+        let destination = _temp.0.join("dests").join(index.to_string());
+        fake.behavior(ALPHA, Behavior::Tar(bytes.clone()));
+        let plan = backup::plan(&fake, &destination).unwrap();
+        let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+        assert_eq!(outcome.state, BackupState::Failed, "{code}");
+        let problem = outcome.problem.unwrap();
+        assert_eq!(problem.code, code, "{code}");
+        assert_eq!(problem.distro, ALPHA, "{code}");
+        assert!(outcome.manifest.is_none(), "{code}");
+        assert_eq!(outcome.missing, vec![ALPHA.to_string()], "{code}");
+        assert_eq!(outcome.copied, Vec::<String>::new(), "{code}");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0, "{code}: no partial, no tar, no manifest");
+    }
+}
+
+#[test]
+fn the_tar_check_reads_base256_pax_and_gnu_long_names() {
+    let (_temp, fake) = Fake::new("b5-tar-formats");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    let content = b"hello\n".as_slice();
+    let long = format!("etc/{}", "g".repeat(120));
+    let tar = tar_bytes(&[
+        &pax_entry(&format!("etc/{}", "p".repeat(120)), content),
+        &gnu_long_entry(&long, content),
+        &base256_entry("etc/big", content),
+        &file_entry("etc/plain", content),
+    ]);
+    fake.behavior(ALPHA, Behavior::Tar(tar.clone()));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
+    assert_eq!(fs::read(fake.destination().join("Alpha.tar")).unwrap(), tar);
+    assert!(backup::verified(&fake.destination(), GUID_A));
+}
+
+// --- B6 -----------------------------------------------------------------------
+
+#[test]
+fn a_failure_keeps_finished_copies_and_reports_the_missing() {
+    let (_temp, fake) = Fake::new("b6-second-fails");
+    fake.two_distros();
+    let tar_a = tar_bytes(&[&file_entry("etc/a", b"a\n")]);
+    fake.behavior(ALPHA, Behavior::Tar(tar_a.clone()));
+    fake.behavior(BETA, Behavior::Exit(1));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    let problem = outcome.problem.unwrap();
+    assert_eq!((problem.distro.as_str(), problem.code.as_str()), (BETA, "export-failed"));
+    assert_eq!(outcome.copied, vec![ALPHA.to_string()]);
+    assert_eq!(outcome.missing, vec![BETA.to_string()]);
+    assert!(outcome.manifest.is_none());
+    // The finished copy is intact; the partial of the failed export is gone; no manifest.
+    assert_eq!(fs::read(fake.destination().join("Alpha.tar")).unwrap(), tar_a);
+    let files: Vec<String> = fs::read_dir(fake.destination())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(files, vec!["Alpha.tar"]);
+    // Without a manifest the backup is not complete.
+    assert!(!backup::verified(&fake.destination(), GUID_A));
+}
+
+#[test]
+fn cancelling_before_the_run_touches_nothing() {
+    let (_temp, fake) = Fake::new("b6-cancel-before");
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let outcome = backup::run(&fake, &plan, &plan.id, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Cancelled);
+    assert!(outcome.copied.is_empty());
+    assert_eq!(outcome.missing, vec![ALPHA.to_string(), BETA.to_string()]);
+    assert!(outcome.manifest.is_none());
+    assert!(fake.exports().is_empty());
+    assert!(fs::metadata(fake.destination()).is_err());
+}
+
+#[test]
+fn cancelling_during_an_export_keeps_finished_copies_and_removes_the_partial() {
+    let (_temp, fake) = Fake::new("b6-cancel-during");
+    fake.two_distros();
+    let tar_a = tar_bytes(&[&file_entry("etc/a", b"a\n")]);
+    fake.behavior(ALPHA, Behavior::Tar(tar_a.clone()));
+    fake.behavior(BETA, Behavior::WaitCancel);
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        waiter.cancel();
+    });
+    let outcome = backup::run(&fake, &plan, &plan.id, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Cancelled);
+    assert_eq!(outcome.copied, vec![ALPHA.to_string()]);
+    assert_eq!(outcome.missing, vec![BETA.to_string()]);
+    assert!(outcome.manifest.is_none());
+    // The finished copy stays; the partial of the killed export is removed.
+    assert_eq!(fs::read(fake.destination().join("Alpha.tar")).unwrap(), tar_a);
+    assert_eq!(fs::read_dir(fake.destination()).unwrap().count(), 1);
+}
+
+// --- B7 -----------------------------------------------------------------------
+
+#[test]
+fn verified_requires_the_manifest_and_an_unchanged_copy() {
+    let (_temp, fake) = Fake::new("b7-verified");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.with_distro(GUID_B, BETA, 1000);
+    fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")])));
+    fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")])));
+    let destination = fake.destination();
+    let plan = backup::plan(&fake, &destination).unwrap();
+    backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert!(backup::verified(&destination, GUID_A));
+    assert!(backup::verified(&destination, GUID_B));
+    assert!(!backup::verified(&destination, "99999999-9999-9999-9999-999999999999"));
+    // An altered copy no longer matches its recorded SHA-256.
+    let path = destination.join("Alpha.tar");
+    let mut bytes = fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xFF;
+    fs::write(&path, &bytes).unwrap();
+    assert!(!backup::verified(&destination, GUID_A));
+    assert!(backup::verified(&destination, GUID_B), "the other copy is still intact");
+    // A copy whose size no longer matches.
+    fs::write(&path, b"short").unwrap();
+    assert!(!backup::verified(&destination, GUID_A));
+    // A missing copy.
+    fs::remove_file(destination.join("Beta.tar")).unwrap();
+    assert!(!backup::verified(&destination, GUID_B));
+}
+
+#[test]
+fn a_damaged_manifest_is_never_verified() {
+    let (_temp, fake) = Fake::new("b7-manifest");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")])));
+    let destination = fake.destination();
+    let plan = backup::plan(&fake, &destination).unwrap();
+    backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    let manifest = destination.join("manifest");
+    let original = fs::read(&manifest).unwrap();
+    assert!(backup::verified(&destination, GUID_A));
+    // Damage one byte of a record.
+    let mut damaged = original.clone();
+    let last = damaged.len() - 2;
+    damaged[last] ^= 0x01;
+    fs::write(&manifest, &damaged).unwrap();
+    assert!(!backup::verified(&destination, GUID_A));
+    // A truncated manifest is damaged too.
+    fs::write(&manifest, &original[..original.len() - 5]).unwrap();
+    assert!(!backup::verified(&destination, GUID_A));
+    // The copies themselves were never touched by the verification.
+    fs::write(&manifest, &original).unwrap();
+    assert!(backup::verified(&destination, GUID_A));
+}
+
+// --- B8 -----------------------------------------------------------------------
+
+#[test]
+fn a_distro_that_changes_owner_midway_stops_before_its_export() {
+    let (_temp, fake) = Fake::new("b8-owner");
+    fake.two_distros();
+    let tar_a = tar_bytes(&[&file_entry("etc/a", b"a\n")]);
+    // After the first export the name Beta belongs to another distro.
+    fake.behavior(ALPHA, Behavior::TarThenRename(tar_a.clone(), BETA.to_string(), "BetaRenamed".to_string()));
+    fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")])));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    let problem = outcome.problem.unwrap();
+    assert_eq!((problem.distro.as_str(), problem.code.as_str()), (BETA, "distro-changed"));
+    assert_eq!(fake.exports().len(), 1, "Beta was never exported");
+    assert_eq!(outcome.copied, vec![ALPHA.to_string()]);
+    assert_eq!(outcome.missing, vec![BETA.to_string()]);
+    assert!(outcome.manifest.is_none());
+    assert_eq!(fs::read(fake.destination().join("Alpha.tar")).unwrap(), tar_a);
+    assert_eq!(fs::read_dir(fake.destination()).unwrap().count(), 1);
+}
+
+// --- review fixes ---------------------------------------------------------------
+
+#[test]
+fn run_recomputes_the_id_from_the_plan_contents() {
+    let (_temp, fake) = Fake::new("fix-id");
+    fake.two_distros();
+    fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")]))); 
+    fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")]))); 
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    // A destination swapped after the preview, keeping the old id.
+    let mut moved = plan.clone();
+    moved.destination = _temp.0.join("elsewhere");
+    let error = backup::run(&fake, &moved, &moved.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    assert!(fs::metadata(_temp.0.join("elsewhere")).is_err());
+    assert!(fs::metadata(fake.destination()).is_err());
+    // A distro list swapped after the preview, keeping the old id.
+    let mut changed = plan.clone();
+    changed.distros[0].name = "Renamed".to_string();
+    let error = backup::run(&fake, &changed, &changed.id, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    assert!(fake.exports().is_empty());
+}
+
+#[test]
+fn cancelling_during_a_check_stops_before_the_next_export() {
+    let (_temp, fake) = Fake::new("fix-cancel-check");
+    fake.two_distros();
+    // A big copy so checking takes long enough to cancel in the middle.
+    let big = tar_bytes(&[&file_entry("etc/a", &vec![0x41u8; 32 * 1024 * 1024])]);
+    fake.behavior(ALPHA, Behavior::Tar(big));
+    fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")]))); 
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    let partial = fake.destination().join("Alpha.tar.partial");
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !partial.exists() {
+            if start.elapsed() > Duration::from_secs(10) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(2));
+        waiter.cancel();
+    });
+    let mut events = Vec::new();
+    let outcome = backup::run(&fake, &plan, &plan.id, &cancel, &mut |event| events.push(event.clone())).unwrap();
+    assert_eq!(outcome.state, BackupState::Cancelled);
+    assert!(outcome.manifest.is_none());
+    assert_eq!(fake.exports().len(), 1, "Beta was never exported");
+    assert!(!events.iter().any(|event| *event == BackupEvent::Started(BETA.to_string())));
+    assert!(!fake.destination().join("Beta.tar.partial").exists());
+    assert!(!fake.destination().join("manifest").exists());
+    assert!(outcome.copied.len() <= 1, "at most the first copy is finished");
+}
+
+#[test]
+fn destinations_inside_wsl_or_relative_are_refused() {
+    let (_temp, fake) = Fake::new("fix-inside-dest");
+    fake.two_distros();
+    for destination in [
+        r"\\wsl.localhost\Ubuntu-26.04\backup",
+        r"\\WSL$\Ubuntu-26.04\backup",
+        r"\\Wsl.LocalHost\Ubuntu-26.04\backup",
+        "//wsl.localhost/x/backup",
+        "//?/UNC/wsl.localhost/y",
+        r"\\?\UNC\wsl$\z",
+    ] {
+        let error = backup::plan(&fake, Path::new(destination)).unwrap_err();
+        assert_eq!(error.code, "destination-inside-wsl", "{destination}");
+    }
+    let error = backup::plan(&fake, Path::new("relative-backup")).unwrap_err();
+    assert_eq!(error.code, "invalid-path");
+    assert!(fake.exports().is_empty());
+    assert!(fs::metadata(fake.destination()).is_err());
+}
+
+/// One pax record: `<len> key=value\n`, the length covering itself.
+fn pax_record(key: &str, value: &str) -> String {
+    let body = format!("{key}={value}");
+    let mut len = body.len() + 3;
+    loop {
+        let candidate = format!("{len} {body}\n");
+        if candidate.len() == len {
+            break;
+        }
+        len = candidate.len();
+    }
+    format!("{len} {body}\n")
+}
+
+#[test]
+fn pax_size_overrides_a_broken_header_size() {
+    let (_temp, fake) = Fake::new("fix-pax-lazy");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    let content = b"hello\n".as_slice();
+    // The real header's own size field is unusable, but pax gives the size.
+    let mut header = ustar_header("short", content.len() as u64, b'0');
+    header[124..136].copy_from_slice(b"xxxxxxxxxxxx");
+    set_checksum(&mut header);
+    let payload = pad512(format!("{}{}", pax_record("path", "etc/data"), pax_record("size", &content.len().to_string())).as_bytes());
+    let mut tar = ustar_header("pax-header", payload.len() as u64, b'x').to_vec();
+    tar.extend(payload);
+    tar.extend(header);
+    tar.extend(pad512(content));
+    tar.extend_from_slice(&[0u8; 1024]);
+    fake.behavior(ALPHA, Behavior::Tar(tar.clone()));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
+    assert!(backup::verified(&fake.destination(), GUID_A));
+}
+
+#[test]
+fn an_unparseable_pax_size_is_corrupt() {
+    let (_temp, fake) = Fake::new("fix-pax-bad-size");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    let content = b"hello\n".as_slice();
+    let payload = pad512(format!("{}{}", pax_record("path", "etc/data"), pax_record("size", "abc")).as_bytes());
+    let mut tar = ustar_header("pax-header", payload.len() as u64, b'x').to_vec();
+    tar.extend(payload);
+    tar.extend(ustar_header("short", content.len() as u64, b'0'));
+    tar.extend(pad512(content));
+    tar.extend_from_slice(&[0u8; 1024]);
+    fake.behavior(ALPHA, Behavior::Tar(tar));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    assert_eq!(outcome.problem.unwrap().code, "tar-corrupt");
+}
+
+#[test]
+fn a_partial_that_cannot_be_removed_is_reported() {
+    let (_temp, fake) = Fake::new("fix-cleanup");
+    fake.two_distros();
+    fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")]))); 
+    fake.behavior(BETA, Behavior::ExitAndLockDir(1));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    assert_eq!(outcome.cleanup_failed, vec![BETA.to_string()]);
+    assert!(fake.destination().join("Beta.tar.partial").exists(), "the partial stayed");
+    // Restore the folder so the temp can be removed.
+    let mut perms = fs::metadata(&fake.destination()).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+    fs::set_permissions(fake.destination(), perms).unwrap();
+}
+
+#[test]
+fn a_failed_export_says_what_wsl_said() {
+    let (_temp, fake) = Fake::new("export-says");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.behavior(ALPHA, Behavior::Says(1, "There is not enough space on the disk.\r\n"));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    let problem = outcome.problem.unwrap();
+    assert_eq!((problem.distro.as_str(), problem.code.as_str()), (ALPHA, "export-failed"));
+    assert_eq!(problem.detail, "exit code 1: There is not enough space on the disk.");
+    assert_eq!(fs::read_dir(fake.destination()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_export_error_also_reports_a_partial_it_cannot_remove() {
+    let (_temp, fake) = Fake::new("error-cleanup");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.behavior(ALPHA, Behavior::ErrorAndLockDir);
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    fs::set_permissions(fake.destination(), mode).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    assert_eq!(outcome.problem.unwrap().code, "export-failed");
+    assert_eq!(outcome.cleanup_failed, vec![ALPHA.to_string()]);
+}
+
+#[test]
+fn a_manifest_that_cannot_be_written_still_reports_the_copies() {
+    let (_temp, fake) = Fake::new("manifest-blocked");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.behavior(ALPHA, Behavior::TarAndBlockManifest(tar_bytes(&[&file_entry("etc/a", b"a\n")])));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    assert_eq!(outcome.copied, vec![ALPHA.to_string()]);
+    assert!(outcome.missing.is_empty() && outcome.manifest.is_none());
+    let problem = outcome.problem.unwrap();
+    assert_eq!((problem.distro.as_str(), problem.code.as_str()), ("", "manifest-unwritable"));
+    assert!(fake.destination().join("Alpha.tar").exists());
+    assert!(!backup::verified(&fake.destination(), GUID_A));
+}
+
+#[test]
+fn a_pax_size_is_not_used_for_a_metadata_header_in_between() {
+    let (_temp, fake) = Fake::new("pax-between");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    let content = [7u8; 1500];
+    let records = pad512(pax_record("size", "1500").as_bytes());
+    let mut tar = ustar_header("pax-header", records.len() as u64, b'x').to_vec();
+    tar.extend(records);
+    tar.extend(gnu_long_entry("etc/long", &content));
+    tar.extend_from_slice(&[0u8; 1024]);
+    fake.behavior(ALPHA, Behavior::Tar(tar));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
+    assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
+}
+
+#[test]
+fn real_gnu_tar_archives_pass_the_checks() {
+    let Ok(probe) = std::process::Command::new("tar").arg("--version").output() else {
+        eprintln!("tar is not available; skipping the real-tar test");
+        return;
+    };
+    if !probe.status.success() {
+        eprintln!("tar did not run; skipping the real-tar test");
+        return;
+    }
+    let (_temp, fake) = Fake::new("fix-real-tar");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.with_distro(GUID_B, BETA, 1000);
+    for (name, format) in [(ALPHA, "pax"), (BETA, "gnu")] {
+        let dir = _temp.0.join(name);
+        fs::create_dir_all(dir.join("etc")).unwrap();
+        fs::write(dir.join("etc/real"), b"content\n").unwrap();
+        fs::hard_link(dir.join("etc/real"), dir.join("etc/hard")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real", dir.join("etc/sym")).unwrap();
+        let long = "l".repeat(140);
+        fs::write(dir.join("etc").join(&long), b"long\n").unwrap();
+        // A sparse file: 1 byte at 15 MiB, apparent size 16 MiB.
+        use std::io::{Seek, Write};
+        let mut sparse = fs::OpenOptions::new().write(true).create(true).truncate(true).open(dir.join("etc/sparse")).unwrap();
+        sparse.seek(std::io::SeekFrom::Start(15 * 1024 * 1024)).unwrap();
+        sparse.write_all(b"tail").unwrap();
+        sparse.set_len(16 * 1024 * 1024).unwrap();
+        let tar_path = _temp.0.join(format!("{name}.tar"));
+        let status = std::process::Command::new("tar")
+            .args(["--format", format, "--sparse", "-cf"])
+            .arg(&tar_path)
+            .args(["-C"])
+            .arg(&dir)
+            .arg("etc")
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar --format={format} failed");
+        let bytes = fs::read(&tar_path).unwrap();
+        fake.behavior(name, Behavior::Tar(bytes));
+    }
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
+    assert!(backup::verified(&fake.destination(), GUID_A), "pax");
+    assert!(backup::verified(&fake.destination(), GUID_B), "gnu");
+}
+
+// A helper that keeps the outcome type in the signature for readability.
+#[allow(dead_code)]
+fn run_plan(fake: &Fake, plan: &backup::BackupPlan, cancel: &Cancel) -> Result<backup::BackupOutcome, StoreError> {
+    backup::run(fake, plan, &plan.id, cancel, &mut |_| {})
+}

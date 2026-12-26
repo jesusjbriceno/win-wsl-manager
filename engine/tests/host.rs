@@ -1667,4 +1667,95 @@ fn real_host_parses_the_registry_and_refuses_damage() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The methods the backup needs default to errors on hosts that do not implement them (B3, B8):
+/// anything unknown is an error, never zero, and no existing implementor has to change.
+#[test]
+fn hosts_without_the_backup_methods_report_them_unavailable() {
+    let (_temp, fake) = Fake::new("backup-defaults");
+    assert!(fake.disk_size("aaaaaaaa-0001-0002-0003-000000000001").is_err());
+    assert!(fake.free_space(Path::new("/tmp")).is_err());
+    assert!(fake.export(DEVTOP, Path::new("/tmp/x.tar"), &Cancel::default()).is_err());
+}
+
+/// `disk_size` passes the GUID as a separate argument and the script measures the virtual disk
+/// file, never the path string, and honours `VhdFileName`.
+#[test]
+fn disk_size_queries_a_fake_powershell_and_never_measures_the_path() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-disk", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ps-fake");
+    fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.size\"\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    fs::write(dir.join("ps-fake.size"), b"74697408512\n").unwrap();
+    let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    let guid = "cccccccc-0001-0002-0003-000000000003";
+    assert_eq!(host.disk_size(guid).unwrap(), 74697408512);
+    let args: Vec<String> = fs::read_to_string(dir.join("ps-fake.args"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(args.len(), 6, "the GUID travels as a separate argument");
+    assert_eq!((args[0].as_str(), args[1].as_str(), args[2].as_str(), args[3].as_str()), ("-NoLogo", "-NoProfile", "-NonInteractive", "-Command"));
+    assert_eq!(args[5], guid);
+    // The script measures the file, not the path, and uses VhdFileName when present.
+    let text = &args[4];
+    assert!(text.contains("(Get-Item -LiteralPath $v -Force).Length"), "{text}");
+    assert!(!text.contains("Write-Output $v.Length"), "{text}");
+    assert!(text.contains("VhdFileName"), "{text}");
+    assert!(text.contains("ext4.vhdx"), "{text}");
+    // A failing query is an error, never zero.
+    fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    assert!(host.disk_size(guid).is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `export` passes the arguments as an array and reports the exit code, on every system.
+#[test]
+fn real_host_export_passes_arguments_and_reports_the_exit_code() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-export", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("wsl-fake");
+    fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nexit 3\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    let target = dir.join("out.tar");
+    let output = host.export(DEVTOP, &target, &Cancel::default()).unwrap();
+    assert_eq!(output.exit_code, Some(3));
+    let args: Vec<String> = fs::read_to_string(dir.join("wsl-fake.args")).unwrap().lines().map(String::from).collect();
+    assert_eq!(args, vec!["--export".to_string(), DEVTOP.to_string(), target.to_string_lossy().into_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Cancelling kills the export process, which has no time limit.
+#[test]
+fn cancelling_kills_an_export_without_a_time_limit() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-kill", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("wsl-fake");
+    fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let host = win_wsl_manager_engine::host::RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        waiter.cancel();
+    });
+    let start = std::time::Instant::now();
+    let output = host.export(DEVTOP, &dir.join("out.tar"), &cancel).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5), "the export was killed, not waited out");
+    assert_ne!(output.exit_code, Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 

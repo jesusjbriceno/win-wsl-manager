@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod backup;
 pub mod guest;
 pub mod host;
 pub mod plan;
@@ -199,12 +200,13 @@ impl SystemProbe for RealSystem {
         max_bytes: usize,
     ) -> Result<CommandOutput, String> {
         let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
-        run_captured(Path::new(absolute_program), &args, None, Some(timeout), None, max_bytes)
+        run_captured(Path::new(absolute_program), &args, None, Some(timeout), None, max_bytes, None)
     }
 }
 
 /// Captures one program run: optional bytes on stdin, an optional timeout that kills the
-/// process, and a cap on captured output. Never goes through a shell.
+/// process, an optional `Cancel` that kills it too (B8: exports have no time limit, cancelling
+/// kills them), and a cap on captured output. Never goes through a shell.
 pub(crate) fn run_captured(
     absolute_program: &Path,
     args: &[String],
@@ -212,6 +214,7 @@ pub(crate) fn run_captured(
     timeout: Option<Duration>,
     dir: Option<&Path>,
     max_bytes: usize,
+    cancel: Option<&crate::apply::Cancel>,
 ) -> Result<CommandOutput, String> {
     let mut command = Command::new(absolute_program);
     command.args(args);
@@ -267,10 +270,13 @@ pub(crate) fn run_captured(
                 break;
             }
             Ok(None) => {
-                if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                let expired = timeout.is_some_and(|limit| start.elapsed() >= limit);
+                let cancelled = cancel.is_some_and(|cancel| cancel.is_cancelled());
+                if expired || cancelled {
+                    // Killing leaves the exit code unset; the caller decides from its own flag.
                     let _ = child.kill();
                     let _ = child.wait();
-                    timed_out = true;
+                    timed_out = expired;
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
