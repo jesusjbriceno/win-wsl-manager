@@ -8,7 +8,7 @@ Engine part in `engine/src/backup.rs`: it previews and runs the backup of **ever
 
 `plan(host, destination)` changes nothing and reports: every registered distro (GUID and name, from the registry), an estimate of the space each copy needs, the free space, the new folder, the exact export commands, and a `backupId` that covers the distros, the folder and the commands — not the sizes. The estimate is the size of the distro's virtual disk, read from its `Lxss` registry key (`BasePath` and `VhdFileName`) with one constant read-only PowerShell script. It is not a maximum: a tar can expand sparse files, so a copy may still run out of space; it then fails and is reported.
 
-`run(host, plan, backupId, cancel, observe)` looks again at the distros (any difference is `authorization-stale`), honours a cancellation while it measures the disks and the free space again (`not-enough-space`) — nothing is created after a cancel —, creates a folder that **must not exist**, because WSL overwrites files, and then, for each distro:
+`run(host, plan, backupId, cancel, observe)` looks again at the distros (any difference is `authorization-stale`), measures the disks and the free space again (`not-enough-space`; cancelling here creates nothing), creates a folder that **must not exist**, because WSL overwrites files, and then, for each distro:
 
 1. checks that its name still belongs to the same GUID;
 2. exports it to `<name>.tar.partial` — with no time limit, but cancelling kills the export process;
@@ -23,17 +23,17 @@ The check proves that the copy is a tar that can be read from start to end with 
 
 ## The window (V1-V8)
 
-The application offers "Back up all environments" when there is at least one distro. The user chooses among the fixed drives with their free space; drives away from the ones holding the distros come first, and the one with most free space is recommended and selected. There is no free-text path. The folder is `<drive>:\WinWslManager-backup-<local date and time>`, always new.
+The application offers "Back up all environments" when there is at least one distro. The user chooses among the fixed drives with their free space; drives away from the ones holding the distros come first, each group ordered by free space, and the first one is recommended and selected. There is no free-text path. The folder is `<drive>:\WinWslManager-backup-<local date and time>`, always new.
 
 The preview shows the distros with the estimated size of each copy, the free space, the new folder, and three warnings: every distro will be stopped and unsaved work is lost; each copy is checked but not test-imported; and anyone who can read that folder can read every file in the copies, keys included. Starting needs a tick on "I have saved my work" and sends the shown `backupId`. The plan stays in the program: the page only sends a drive letter and that id, never paths or names.
 
-The run lives on its own thread, one at a time; the page polls the state (current distro, exporting or checking, bytes written so far, finished copies) once a second, and a reload returns to the same progress. The bytes come from the size of the partial file: the page shows them next to the estimated total. Windows does not sleep meanwhile, the run can be cancelled, and the window refuses to close during a run — the page asks to cancel first. A panic in the run thread ends as a failed result, never as a stuck "running".
+The run lives on its own thread, one at a time; the page polls the state (current distro, exporting or checking, bytes written so far, finished copies) once a second, and a reload returns to the same progress. The bytes come from the size of the partial file: the page shows them next to the estimated total. Windows does not sleep meanwhile, the run can be cancelled, and the window refuses to close during a run — the page asks to cancel first. Signing out or shutting Windows down does interrupt it, and leaves a backup without a manifest, which is never taken as complete. A panic in the run thread ends as a failed result, never as a stuck "running".
 
 The result names the copied and missing distros, the folder, any partial file that could not be removed, and what WSL said. Every error code has a plain sentence in Spanish and English. Requests that change something are `POST`, with a per-process token and never from another origin; `GET` stays read-only, so a page bug cannot start anything. Every name and message travels through the page as escaped JSON text and is inserted with `textContent`, never as HTML.
 
 ## Refusals
 
-- **Inside WSL**: exporting stops every distro, so a backup cannot run from inside one (`inside-wsl`). A program whose own file is inside a distro (`\\wsl.localhost\...`) is refused before anything else, with the same words: the export would stop the distro that holds the running program (V6).
+- **Inside WSL**: exporting stops every distro, so a backup cannot run from inside one (`inside-wsl`). A program whose own file is inside a distro (`\\wsl.localhost\...`) is refused before anything else (`program-inside-wsl`): the export would stop the distro that holds the running program (V6).
 - **Existing folder**: WSL would overwrite the copies (`destination-exists`). A folder whose parent does not exist is refused before the preview (`parent-missing`).
 - **A folder inside a distro, or a relative folder**: also through a link or a mapped drive: removing the distro would delete the copies (`destination-inside-wsl`); only absolute folders are accepted (`invalid-path`).
 - **Unreadable registry or no distros**: an error, never an empty backup (`registry-unreadable`, `no-distros`).
@@ -59,7 +59,7 @@ Parte de motor en `engine/src/backup.rs`: muestra y ejecuta la copia de segurida
 
 `plan(host, destination)` no cambia nada e informa: todas las distros registradas (GUID y nombre, del registro), una estimación del espacio que necesita cada copia, el espacio libre, la carpeta nueva, los comandos exactos de exportación y un `backupId` que cubre las distros, la carpeta y los comandos — no los tamaños. La estimación es el tamaño del disco virtual de la distro, leído de su clave `Lxss` del registro (`BasePath` y `VhdFileName`) con un guion de PowerShell constante y de solo lectura. No es un máximo: un tar puede expandir archivos dispersos, así que una copia aún puede quedarse sin espacio; entonces falla y se informa.
 
-`run(host, plan, backupId, cancel, observe)` vuelve a mirar las distros (cualquier diferencia es `authorization-stale`), atiende una cancelación mientras mide otra vez los discos y el espacio libre (`not-enough-space`) — nada se crea después de una cancelación —, crea una carpeta que **no debe existir**, porque WSL sobrescribe los archivos, y luego, para cada distro:
+`run(host, plan, backupId, cancel, observe)` vuelve a mirar las distros (cualquier diferencia es `authorization-stale`), mide otra vez los discos y el espacio libre (`not-enough-space`; si se cancela aquí no se crea nada), crea una carpeta que **no debe existir**, porque WSL sobrescribe los archivos, y luego, para cada distro:
 
 1. comprueba que su nombre sigue perteneciendo al mismo GUID;
 2. la exporta a `<name>.tar.partial` — sin límite de tiempo, pero cancelar mata el proceso de exportación;
@@ -74,17 +74,17 @@ La comprobación prueba que la copia es un tar legible de principio a fin con su
 
 ## La ventana (V1-V8)
 
-La aplicación ofrece "Respaldar todos los entornos" cuando hay al menos una distro. El usuario elige entre las unidades fijas con su espacio libre; las unidades alejadas de las que guardan las distros van primero, y la que tiene más espacio libre es la recomendada y la seleccionada. No hay rutas de texto libre. La carpeta es `<unidad>:\WinWslManager-backup-<fecha y hora locales>`, siempre nueva.
+La aplicación ofrece "Respaldar todos los entornos" cuando hay al menos una distro. El usuario elige entre las unidades fijas con su espacio libre; las unidades alejadas de las que guardan las distros van primero, cada grupo ordenado por espacio libre, y la primera es la recomendada y la seleccionada. No hay rutas de texto libre. La carpeta es `<unidad>:\WinWslManager-backup-<fecha y hora locales>`, siempre nueva.
 
 La vista previa muestra las distros con el tamaño estimado de cada copia, el espacio libre, la carpeta nueva y tres avisos: todas las distros se detendrán y el trabajo sin guardar se perderá; cada copia se comprueba pero no se importa de prueba; y quien pueda leer esa carpeta podrá leer todos los archivos de las copias, claves incluidas. Empezar exige marcar "He guardado mi trabajo" y envía el `backupId` mostrado. El plan se queda en el programa: la página solo envía una letra de unidad y ese id, nunca rutas ni nombres.
 
-La ejecución vive en su propio hilo, de una en una; la página consulta el estado (distro actual, exportando o comprobando, bytes escritos hasta ahora, copias terminadas) una vez por segundo, y una recarga vuelve al mismo avance. Los bytes vienen del tamaño del archivo parcial: la página los muestra junto al total estimado. Windows no se duerme mientras tanto, la ejecución se puede cancelar, y la ventana se niega a cerrarse durante una ejecución — la página pide cancelar primero. Un pánico en el hilo de ejecución acaba como resultado fallido, nunca como un "en marcha" atascado.
+La ejecución vive en su propio hilo, de una en una; la página consulta el estado (distro actual, exportando o comprobando, bytes escritos hasta ahora, copias terminadas) una vez por segundo, y una recarga vuelve al mismo avance. Los bytes vienen del tamaño del archivo parcial: la página los muestra junto al total estimado. Windows no se duerme mientras tanto, la ejecución se puede cancelar, y la ventana se niega a cerrarse durante una ejecución — la página pide cancelar primero. Cerrar la sesión o apagar Windows sí la interrumpe, y deja una copia sin manifiesto, que nunca se da por completa. Un pánico en el hilo de ejecución acaba como resultado fallido, nunca como un "en marcha" atascado.
 
 El resultado nombra las distros copiadas y las que quedaron sin copia, la carpeta, cualquier archivo parcial que no se pudo borrar y qué dijo WSL. Cada código de error tiene una frase llana en español y en inglés. Las peticiones que cambian algo son `POST`, con una clave por proceso y nunca desde otro origen; `GET` sigue siendo de solo lectura, así que un fallo de la página no puede empezar nada. Cada nombre y mensaje llega a la página como texto JSON escapado y se inserta con `textContent`, nunca como HTML.
 
 ## Rechazos
 
-- **Dentro de WSL**: exportar detiene todas las distros, así que una copia no puede ejecutarse desde dentro de una (`inside-wsl`). Un programa cuyo propio archivo está dentro de una distro (`\\wsl.localhost\...`) se rechaza antes que nada, con las mismas palabras: la exportación detendría la distro que guarda el programa en ejecución (V6).
+- **Dentro de WSL**: exportar detiene todas las distros, así que una copia no puede ejecutarse desde dentro de una (`inside-wsl`). Un programa cuyo propio archivo está dentro de una distro (`\\wsl.localhost\...`) se rechaza antes que nada (`program-inside-wsl`): la exportación detendría la distro que guarda el programa en ejecución (V6).
 - **Carpeta existente**: WSL sobrescribiría las copias (`destination-exists`). Una carpeta cuya carpeta superior no existe se rechaza antes de la vista previa (`parent-missing`).
 - **Una carpeta dentro de una distro, o una carpeta relativa**: también a través de un enlace o una unidad de red: eliminar la distro borraría las copias (`destination-inside-wsl`); solo se aceptan rutas absolutas (`invalid-path`).
 - **Registro ilegible o sin distros**: es un error, nunca una copia vacía (`registry-unreadable`, `no-distros`).

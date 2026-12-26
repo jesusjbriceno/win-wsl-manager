@@ -34,7 +34,7 @@
   <section id="backup" aria-labelledby="backupTitle" hidden>
     <h2 id="backupTitle" data-text="backupTitle"></h2>
     <div id="result" hidden>
-      <p id="resultState" role="status" aria-live="polite"></p>
+      <p id="resultState" role="status" aria-live="polite" tabindex="-1"></p>
       <p id="resultFolder"></p>
       <ul id="resultCopied" aria-label="Copiados / Copied"></ul>
       <ul id="resultMissing" aria-label="Sin copia / No copy"></ul>
@@ -45,7 +45,7 @@
       <div id="driveList"></div>
     </fieldset>
     <button type="button" id="backupOpen" data-text="backupOpen" hidden></button>
-    <p id="planning" role="status" data-text="planning" hidden></p>
+    <p id="planning" role="status" tabindex="-1" data-text="planning" hidden></p>
     <div id="preview" hidden>
       <p data-text="previewTitle"></p>
       <ul id="previewWarnings"></ul>

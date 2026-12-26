@@ -285,6 +285,7 @@ function renderBackup() {
   const now = JSON.stringify([lang, backup, refusal]);
   if (now === drawn) return;
   drawn = now;
+  const focused = $('backup').contains(document.activeElement) ? document.activeElement : null;
   const choosing = (phase === 'idle' || phase === 'error' || phase === 'finished') && !backup.blocked;
   $('backupOpen').hidden = $('drives').hidden = !choosing;
   if (choosing) buildDrives();
@@ -298,6 +299,11 @@ function renderBackup() {
   if (phase === 'ready') renderPreview(t);
   if (phase === 'running') renderRun(t);
   if (phase === 'finished') renderResult(t);
+  // The control in use may have just disappeared: the keyboard goes on in the step that replaced it.
+  if (focused && !focused.getClientRects().length) {
+    const next = { planning: 'planning', ready: 'confirmSave', running: 'backupCancel', finished: 'resultState' }[phase];
+    (next ? $(next) : $('driveList').querySelector('input:checked'))?.focus();
+  }
 }
 
 function renderPreview(t) {
@@ -444,6 +450,11 @@ $('backupStart').addEventListener('click', () => {
 });
 $('backupBack').addEventListener('click', () => act('/api/backup/cancel', {}));
 $('backupCancel').addEventListener('click', () => act('/api/backup/cancel', {}));
+/** One question at a time: a slow answer never piles up more of them. */
+async function follow() {
+  await pollBackup();
+  setTimeout(follow, 1000);
+}
+
 check();
-pollBackup();
-setInterval(pollBackup, 1000);
+follow();

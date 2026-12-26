@@ -159,6 +159,7 @@ pub fn open() -> Result<(), String> {
         let _ = (&view, &context);
         *flow = ControlFlow::Wait;
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
+            // Signing out or shutting Windows down is not refused, only closing the window.
             // During a run the window refuses to close and the page says to cancel first (V5).
             if app_for_close.request_close() {
                 *flow = ControlFlow::Exit;

@@ -30,12 +30,12 @@ const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFT
 /// `ext4.vhdx`), then the length of that FILE — never of the path string, and it is an
 /// estimate, not an upper bound (a tar can expand sparse files). The identifier arrives as a
 /// separate argument, validated as a GUID by `valid_guid`.
-const DISK_SIZE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};$n=if($null -ne $p.VhdFileName){$p.VhdFileName}else{'ext4.vhdx'};$v=Join-Path $p.BasePath $n;if(-not (Test-Path -LiteralPath $v)){exit 2};Write-Output (Get-Item -LiteralPath $v -Force).Length}"#;
+const DISK_SIZE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};$n=if($null -ne $p.VhdFileName){$p.VhdFileName}else{'ext4.vhdx'};$v=Join-Path ($p.BasePath -replace '^\\\\\?\\','') $n;if(-not (Test-Path -LiteralPath $v)){exit 2};Write-Output (Get-Item -LiteralPath $v -Force).Length}"#;
 
 /// One constant read-only PowerShell script for the drive of a distro's virtual disk: the first
-/// two characters of its `Lxss` key's `BasePath` (like `D:`). The identifier arrives as a
+/// two characters of its `Lxss` key's `BasePath` (like `D:`), which may start with `\\?\`. The identifier arrives as a
 /// separate argument, validated as a GUID by `valid_guid`.
-const DISTRO_DRIVE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};Write-Output $p.BasePath.Substring(0,2)}"#;
+const DISTRO_DRIVE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};Write-Output ($p.BasePath -replace '^\\\\\?\\','').Substring(0,2)}"#;
 
 // Free space of a volume, through the Windows API directly.
 #[cfg(windows)]

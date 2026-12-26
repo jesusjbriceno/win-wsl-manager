@@ -31,6 +31,8 @@ enum Export {
     Exit(i32),
     /// Writes a stub, exits with the code and says that on stdout, in UTF-16 like WSL.
     Says(i32, &'static str),
+    /// Writes a stub and panics.
+    Panic,
     /// Writes the first 1234 bytes, signals, waits for the release, writes the rest.
     Slow(Vec<u8>),
 }
@@ -43,6 +45,10 @@ struct Inner {
     behaviors: BTreeMap<String, Vec<Export>>,
     log: Vec<String>,
     gate: Option<Arc<(AtomicBool, AtomicBool)>>,
+    /// Fails this many registry reads before answering.
+    registry_failures: u32,
+    /// Panics on every registry read.
+    registry_panics: bool,
 }
 
 #[derive(Default)]
@@ -58,6 +64,8 @@ impl Default for Inner {
             behaviors: BTreeMap::new(),
             log: Vec::new(),
             gate: None,
+            registry_failures: 0,
+            registry_panics: false,
         }
     }
 }
@@ -112,10 +120,16 @@ impl SystemProbe for Fake {
 
 impl Host for Fake {
     fn registered(&self) -> Result<Vec<Registered>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let mut inner = self.0.lock().unwrap();
+        if inner.registry_panics {
+            drop(inner);
+            panic!("registry");
+        }
+        if inner.registry_failures > 0 {
+            inner.registry_failures -= 1;
+            return Err("busy".into());
+        }
+        Ok(inner
             .registry
             .iter()
             .map(|(guid, name)| Registered { guid: guid.clone(), name: name.clone() })
@@ -162,6 +176,10 @@ impl Host for Fake {
                 let mut out = output(Some(code));
                 out.stdout = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
                 Ok(out)
+            }
+            Export::Panic => {
+                fs::write(target, b"tar-partial").unwrap();
+                panic!("export");
             }
             Export::Slow(bytes) => {
                 let gate = self.0.lock().unwrap().gate.clone().expect("a gate is set");
@@ -373,6 +391,97 @@ fn simultaneous_starts_make_one_run() {
         assert_eq!(f.fake.exports(), vec!["export Alpha"]);
         assert_eq!(*f.awake.lock().unwrap(), vec![true, false]);
     }
+}
+
+fn start(f: &Fixture, id: &str) -> String {
+    post(&f.app, "/api/backup/start", &format!("{{\"backupId\":\"{id}\",\"confirm\":true}}"), Some(&token(&f.app)), None).1
+}
+
+/// While a copy is written nothing else can be prepared or started.
+#[test]
+fn a_run_in_progress_refuses_another_preview_and_start() {
+    let f = fixture("v4-busy");
+    f.fake.with_distro(GUID_A, ALPHA, 1000, None).behavior(ALPHA, Export::Slow(tar_of("etc/a")));
+    let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    f.fake.gate(gate.clone());
+    let id = preview(&f);
+    assert_eq!(start(&f, &id), "{\"ok\":true}");
+    while !gate.0.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let (_, body) = post(&f.app, "/api/backup/preview", "{\"drive\":\"E\"}", Some(&token(&f.app)), None);
+    assert_eq!(field(&body, "code").as_deref(), Some("busy"));
+    assert_eq!(field(&start(&f, &id), "code").as_deref(), Some("busy"));
+    assert_eq!(field(&get(&f.app).1, "phase").as_deref(), Some("running"));
+    gate.1.store(true, Ordering::SeqCst);
+    assert!(poll(&f.app, "running", &["finished"], 5).contains("\"state\":\"done\""));
+    assert_eq!(f.fake.exports(), vec!["export Alpha"]);
+}
+
+/// A panic ends as a failed result that names what was copied and what was left behind.
+#[test]
+fn a_panic_during_a_run_ends_as_a_failure_that_names_the_leftovers() {
+    let f = fixture("v4-panic");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a"))).behavior(BETA, Export::Panic);
+    let id = preview(&f);
+    start(&f, &id);
+    let json = poll(&f.app, "running", &["finished"], 5);
+    assert!(json.contains("\"state\":\"failed\""), "{json}");
+    assert!(json.contains("\"code\":\"internal-error\""), "{json}");
+    assert!(json.contains("\"copied\":[\"Alpha\"],\"missing\":[\"Beta\"]"), "{json}");
+    assert!(json.contains("\"cleanupFailed\":[\"Beta\"]"), "{json}");
+    assert_eq!(*f.awake.lock().unwrap(), vec![true, false]);
+}
+
+/// Only a plain `true`, given once, is a consent.
+#[test]
+fn an_ambiguous_confirmation_is_not_a_consent() {
+    let f = fixture("v3-ambiguous");
+    f.fake.two_distros();
+    let id = preview(&f);
+    for confirm in [r#""confirm":true,"confirm":false"#, r#""confirm":trueish"#, r#""confirm":"true""#, r#""confirm":1"#] {
+        let body = format!("{{\"backupId\":\"{id}\",{confirm}}}");
+        let (_, answer) = post(&f.app, "/api/backup/start", &body, Some(&token(&f.app)), None);
+        assert_eq!(field(&answer, "code").as_deref(), Some("confirm-missing"), "{confirm}");
+    }
+    assert!(f.fake.exports().is_empty());
+}
+
+#[test]
+fn only_an_offered_drive_can_be_chosen() {
+    let f = fixture("v2-unknown-drive");
+    f.fake.two_distros();
+    for drive in ["Z", "", "D:\\\\x", "DD"] {
+        let (_, body) = post(&f.app, "/api/backup/preview", &format!("{{\"drive\":\"{drive}\"}}"), Some(&token(&f.app)), None);
+        assert_eq!(field(&body, "code").as_deref(), Some("no-drive"), "{drive}");
+    }
+    assert_eq!(field(&get(&f.app).1, "phase").as_deref(), Some("idle"));
+}
+
+/// A registry that fails once is asked again, and one that panics still gets the page an answer.
+#[test]
+fn the_drives_of_the_distros_survive_a_failing_registry() {
+    let f = fixture("v2-registry");
+    f.fake.two_distros();
+    f.fake.0.lock().unwrap().registry_failures = 1;
+    assert!(!get(&f.app).1.contains("\"holdsDistros\":true"));
+    assert!(get(&f.app).1.contains("\"holdsDistros\":true"));
+    let f = fixture("v2-registry-panic");
+    f.fake.0.lock().unwrap().registry_panics = true;
+    assert_eq!(get(&f.app).0, 200);
+}
+
+/// The path may hide the distro behind a link or a mapped drive; the real location decides.
+#[test]
+fn a_program_that_leads_inside_a_distro_is_refused() {
+    let f = fixture("v6-link");
+    let share = f.base.join("wsl.localhost/Ubuntu");
+    fs::create_dir_all(&share).unwrap();
+    fs::write(share.join("wwm.exe"), b"").unwrap();
+    std::os::unix::fs::symlink(&share, f.base.join("drive")).unwrap();
+    let app = App::at(f.fake.clone(), glue(&f.base, f.awake.clone()), f.base.join("drive/wwm.exe"));
+    assert!(get(&app).1.contains("\"blocked\":{\"code\":\"program-inside-wsl\"}"));
 }
 
 /// Going back from the preview discards it: its id no longer starts anything.

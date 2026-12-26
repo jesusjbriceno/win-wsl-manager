@@ -282,7 +282,7 @@ impl App {
 
     /// Starts the run of the shown `backupId`, on its own thread, one at a time (V3, V4).
     fn post_start(&self, body: &str) -> Reply {
-        let confirm = json_bool(body, "confirm").unwrap_or(false);
+        let confirm = json_true(body, "confirm");
         let backup_id = json_string(body, "backupId").unwrap_or_default();
         // Held until the phase is `Running`, so two requests at once cannot start two runs.
         let mut state = lock(&self.shared);
@@ -350,18 +350,24 @@ impl App {
                 }
                 // A panic must end as a failed result, never as a stuck "running" (V4).
                 Err(_) => {
+                    let (copied, partial) = match &state.phase {
+                        Phase::Running(run) => (run.copied.clone(), run.partial.as_ref().filter(|path| path.exists()).and(run.current.clone())),
+                        _ => (Vec::new(), None),
+                    };
+                    let names = plan.distros.iter().map(|distro| distro.name.clone());
+                    let missing = names.filter(|name| !copied.contains(name)).collect();
                     state.phase = Phase::Finished {
                         outcome: Box::new(BackupOutcome {
                             state: BackupState::Failed,
-                            copied: Vec::new(),
-                            missing: plan.distros.iter().map(|distro| distro.name.clone()).collect(),
+                            copied,
+                            missing,
                             manifest: None,
                             problem: Some(BackupProblem {
                                 distro: String::new(),
                                 code: "internal-error".to_string(),
                                 detail: "the backup stopped unexpectedly".to_string(),
                             }),
-                            cleanup_failed: Vec::new(),
+                            cleanup_failed: partial.into_iter().collect(),
                         }),
                         folder,
                     }
@@ -404,16 +410,18 @@ impl App {
 
     /// The drives that hold distros, read once from the host; unknown stays unknown.
     fn distro_drives(&self) -> Vec<String> {
-        self.distro_drives
-            .get_or_init(|| {
-                self.host
-                    .registered()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|entry| self.host.distro_drive(&entry.guid))
-                    .collect()
-            })
-            .clone()
+        if let Some(drives) = self.distro_drives.get() {
+            return drives.clone();
+        }
+        // The page needs an answer whatever happens here; only a good reading is kept.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let distros = self.host.registered().ok()?;
+            Some(distros.iter().filter_map(|entry| self.host.distro_drive(&entry.guid)).collect::<Vec<_>>())
+        }));
+        match read {
+            Ok(Some(drives)) => self.distro_drives.get_or_init(|| drives).clone(),
+            _ => Vec::new(),
+        }
     }
 
     fn state_reply(&self) -> Reply {
@@ -644,16 +652,15 @@ fn json_string(body: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Whether `"key": true` appears in a small JSON object from the page.
-fn json_bool(body: &str, key: &str) -> Option<bool> {
+/// Whether the page's object carries `"key":true` as a whole value, once. Anything ambiguous is
+/// not a consent.
+fn json_true(body: &str, key: &str) -> bool {
     let needle = format!("\"{key}\"");
-    let at = body.find(&needle)? + needle.len();
-    let rest = body[at..].strip_prefix(':')?.trim_start();
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
+    let mut found = body.match_indices(&needle);
+    let (Some((at, _)), None) = (found.next(), found.next()) else {
+        return false;
+    };
+    let value = body[at + needle.len()..].trim_start().strip_prefix(':').map(str::trim_start);
+    let after = value.and_then(|value| value.strip_prefix("true")).map(str::trim_start);
+    after.is_some_and(|after| after.starts_with([',', '}']))
 }
