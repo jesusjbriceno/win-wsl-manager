@@ -1,7 +1,9 @@
-//! What the window can ask for. Everything is embedded in the executable and every answer is
-//! read-only: no path here changes Windows, WSL or a distro.
+//! What the window can ask for. Everything is embedded in the executable. The answers here are
+//! read-only; the only action, backing up every distro, lives in [`backup_ui`].
 
 use win_wsl_manager_engine::host::{detect_host, Host};
+
+pub mod backup_ui;
 
 /// The page may only load what the executable embeds.
 pub const CONTENT_POLICY: &str =
