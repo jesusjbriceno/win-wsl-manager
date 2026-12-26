@@ -1743,3 +1743,29 @@ fn write_script(path: &Path, text: &str) {
         .unwrap();
     assert!(status.success());
 }
+
+/// `distro_drive` reports the drive of the distro's virtual disk from its `BasePath`; a failing
+/// query or a strange answer is `None`, never a guess.
+#[test]
+fn real_host_distro_drive_reads_the_basepath_drive() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-drive", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ps-fake");
+    write_script(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.drive\"\n");
+    fs::write(dir.join("ps-fake.drive"), b"D:\\\n").unwrap();
+    let host = RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    let guid = "cccccccc-0001-0002-0003-000000000003";
+    assert_eq!(host.distro_drive(guid).as_deref(), Some("D:"));
+    let args: Vec<String> = fs::read_to_string(dir.join("ps-fake.args"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(args[5], guid, "the GUID travels as a separate argument");
+    // A strange or failing answer is None, never a guess.
+    fs::write(dir.join("ps-fake.drive"), b"nonsense\n").unwrap();
+    assert_eq!(host.distro_drive(guid), None);
+    write_script(&script, "#!/bin/sh\nexit 1\n");
+    assert_eq!(host.distro_drive(guid), None);
+    let _ = fs::remove_dir_all(&dir);
+}

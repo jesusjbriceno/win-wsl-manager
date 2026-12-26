@@ -55,6 +55,10 @@ struct Inner {
     behaviors: RefCell<BTreeMap<String, Vec<Behavior>>>,
     log: RefCell<Vec<String>>,
     base: PathBuf,
+    /// When set, every disk size query signals `started` and only answers once `release`.
+    measure_gate: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>>,
+    /// The same gate for the free space query.
+    free_gate: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>>,
 }
 
 #[derive(Clone)]
@@ -86,6 +90,8 @@ impl Fake {
             behaviors: RefCell::new(BTreeMap::new()),
             log: RefCell::new(Vec::new()),
             base: base.clone(),
+            measure_gate: RefCell::new(None),
+            free_gate: RefCell::new(None),
         };
         (Temp(PathBuf::from(base)), Fake(Rc::new(inner)))
     }
@@ -127,6 +133,16 @@ impl Fake {
 
     fn exports(&self) -> Vec<String> {
         self.0.log.borrow().clone()
+    }
+
+    /// Makes every disk size query signal `gate.0` and wait for `gate.1` before answering.
+    fn gate_measures(&self, gate: std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>) {
+        *self.0.measure_gate.borrow_mut() = Some(gate);
+    }
+
+    /// Makes the free space query signal `gate.0` and wait for `gate.1` before answering.
+    fn gate_free_space(&self, gate: std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>) {
+        *self.0.free_gate.borrow_mut() = Some(gate);
     }
 }
 
@@ -183,10 +199,34 @@ impl Host for Fake {
     }
 
     fn disk_size(&self, guid: &str) -> Result<u64, String> {
+        let gate = self.0.measure_gate.borrow().clone();
+        if let Some(gate) = gate {
+            use std::sync::atomic::Ordering;
+            gate.0.store(true, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while !gate.1.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
         self.0.sizes.borrow().get(guid).copied().ok_or_else(|| "unknown disk".to_string())
     }
 
     fn free_space(&self, _: &Path) -> Result<u64, String> {
+        let gate = self.0.free_gate.borrow().clone();
+        if let Some(gate) = gate {
+            use std::sync::atomic::Ordering;
+            gate.0.store(true, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while !gate.1.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
         Ok(self.0.free.get())
     }
 
@@ -570,8 +610,10 @@ fn run_exports_checks_renames_and_writes_the_manifest_last() {
         events,
         vec![
             BackupEvent::Started(ALPHA.to_string()),
+            BackupEvent::Checking(ALPHA.to_string()),
             BackupEvent::Checked(ALPHA.to_string()),
             BackupEvent::Started(BETA.to_string()),
+            BackupEvent::Checking(BETA.to_string()),
             BackupEvent::Checked(BETA.to_string()),
         ]
     );
@@ -637,7 +679,7 @@ fn an_empty_truncated_or_corrupted_tar_fails_without_a_partial() {
         assert!(outcome.manifest.is_none(), "{code}");
         assert_eq!(outcome.missing, vec![ALPHA.to_string()], "{code}");
         assert_eq!(outcome.copied, Vec::<String>::new(), "{code}");
-        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0, "{code}: no partial, no tar, no manifest");
+        assert!(!destination.exists(), "{code}: the empty folder is removed");
     }
 }
 
@@ -969,7 +1011,7 @@ fn a_failed_export_says_what_wsl_said() {
     let problem = outcome.problem.unwrap();
     assert_eq!((problem.distro.as_str(), problem.code.as_str()), (ALPHA, "export-failed"));
     assert_eq!(problem.detail, "exit code 1: There is not enough space on the disk.");
-    assert_eq!(fs::read_dir(fake.destination()).unwrap().count(), 0);
+    assert!(!fake.destination().exists(), "the empty folder is removed");
 }
 
 #[test]
@@ -1026,7 +1068,7 @@ fn expect_bad_tar(name: &str, tar: Vec<u8>, code: &str) {
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     assert_eq!(outcome.problem.unwrap().code, code);
-    assert_eq!(fs::read_dir(fake.destination()).unwrap().count(), 0);
+    assert!(!fake.destination().exists(), "the empty folder is removed");
 }
 
 #[test]
@@ -1167,6 +1209,129 @@ fn real_gnu_tar_archives_pass_the_checks() {
     assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
     assert!(backup::verified(&fake.destination(), GUID_A), "pax");
     assert!(backup::verified(&fake.destination(), GUID_B), "gnu");
+}
+
+// --- V1 (window follow-ups) ---------------------------------------------------
+
+/// A destination whose parent folder does not exist is refused before anything is planned.
+#[test]
+fn plan_refuses_a_destination_whose_parent_is_missing() {
+    let (temp, fake) = Fake::new("v1-parent");
+    fake.two_distros();
+    let destination = temp.0.join("no-such-folder").join("backup");
+    let error = backup::plan(&fake, &destination).unwrap_err();
+    assert_eq!(error.code, "parent-missing");
+    assert!(fake.exports().is_empty());
+    assert!(fs::metadata(&destination).is_err());
+}
+
+/// A cancellation is honoured while the disks are measured: nothing is created afterwards.
+#[test]
+fn a_cancel_while_measuring_creates_no_folder() {
+    let (_temp, fake) = Fake::new("v1-cancel-measure");
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate = std::sync::Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    fake.gate_measures(gate.clone());
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    let watcher = gate.clone();
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !watcher.0.load(Ordering::SeqCst) {
+            if start.elapsed() > Duration::from_secs(10) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        waiter.cancel();
+        watcher.1.store(true, Ordering::SeqCst);
+    });
+    let outcome = backup::run(&fake, &plan, &plan.id, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Cancelled);
+    assert!(fake.exports().is_empty());
+    assert!(!fake.destination().exists(), "nothing is created after a cancel");
+}
+
+/// A folder a run wrote nothing into is not left behind: after a failure with no finished copy
+/// and after a cancellation observed once the folder already existed.
+#[test]
+fn an_empty_folder_left_by_a_run_is_removed() {
+    // A failure before any copy is finished: the folder must not remain empty.
+    let (_temp, fake) = Fake::new("v1-empty-failed");
+    fake.two_distros();
+    fake.behavior(ALPHA, Behavior::Exit(3));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed);
+    assert!(outcome.copied.is_empty());
+    assert!(!fake.destination().exists(), "the empty folder is removed");
+
+    // A cancellation observed after the folder was created, before anything was written:
+    // the cancellation arrives while the run asks for the free space, which happens just
+    // before the folder is created.
+    let (_temp, fake) = Fake::new("v1-empty-cancelled");
+    fake.two_distros();
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate = std::sync::Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    fake.gate_free_space(gate.clone());
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    let watcher = gate.clone();
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !watcher.0.load(Ordering::SeqCst) {
+            if start.elapsed() > Duration::from_secs(10) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        waiter.cancel();
+        watcher.1.store(true, Ordering::SeqCst);
+    });
+    let outcome = backup::run(&fake, &plan, &plan.id, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Cancelled);
+    assert!(fake.exports().is_empty());
+    assert!(!fake.destination().exists(), "nothing useless is left behind");
+}
+
+/// The ustar prefix is only read for the POSIX magic (`ustar\0`), not for the old GNU one
+/// (`ustar  `), whose extra field has a different meaning.
+#[test]
+fn an_old_gnu_magic_does_not_read_the_prefix() {
+    let (_temp, fake) = Fake::new("v1-gnu-prefix");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    // Old GNU magic with something in the prefix field: the name is only the name field.
+    let mut gnu_old = ustar_header("x", 4, b'0');
+    // The old GNU magic: `ustar` plus two spaces over the magic and version fields.
+    gnu_old[257..264].copy_from_slice(b"ustar  ");
+    gnu_old[345..348].copy_from_slice(b"etc");
+    set_checksum(&mut gnu_old);
+    let mut bytes = gnu_old.to_vec();
+    bytes.extend(pad512(b"data"));
+    bytes.extend_from_slice(&[0u8; 1024]);
+    fake.behavior(ALPHA, Behavior::Tar(bytes));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Failed, "no etc/ entry was really present");
+    assert_eq!(outcome.problem.map(|problem| problem.code), Some("tar-missing-etc".to_string()));
+    assert!(outcome.manifest.is_none());
+
+    // The POSIX magic still joins the prefix.
+    let (_temp, fake) = Fake::new("v1-posix-prefix");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    let mut posix = ustar_header("x", 4, b'0');
+    posix[345..348].copy_from_slice(b"etc");
+    set_checksum(&mut posix);
+    let mut bytes = posix.to_vec();
+    bytes.extend(pad512(b"data"));
+    bytes.extend_from_slice(&[0u8; 1024]);
+    fake.behavior(ALPHA, Behavior::Tar(bytes));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, BackupState::Done, "etc/x is a real etc/ entry");
 }
 
 // A helper that keeps the outcome type in the signature for readability.

@@ -32,6 +32,11 @@ const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFT
 /// separate argument, validated as a GUID by `valid_guid`.
 const DISK_SIZE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};$n=if($null -ne $p.VhdFileName){$p.VhdFileName}else{'ext4.vhdx'};$v=Join-Path $p.BasePath $n;if(-not (Test-Path -LiteralPath $v)){exit 2};Write-Output (Get-Item -LiteralPath $v -Force).Length}"#;
 
+/// One constant read-only PowerShell script for the drive of a distro's virtual disk: the first
+/// two characters of its `Lxss` key's `BasePath` (like `D:`). The identifier arrives as a
+/// separate argument, validated as a GUID by `valid_guid`.
+const DISTRO_DRIVE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};Write-Output $p.BasePath.Substring(0,2)}"#;
+
 // Free space of a volume, through the Windows API directly.
 #[cfg(windows)]
 extern "system" {
@@ -80,6 +85,13 @@ pub trait Host: SystemProbe {
     fn free_space(&self, folder: &Path) -> std::result::Result<u64, String> {
         let _ = folder;
         Err("the free space is not available".to_string())
+    }
+
+    /// The drive (like `D:`) of the volume that holds the distro's virtual disk, read from its
+    /// `Lxss` key's `BasePath`; unknown is `None`, never a guess.
+    fn distro_drive(&self, guid: &str) -> Option<String> {
+        let _ = guid;
+        None
     }
 
     /// Exports the distro's files to `target` with no time limit; cancelling kills the export
@@ -251,6 +263,38 @@ impl Host for RealHost {
         }
         let text = decode_windows_text(&output.stdout);
         text.trim().parse::<u64>().map_err(|_| "the virtual disk size is unknown".to_string())
+    }
+
+    /// The drive of the distro's virtual disk, from its `Lxss` key's `BasePath`. A failing query
+    /// or a strange answer is `None`, never a guess.
+    fn distro_drive(&self, guid: &str) -> Option<String> {
+        if !valid_guid(guid) {
+            return None;
+        }
+        // The script adds the braces of the registry key itself.
+        let guid = guid.trim_start_matches('{').trim_end_matches('}');
+        let args: Vec<String> = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", DISTRO_DRIVE_SCRIPT, guid]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let output = run_captured(
+            &self.powershell,
+            &args,
+            None,
+            Some(REGISTRY_TIMEOUT),
+            self.dir.as_deref(),
+            MAX_COMMAND_BYTES,
+            None,
+        )
+        .ok()?;
+        if output.timed_out || output.truncated || output.exit_code != Some(0) {
+            return None;
+        }
+        let text = decode_windows_text(&output.stdout).trim().to_string();
+        let text = text.trim_end_matches('\\').trim_end_matches('/').to_string();
+        let bytes = text.as_bytes();
+        let valid = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if valid { Some(text.to_uppercase()) } else { None }
     }
 
     /// Free bytes on the volume of the nearest existing ancestor of `folder` (B3).

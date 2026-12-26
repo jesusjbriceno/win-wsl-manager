@@ -1,6 +1,6 @@
 //! The backup of every registered distro (T9, B1-B8): preview, run, check and verify.
 //!
-//! [`plan`] changes nothing and reports every distro, the space each needs at most, the free
+//! [`plan`] changes nothing and reports every distro, an estimate of the space each copy needs, the free
 //! space, the new folder, the exact commands and a `backupId` that covers distros, folder and
 //! commands, not sizes. [`run`] creates a folder that must not exist (L20: WSL overwrites),
 //! re-checks the distros and the space, and exports each distro to `<name>.tar.partial`; the
@@ -107,6 +107,8 @@ pub struct BackupOutcome {
 pub enum BackupEvent {
     /// The export of this distro started.
     Started(String),
+    /// The copy was written and is being checked (B5).
+    Checking(String),
     /// The copy passed its checks and was renamed (B5).
     Checked(String),
 }
@@ -229,6 +231,11 @@ pub fn run(
     // The disks may have grown since the preview, so the plan's sizes are not trusted.
     let mut needed: u64 = 0;
     for distro in &plan.distros {
+        // Measuring can take a while: a cancellation is honoured between measures, and nothing
+        // is created afterwards.
+        if cancel.is_cancelled() {
+            return Ok(cancelled_before_anything(plan));
+        }
         needed = needed.saturating_add(measure(host, &distro.guid, &distro.name)?);
     }
     let free = host
@@ -236,6 +243,9 @@ pub fn run(
         .map_err(|error| StoreError::new("space-unknown", error))?;
     if free < needed {
         return Err(StoreError::new("not-enough-space", format!("the copies need {needed} bytes, only {free} are free")));
+    }
+    if cancel.is_cancelled() {
+        return Ok(cancelled_before_anything(plan));
     }
     private_dir(&plan.destination, false).map_err(|error| match error.kind() {
         std::io::ErrorKind::AlreadyExists => {
@@ -331,6 +341,7 @@ pub fn run(
             break;
         }
         // The copy is only renamed once it passes its checks (B4, B5).
+        observe(&BackupEvent::Checking(planned.name.clone()));
         let checked = match check_tar(&partial, cancel) {
             Ok(checked) => checked,
             Err(code) => {
@@ -391,6 +402,11 @@ pub fn run(
         .map(|distro| distro.name.clone())
         .filter(|name| !copied_names.contains(name))
         .collect();
+    // A folder the run wrote nothing into is not left behind; a folder with content (finished
+    // copies, a partial that could not be removed) is kept.
+    if copied.is_empty() {
+        remove_folder_if_empty(&plan.destination);
+    }
     if state == BackupState::Done {
         // The manifest is written last; without it the backup is not complete (B6).
         let manifest_path = plan.destination.join(MANIFEST);
@@ -417,6 +433,28 @@ pub fn run(
         }
     }
     Ok(BackupOutcome { state, copied: copied_names, missing, manifest: None, problem, cleanup_failed })
+}
+
+/// The outcome of a run cancelled before it wrote anything.
+fn cancelled_before_anything(plan: &BackupPlan) -> BackupOutcome {
+    BackupOutcome {
+        state: BackupState::Cancelled,
+        copied: Vec::new(),
+        missing: plan.distros.iter().map(|distro| distro.name.clone()).collect(),
+        manifest: None,
+        problem: None,
+        cleanup_failed: Vec::new(),
+    }
+}
+
+/// Removes the folder only when it is empty; anything inside it is kept.
+fn remove_folder_if_empty(folder: &Path) {
+    if let Ok(mut entries) = fs::read_dir(folder) {
+        if entries.next().is_none() {
+            drop(entries);
+            let _ = fs::remove_dir(folder);
+        }
+    }
 }
 
 fn write_manifest(path: &Path, copied: &[ManifestEntry]) -> Result<()> {
@@ -526,6 +564,13 @@ fn check_destination(destination: &Path) -> Result<()> {
         .ok_or_else(|| StoreError::new("invalid-path", "cannot tell where the backup folder really is"))?;
     if inside_wsl(&real) {
         return Err(refused);
+    }
+    // A parent that does not exist cannot hold the folder; the error would only surface later,
+    // half-way through the run.
+    if let Some(parent) = destination.parent() {
+        if !parent.exists() {
+            return Err(StoreError::new("parent-missing", "the folder above the backup folder does not exist"));
+        }
     }
     Ok(())
 }
@@ -750,7 +795,9 @@ impl TarScan {
             return name.clone();
         }
         let mut name = nul_terminated(&block[..100]);
-        if block[257..262] == *b"ustar" {
+        // The prefix field only belongs to the POSIX format, whose magic ends in a NUL; the old
+        // GNU magic is `ustar` followed by spaces, and its extra field means something else.
+        if block[257..262] == *b"ustar" && block[262] == 0 {
             let prefix = nul_terminated(&block[345..500]);
             if !prefix.is_empty() {
                 name = format!("{prefix}/{name}");
