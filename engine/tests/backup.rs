@@ -32,10 +32,12 @@ enum Behavior {
     WaitCancel,
     /// Writes a partial stub, chmods the destination folder read-only and exits with the code,
     /// like a failed export whose partial cannot be removed.
+    #[cfg(unix)]
     ExitAndLockDir(i32),
     /// Fails and says why on stdout, in UTF-16 like WSL.
     Says(i32, &'static str),
     /// Fails without an exit code, in a folder where the partial cannot be removed.
+    #[cfg(unix)]
     ErrorAndLockDir,
     /// Writes the tar bytes and leaves something where the manifest goes.
     TarAndBlockManifest(Vec<u8>),
@@ -256,6 +258,7 @@ impl Host for Fake {
                 }
                 Ok(output(None))
             }
+            #[cfg(unix)]
             Behavior::ExitAndLockDir(code) => {
                 fs::write(target, b"tar-partial").unwrap();
                 let mut perms = fs::metadata(target.parent().unwrap()).unwrap().permissions();
@@ -269,6 +272,7 @@ impl Host for Fake {
                 output.stdout = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
                 Ok(output)
             }
+            #[cfg(unix)]
             Behavior::ErrorAndLockDir => {
                 fs::write(target, b"tar-partial").unwrap();
                 let mode = std::os::unix::fs::PermissionsExt::from_mode(0o555);
@@ -983,6 +987,7 @@ fn an_unparseable_pax_size_is_corrupt() {
     assert_eq!(outcome.problem.unwrap().code, "tar-corrupt");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_partial_that_cannot_be_removed_is_reported() {
     let (_temp, fake) = Fake::new("fix-cleanup");
@@ -1014,6 +1019,7 @@ fn a_failed_export_says_what_wsl_said() {
     assert!(!fake.destination().exists(), "the empty folder is removed");
 }
 
+#[cfg(unix)]
 #[test]
 fn an_export_error_also_reports_a_partial_it_cannot_remove() {
     let (_temp, fake) = Fake::new("error-cleanup");
@@ -1108,6 +1114,7 @@ fn a_file_that_appears_where_a_copy_goes_is_never_overwritten() {
 }
 
 /// A link or a mapped drive hides a distro behind an ordinary path: the real folder decides.
+#[cfg(unix)]
 #[test]
 fn a_destination_that_leads_inside_a_distro_is_refused() {
     let (_temp, fake) = Fake::new("linked");
@@ -1148,6 +1155,7 @@ fn a_disk_that_grew_since_the_preview_is_measured_again() {
     assert!(fake.exports().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_in_place_of_the_copy_is_not_a_verified_copy() {
     let (_temp, fake) = Fake::new("copy-link");

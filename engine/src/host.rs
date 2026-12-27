@@ -1803,3 +1803,23 @@ mod tests {
         assert_eq!(error.code, "plan-changed");
     }
 }
+
+/// The registry scripts are constant texts run only on Windows, so their crucial behaviour is
+/// pinned here as text: both strip the `\\?\` long-path prefix of `BasePath` before using it
+/// (L39), and the drive is what the stripped path names (L41).
+#[cfg(test)]
+mod registry_scripts {
+    use super::{DISK_SIZE_SCRIPT, DISTRO_DRIVE_SCRIPT};
+
+    #[test]
+    fn both_scripts_strip_the_long_path_prefix_of_basepath() {
+        for script in [DISK_SIZE_SCRIPT, DISTRO_DRIVE_SCRIPT] {
+            assert!(
+                script.contains(r#"-replace '^\\\\\?\\',''"#),
+                "the \\?\\ prefix strip is missing: {script}"
+            );
+        }
+        assert!(DISTRO_DRIVE_SCRIPT.contains(".Substring(0,2)"), "the drive is the first two characters");
+        assert!(DISK_SIZE_SCRIPT.contains("Join-Path"), "the stripped path is reused for the disk file");
+    }
+}
