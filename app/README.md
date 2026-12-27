@@ -18,7 +18,7 @@ python3 tests/page/check.py     # page checks in headless Chromium (WWM_BROWSER 
 python3 package.py <folder>     # needs mingw-w64 (gcc and windres)
 ```
 
-`package.py` builds the application and gathers the executable, the DLL and the licenses in an empty folder. `cargo build` alone leaves the DLL out, and the executable does not start without it.
+`package.py` builds the application and gathers the executable, the DLL and the licenses in an empty folder. `cargo build` alone leaves the DLL out, and the executable does not start without it. It also replaces the folders of the computer that builds it by neutral names, and stops if any of them is still in the executable.
 
 The page checks (`tests/page/check.py`, Python standard library only) serve the real page files with the real content policy and a fake API, and drive headless Chromium — found through `WWM_BROWSER` or in the Playwright cache — through the whole backup conversation in Spanish and English; they exit 0 only when every check passed, and 3 with a message when no browser is found.
 
@@ -44,6 +44,6 @@ python3 tests/page/check.py     # comprobaciones de la página en Chromium sin c
 python3 package.py <carpeta>    # necesita mingw-w64 (gcc y windres)
 ```
 
-`package.py` compila la aplicación y reúne el ejecutable, la DLL y las licencias en una carpeta vacía. `cargo build` por sí solo no incluye la DLL, y el ejecutable no arranca sin ella.
+`package.py` compila la aplicación y reúne el ejecutable, la DLL y las licencias en una carpeta vacía. `cargo build` por sí solo no incluye la DLL, y el ejecutable no arranca sin ella. También sustituye por nombres neutros las carpetas del equipo que compila, y se detiene si alguna sigue en el ejecutable.
 
 Las comprobaciones de la página (`tests/page/check.py`, solo la biblioteca estándar de Python) sirven los archivos reales de la página con la política de contenido real y una API falsa, y recorren Chromium sin cabeza — encontrado por `WWM_BROWSER` o en la caché de Playwright — toda la conversación de la copia en español y en inglés; salen con 0 solo cuando todas pasan, y con 3 y un mensaje cuando no hay navegador.
