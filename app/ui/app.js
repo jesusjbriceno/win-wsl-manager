@@ -28,6 +28,7 @@ const TEXTS = {
     driveFree: (bytes) => `${bytes} libres`,
     recommended: 'Recomendada',
     holdsDistros: 'Aquí están tus entornos',
+    drivesUnknown: 'No se pudo leer en qué unidad están tus entornos, así que ninguna va marcada como recomendada. Elige la que prefieras.',
     planning: 'Preparando la copia…',
     previewTitle: 'Esto es lo que hará la copia:',
     folder: 'Carpeta nueva',
@@ -52,6 +53,7 @@ const TEXTS = {
     cleanupFailed: 'No se pudo borrar un archivo parcial:',
     problemOf: (distro) => `Problema con ${distro}:`,
     wslSaid: (text) => `WSL respondió: ${text}`,
+    elapsed: (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`),
   },
   en: {
     title: 'This is what your computer has',
@@ -80,6 +82,7 @@ const TEXTS = {
     driveFree: (bytes) => `${bytes} free`,
     recommended: 'Recommended',
     holdsDistros: 'Your environments live here',
+    drivesUnknown: 'The drive of your environments could not be read, so none is marked as recommended. Choose the one you prefer.',
     planning: 'Preparing the backup…',
     previewTitle: 'This is what the backup will do:',
     folder: 'New folder',
@@ -104,6 +107,7 @@ const TEXTS = {
     cleanupFailed: 'A partial file could not be removed:',
     problemOf: (distro) => `Problem with ${distro}:`,
     wslSaid: (text) => `WSL answered: ${text}`,
+    elapsed: (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`),
   },
 };
 
@@ -117,6 +121,7 @@ const ERRORS = {
   'confirm-missing': ['Marca la casilla para confirmar que guardaste tu trabajo.', 'Tick the box to confirm you saved your work.'],
   'authorization-stale': ['Lo que se iba a copiar cambió desde que lo preparaste. Prepáralo de nuevo.', 'What would be copied changed since you prepared it. Prepare it again.'],
   'internal-error': ['Algo falló dentro del programa. Vuelve a intentarlo.', 'Something failed inside the program. Try again.'],
+  'no-connection': ['La página no pudo hablar con el programa. Vuelve a intentarlo.', 'The page could not talk to the program. Try again.'],
   'parent-missing': ['La carpeta elegida no tiene encima una carpeta que exista. Elige otra.', 'The chosen folder has no existing folder above it. Choose another.'],
   'inside-wsl': ['La copia no puede ejecutarse desde dentro de un entorno: detendría todos.', 'The backup cannot run from inside an environment: it would stop all of them.'],
   'destination-inside-wsl': ['La carpeta está dentro de un entorno de Linux. Elige una carpeta de Windows.', 'The folder is inside a Linux environment. Choose a Windows folder.'],
@@ -150,6 +155,8 @@ let state = { kind: 'busy' };
 let backup = null;
 /** The code of the last refused request; it stays until the user tries something else. */
 let refusal = null;
+/** The phase the page last saw, so a stale refusal dies with its step. */
+let phaseSeen = null;
 /** What the backup part shows, so an unchanged state is not drawn again every second. */
 let drawn = '';
 
@@ -248,6 +255,8 @@ function buildDrives() {
   const box = $('driveList');
   const before = box.querySelector('input:checked');
   const drives = backup.drives || [];
+  // When some drive could not be read, no drive is presented as a safe recommendation (L40).
+  const unknown = backup.drivesKnown === false;
   const kept = before && drives.some((drive) => drive.letter.startsWith(before.value)) ? before.value : null;
   const focused = box.contains(document.activeElement);
   box.replaceChildren();
@@ -261,7 +270,7 @@ function buildDrives() {
     input.checked = kept ? input.value === kept : Boolean(drive.recommended);
     label.append(input, document.createTextNode(` ${drive.letter} — ${t.driveFree(formatBytes(drive.free))}`));
     const marks = [];
-    if (drive.recommended) marks.push(t.recommended);
+    if (drive.recommended && !unknown) marks.push(t.recommended);
     if (drive.holdsDistros) marks.push(t.holdsDistros);
     if (marks.length) {
       const span = document.createElement('span');
@@ -289,6 +298,7 @@ function renderBackup() {
   const choosing = (phase === 'idle' || phase === 'error' || phase === 'finished') && !backup.blocked;
   $('backupOpen').hidden = $('drives').hidden = !choosing;
   if (choosing) buildDrives();
+  say($('drivesUnknown'), choosing && backup.drivesKnown === false ? t.drivesUnknown : '');
   $('planning').hidden = phase !== 'planning';
   $('preview').hidden = phase !== 'ready';
   $('run').hidden = phase !== 'running';
@@ -300,8 +310,11 @@ function renderBackup() {
   if (phase === 'running') renderRun(t);
   if (phase === 'finished') renderResult(t);
   // The control in use may have just disappeared: the keyboard goes on in the step that replaced it.
-  if (focused && !focused.getClientRects().length) {
-    const next = { planning: 'planning', ready: 'confirmSave', running: 'backupCancel', finished: 'resultState' }[phase];
+  // But if something already took the focus back (like the rebuilt drive list), it stays there.
+  const active = document.activeElement;
+  const kept = active && $('backup').contains(active) && active.getClientRects().length;
+  if (focused && !focused.getClientRects().length && !kept) {
+    const next = { planning: 'planning', ready: 'confirmSave', running: 'runStatus', finished: 'resultState' }[phase];
     (next ? $(next) : $('driveList').querySelector('input:checked'))?.focus();
   }
 }
@@ -333,6 +346,9 @@ function renderRun(t) {
   const name = progress.current || '';
   say($('runStatus'), name ? stage(name) : t.planning);
   say($('runBytes'), name ? t.written(formatBytes(progress.bytes), formatBytes(progress.expected)) : '');
+  // The elapsed time is a plain paragraph, not an aria-live one: it changes every second and a
+  // screen reader must not repeat it (V9a).
+  $('runElapsed').textContent = t.elapsed(backup.elapsed || 0);
   const copied = $('runCopied');
   copied.replaceChildren();
   for (const name of progress.copied) {
@@ -348,6 +364,8 @@ function renderResult(t) {
   // A run that left nothing behind also removed its folder.
   const left = result.copied.length || result.cleanupFailed.length;
   say($('resultFolder'), left ? `${t.resultFolder}: ${result.folder}` : '');
+  // The final value of the elapsed time, kept by the program when the run ended (V9a).
+  $('resultElapsed').textContent = t.elapsed(backup.elapsed || 0);
   const copied = $('resultCopied');
   copied.replaceChildren();
   const addList = (ul, title, names) => {
@@ -399,7 +417,14 @@ async function pollBackup() {
   try {
     const response = await fetch('/api/backup/state', { cache: 'no-store' });
     if (!response.ok) return;
-    backup = await response.json();
+    const next = await response.json();
+    // A refusal belongs to the step it answered: when the phase moves on, a stale "busy" must
+    // not hide what the program says now (L40 R4-003).
+    if (next.phase !== phaseSeen) {
+      refusal = null;
+      phaseSeen = next.phase;
+    }
+    backup = next;
   } catch {
     // The last state stays on the page; the next poll tries again.
   }
@@ -430,7 +455,8 @@ async function act(path, body) {
     const answer = await postBackup(path, body);
     if (!answer.ok) refusal = answer.code;
   } catch {
-    refusal = 'internal-error';
+    // The page could not talk to the program at all; that is its own message (L40 R3-005).
+    refusal = 'no-connection';
   }
   await pollBackup();
 }
@@ -446,13 +472,20 @@ $('confirmSave').addEventListener('change', () => {
   $('backupStart').disabled = !$('confirmSave').checked;
 });
 $('backupStart').addEventListener('click', () => {
-  act('/api/backup/start', { backupId: backup.preview.backupId, confirm: $('confirmSave').checked });
+  // The language is told once, with the start request; changing it later may be ignored (V9b).
+  act('/api/backup/start', { backupId: backup.preview.backupId, confirm: $('confirmSave').checked, lang });
 });
 $('backupBack').addEventListener('click', () => act('/api/backup/cancel', {}));
 $('backupCancel').addEventListener('click', () => act('/api/backup/cancel', {}));
-/** One question at a time: a slow answer never piles up more of them. */
+/** One question at a time: a slow answer never piles up more of them. A drawing error must not
+ * stop the polling; the next tick draws again. */
 async function follow() {
-  await pollBackup();
+  try {
+    await pollBackup();
+  } catch {
+    // The next tick draws everything again, even if nothing changed.
+    drawn = '';
+  }
   setTimeout(follow, 1000);
 }
 

@@ -36,12 +36,14 @@
     <div id="result" hidden>
       <p id="resultState" role="status" aria-live="polite" tabindex="-1"></p>
       <p id="resultFolder"></p>
+      <p id="resultElapsed"></p>
       <ul id="resultCopied" aria-label="Copiados / Copied"></ul>
       <ul id="resultMissing" aria-label="Sin copia / No copy"></ul>
       <p id="resultDetail"></p>
     </div>
     <fieldset id="drives" hidden>
       <legend data-text="driveLegend"></legend>
+      <p id="drivesUnknown" role="note" hidden></p>
       <div id="driveList"></div>
     </fieldset>
     <button type="button" id="backupOpen" data-text="backupOpen" hidden></button>
@@ -61,8 +63,9 @@
       </div>
     </div>
     <div id="run" hidden>
-      <p id="runStatus" role="status" aria-live="polite"></p>
+      <p id="runStatus" role="status" aria-live="polite" tabindex="-1"></p>
       <p id="runBytes"></p>
+      <p id="runElapsed"></p>
       <p id="closeWarning" role="alert" data-text="closeWarning" hidden></p>
       <ul id="runCopied" aria-label="Copiados / Copied"></ul>
       <div class="row">

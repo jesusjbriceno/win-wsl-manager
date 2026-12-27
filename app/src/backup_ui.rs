@@ -12,8 +12,8 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::backup::{self, BackupEvent, BackupOutcome, BackupPlan, BackupProblem, BackupState};
@@ -29,6 +29,15 @@ pub struct Drive {
     pub free: u64,
 }
 
+/// How a run ended, for the window's notification (V9b). It carries no distro name, path or
+/// WSL message (V9c): only the kind, plus the page's language told separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    Done,
+    Failed,
+    Cancelled,
+}
+
 /// What the window's platform brings to the logic. Everything else is in this module.
 pub struct Glue {
     /// Reads the fixed drives of the computer and their free space now.
@@ -38,9 +47,19 @@ pub struct Glue {
     /// Maps a Windows-style folder (like `D:\folder`) to the real path it names. On Windows
     /// this is the identity; tests remap it to a private folder.
     pub path_for: Box<dyn Fn(&str) -> PathBuf + Send + Sync>,
+    /// The monotonic clock, so tests can advance the time (the drive reading waits between
+    /// attempts). On Windows this is `Instant::now`. Shared because the run thread reads the
+    /// final elapsed seconds with it (V9a).
+    pub now: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// Keeps Windows awake while a run is on (V4): called with `true` when it starts and with
     /// `false` when it ends, whatever the end. Shared because the run thread owns a clone.
     pub keep_awake: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Called exactly once when a run ends, however it ends (done, failed, cancelled, refused
+    /// by the engine at start, panic), with the kind and the page's language ("es" or "en",
+    /// V9b). It is called after the state shows the result and never while the state lock is
+    /// held; a panic in it must not change the result. Previews and refusals before a run
+    /// never call it (V9c). Shared because the run thread owns a clone.
+    pub notify: Arc<dyn Fn(RunEnd, &str) + Send + Sync>,
 }
 
 /// One request of the page, as the window's protocol handler sees it.
@@ -103,6 +122,10 @@ pub fn program_inside_wsl(exe: &str) -> bool {
     text.contains("wsl.localhost/") || text.contains("wsl$/")
 }
 
+/// An incomplete reading of the distro drives is tried again after this long, not on every
+/// one-second poll (L40 R4-002).
+const DRIVE_RETRY: Duration = Duration::from_secs(30);
+
 /// What the run or the preview is doing right now.
 enum Phase {
     /// Nothing started, or the last run is over and a new preview may be asked for.
@@ -113,8 +136,9 @@ enum Phase {
     Ready { plan: Box<BackupPlan>, folder: String },
     /// A run is on its own thread, one at a time (V4).
     Running(RunState),
-    /// The run ended; the page shows what was copied and what is missing (V7).
-    Finished { outcome: Box<BackupOutcome>, folder: String },
+    /// The run ended; the page shows what was copied and what is missing (V7), plus the whole
+    /// seconds the run took (V9a).
+    Finished { outcome: Box<BackupOutcome>, folder: String, elapsed: u64 },
     /// The preview was refused; the page shows why and offers the drives again.
     PreviewError { code: String, detail: String },
 }
@@ -134,17 +158,31 @@ struct RunState {
     cancel: Arc<Cancel>,
     /// Set when the user asked to close the window during the run (V5).
     close_requested: bool,
+    /// When the run started, from the injected clock; the whole seconds since then travel in
+    /// the state (V9a).
+    started: Instant,
 }
 
 /// The whole backup state of the process, shared by the page's requests and the run thread.
 struct Shared {
     phase: Phase,
+    /// Cancel was asked while the preview was being computed: whatever arrives is discarded.
+    cancel_pending: bool,
 }
 
 /// The state is replaced whole, so a thread that panicked while holding it left it valid; a
 /// poisoned lock must not take the window down with it.
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What is known about the drives that hold distros (V2). A complete reading is trusted from
+/// then on; an incomplete one — a distro whose drive could not be read — is used but never
+/// trusted, and is tried again after [`DRIVE_RETRY`], not on every one-second poll (L40 R4-002).
+struct DriveKnowledge {
+    drives: Vec<String>,
+    complete: bool,
+    last_attempt: Option<Instant>,
 }
 
 /// The backup part of the application.
@@ -155,11 +193,18 @@ pub struct App {
     inside_wsl: bool,
     token: String,
     shared: Arc<Mutex<Shared>>,
-    /// The drives that hold distros, computed once (they decide the ordering, V2).
-    distro_drives: OnceLock<Vec<String>>,
+    /// The drives that hold distros, as far as they have been readable so far.
+    distro_drives: Mutex<DriveKnowledge>,
 }
 
 impl App {
+    /// Records one event of the run into the live progress; the run thread's observer answers
+    /// through this same code.
+    pub fn observe(&self, event: &BackupEvent) {
+        let mut state = lock(&self.shared);
+        record_event(&mut state, event);
+    }
+
     /// Builds the application over the real host and the window's glue.
     pub fn new(host: Arc<dyn Host + Send + Sync>, glue: Glue) -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
@@ -176,8 +221,8 @@ impl App {
             glue,
             inside_wsl,
             token: token_of(),
-            shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle })),
-            distro_drives: OnceLock::new(),
+            shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle, cancel_pending: false })),
+            distro_drives: Mutex::new(DriveKnowledge { drives: Vec::new(), complete: false, last_attempt: None }),
         }
     }
 
@@ -261,21 +306,24 @@ impl App {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::plan(&*host, &real)));
-            let mut state = lock(&shared);
-            // Whatever this thread decides, the window may close again.
-            match result {
-                Ok(Ok(plan)) => state.phase = Phase::Ready { plan: Box::new(plan), folder: display },
-                Ok(Err(error)) => {
-                    state.phase = Phase::PreviewError { code: error.code.to_string(), detail: error.detail }
-                }
+            // The next phase is decided whole, then a cancel asked during the planning replaces
+            // it: the preview is discarded, whatever it found (L40 R3-001).
+            let next = match result {
+                Ok(Ok(plan)) => Phase::Ready { plan: Box::new(plan), folder: display },
+                Ok(Err(error)) => Phase::PreviewError { code: error.code.to_string(), detail: error.detail },
                 // A panic in the planning thread must not leave the page waiting forever.
-                Err(_) => {
-                    state.phase = Phase::PreviewError {
-                        code: "internal-error".to_string(),
-                        detail: "the backup stopped unexpectedly".to_string(),
-                    }
-                }
-            }
+                Err(_) => Phase::PreviewError {
+                    code: "internal-error".to_string(),
+                    detail: "the backup stopped unexpectedly".to_string(),
+                },
+            };
+            let mut state = lock(&shared);
+            state.phase = if state.cancel_pending {
+                state.cancel_pending = false;
+                Phase::Idle
+            } else {
+                next
+            };
         });
         ok_json()
     }
@@ -299,6 +347,8 @@ impl App {
         }
         let real_folder = (self.glue.path_for)(&folder);
         let cancel = Arc::new(Cancel::default());
+        let started = (self.glue.now)();
+        let lang = language_of(body);
         state.phase = Phase::Running(RunState {
             folder: folder.clone(),
             real_folder,
@@ -309,41 +359,38 @@ impl App {
             sizes: plan.distros.iter().map(|distro| (distro.name.clone(), distro.size)).collect(),
             cancel: cancel.clone(),
             close_requested: false,
+            started,
         });
         drop(state);
         let host = self.host.clone();
         let shared = self.shared.clone();
         let keep_awake = self.glue.keep_awake.clone();
+        let notify = self.glue.notify.clone();
+        let now = self.glue.now.clone();
         std::thread::spawn(move || {
             keep_awake(true);
             let host = &*host;
             let mut observe = |event: &BackupEvent| {
                 let mut state = lock(&shared);
-                if let Phase::Running(run) = &mut state.phase {
-                    match event {
-                        BackupEvent::Started(name) => {
-                            run.current = Some(name.clone());
-                            run.stage = "exporting";
-                            run.partial = Some(run.real_folder.join(format!("{name}.tar.partial")));
-                        }
-                        BackupEvent::Checking(name) => {
-                            run.current = Some(name.clone());
-                            run.stage = "checking";
-                        }
-                        BackupEvent::Checked(name) => {
-                            run.copied.push(name.clone());
-                            run.stage = "checking";
-                        }
-                    }
-                }
+                record_event(&mut state, event);
             };
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::run(host, &plan, &plan.id, &cancel, &mut observe)));
             keep_awake(false);
+            let end = match &result {
+                Ok(Ok(outcome)) => match outcome.state {
+                    BackupState::Done => RunEnd::Done,
+                    BackupState::Failed => RunEnd::Failed,
+                    BackupState::Cancelled => RunEnd::Cancelled,
+                },
+                // Refused by the engine at start, or panicked: the run did not finish (V9b).
+                Ok(Err(_)) | Err(_) => RunEnd::Failed,
+            };
+            let elapsed = (now)().saturating_duration_since(started).as_secs();
             let mut state = lock(&shared);
             match result {
                 Ok(Ok(outcome)) => {
-                    state.phase = Phase::Finished { outcome: Box::new(outcome), folder }
+                    state.phase = Phase::Finished { outcome: Box::new(outcome), folder, elapsed }
                 }
                 Ok(Err(error)) => {
                     state.phase = Phase::PreviewError { code: error.code.to_string(), detail: error.detail }
@@ -370,20 +417,28 @@ impl App {
                             cleanup_failed: partial.into_iter().collect(),
                         }),
                         folder,
+                        elapsed,
                     }
                 }
             }
+            // The lock is dropped before the notification: the callback may take as long as it
+            // likes and must never deadlock the page's polls (V9b).
+            drop(state);
+            // A panic in the callback must not change the result, which the state already
+            // shows (V9b).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(end, lang)));
         });
         ok_json()
     }
 
-    /// Cancels the running backup (V4), whose export the engine kills (B8), or discards the
-    /// preview on screen.
+    /// Cancels the running backup (V4), whose export the engine kills (B8), discards the
+    /// preview on screen, or marks the planning so its result is discarded when it arrives.
     fn post_cancel(&self) -> Reply {
         let mut shared = lock(&self.shared);
         match &shared.phase {
             Phase::Running(state) => state.cancel.cancel(),
             Phase::Ready { .. } => shared.phase = Phase::Idle,
+            Phase::Planning => shared.cancel_pending = true,
             _ => {}
         }
         ok_json()
@@ -408,26 +463,48 @@ impl App {
         drives
     }
 
-    /// The drives that hold distros, read once from the host; unknown stays unknown.
-    fn distro_drives(&self) -> Vec<String> {
-        if let Some(drives) = self.distro_drives.get() {
-            return drives.clone();
+    /// The drives that hold distros, read from the host: a complete reading is trusted from
+    /// then on; an incomplete one is used, flagged as unknown, and tried again after the wait.
+    fn distro_knowledge(&self) -> (Vec<String>, bool) {
+        let mut known = self.distro_drives.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if known.complete {
+            return (known.drives.clone(), true);
         }
-        // The page needs an answer whatever happens here; only a good reading is kept.
+        let now = (self.glue.now)();
+        if let Some(at) = known.last_attempt {
+            if now.saturating_duration_since(at) < DRIVE_RETRY {
+                return (known.drives.clone(), false);
+            }
+        }
+        known.last_attempt = Some(now);
+        // The page needs an answer whatever happens here; only a complete reading is kept as
+        // the truth, and a partial one only adds what it did learn.
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let distros = self.host.registered().ok()?;
-            Some(distros.iter().filter_map(|entry| self.host.distro_drive(&entry.guid)).collect::<Vec<_>>())
+            let drives: Vec<Option<String>> = distros.iter().map(|entry| self.host.distro_drive(&entry.guid)).collect();
+            Some((drives.iter().flatten().cloned().collect::<Vec<_>>(), drives.iter().all(|drive| drive.is_some())))
         }));
         match read {
-            Ok(Some(drives)) => self.distro_drives.get_or_init(|| drives).clone(),
-            _ => Vec::new(),
+            Ok(Some((drives, true))) => {
+                known.drives = drives;
+                known.complete = true;
+            }
+            Ok(Some((drives, false))) => {
+                for drive in drives {
+                    if !known.drives.contains(&drive) {
+                        known.drives.push(drive);
+                    }
+                }
+            }
+            _ => {}
         }
+        (known.drives.clone(), known.complete)
     }
 
     fn state_reply(&self) -> Reply {
         // Everything slow or re-entrant is gathered before the lock: the drive order may need
         // the host, and the lock must never be taken twice.
-        let distro_drives = self.distro_drives();
+        let (distro_drives, drives_known) = self.distro_knowledge();
         let order = self.drive_list(&distro_drives);
         let close_requested = self.close_requested();
         let mut out = String::from("{\"token\":");
@@ -436,17 +513,17 @@ impl App {
         match &shared.phase {
             Phase::Idle => {
                 let _ = write!(out, ",\"phase\":\"idle\"");
-                self.write_common(&mut out, &order, &distro_drives, close_requested);
+                self.write_common(&mut out, &order, &distro_drives, drives_known, close_requested);
                 out.push_str(",\"preview\":null,\"progress\":null,\"result\":null,\"error\":null}");
             }
             Phase::Planning => {
                 let _ = write!(out, ",\"phase\":\"planning\"");
-                self.write_common(&mut out, &order, &distro_drives, close_requested);
+                self.write_common(&mut out, &order, &distro_drives, drives_known, close_requested);
                 out.push_str(",\"preview\":null,\"progress\":null,\"result\":null,\"error\":null}");
             }
             Phase::PreviewError { code, detail } => {
                 let _ = write!(out, ",\"phase\":\"error\"");
-                self.write_common(&mut out, &order, &distro_drives, close_requested);
+                self.write_common(&mut out, &order, &distro_drives, drives_known, close_requested);
                 out.push_str(",\"preview\":null,\"progress\":null,\"result\":null,\"error\":{\"code\":");
                 write_json_string(&mut out, code);
                 out.push_str(",\"detail\":");
@@ -455,7 +532,7 @@ impl App {
             }
             Phase::Ready { plan, folder } => {
                 let _ = write!(out, ",\"phase\":\"ready\"");
-                self.write_common(&mut out, &order, &distro_drives, close_requested);
+                self.write_common(&mut out, &order, &distro_drives, drives_known, close_requested);
                 out.push_str(",\"preview\":{\"backupId\":");
                 write_json_string(&mut out, &plan.id);
                 out.push_str(",\"folder\":");
@@ -473,7 +550,10 @@ impl App {
             }
             Phase::Running(run) => {
                 let _ = write!(out, ",\"phase\":\"running\"");
-                self.write_common(&mut out, &order, &distro_drives, close_requested);
+                self.write_common(&mut out, &order, &distro_drives, drives_known, close_requested);
+                // The whole seconds since the run started, from the injected clock (V9a).
+                let elapsed = (self.glue.now)().saturating_duration_since(run.started).as_secs();
+                let _ = write!(out, ",\"elapsed\":{elapsed}");
                 out.push_str(",\"preview\":null,\"progress\":{\"current\":");
                 match &run.current {
                     Some(current) => write_json_string(&mut out, current),
@@ -495,9 +575,10 @@ impl App {
                 write_json_string(&mut out, &run.folder);
                 out.push_str("},\"result\":null,\"error\":null}");
             }
-            Phase::Finished { outcome, folder } => {
+            Phase::Finished { outcome, folder, elapsed } => {
                 let _ = write!(out, ",\"phase\":\"finished\"");
-                self.write_common(&mut out, &order, &distro_drives, close_requested);
+                self.write_common(&mut out, &order, &distro_drives, drives_known, close_requested);
+                let _ = write!(out, ",\"elapsed\":{elapsed}");
                 out.push_str(",\"preview\":null,\"progress\":null,\"result\":{\"state\":");
                 write_json_string(&mut out, outcome.state.label());
                 out.push_str(",\"folder\":");
@@ -542,10 +623,12 @@ impl App {
         json_reply(200, &out)
     }
 
-    /// The fields every state carries: the drives (V2) and the refusal of a program inside a
-    /// distro (V6). Everything is gathered before the lock.
-    fn write_common(&self, out: &mut String, order: &[Drive], distro_drives: &[String], close_requested: bool) {
+    /// The fields every state carries: the drives (V2) and whether their reading is complete;
+    /// an incomplete reading is reported so the page never presents a drive as safe (V2, L40).
+    fn write_common(&self, out: &mut String, order: &[Drive], distro_drives: &[String], drives_known: bool, close_requested: bool) {
         let _ = write!(out, ",\"closeRequested\":{close_requested}");
+        out.push_str(",\"drivesKnown\":");
+        out.push_str(if drives_known { "true" } else { "false" });
         out.push_str(",\"blocked\":");
         if self.inside_wsl {
             out.push_str("{\"code\":\"program-inside-wsl\"}");
@@ -571,6 +654,37 @@ impl App {
 
 fn fs_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.len())
+}
+
+/// The page's language, told once with the start request: only "es" is Spanish, anything else
+/// is English (V9b). Read here, once: changing the language later in the page may be ignored.
+fn language_of(body: &str) -> &'static str {
+    if json_string(body, "lang").as_deref() == Some("es") { "es" } else { "en" }
+}
+
+/// The effect of one backup event on the live progress.
+fn record_event(shared: &mut Shared, event: &BackupEvent) {
+    let Phase::Running(run) = &mut shared.phase else { return };
+    match event {
+        BackupEvent::Started(name) => {
+            run.current = Some(name.clone());
+            run.stage = "exporting";
+            run.partial = Some(run.real_folder.join(format!("{name}.tar.partial")));
+        }
+        BackupEvent::Checking(name) => {
+            run.current = Some(name.clone());
+            run.stage = "checking";
+        }
+        BackupEvent::Checked(name) => {
+            if !run.copied.contains(name) {
+                run.copied.push(name.clone());
+            }
+            // Between two copies nothing is being written: the current name and the partial
+            // are cleared, so the page never shows a "0 B" (L40 R3-003).
+            run.current = None;
+            run.partial = None;
+        }
+    }
 }
 
 fn ok_json() -> Reply {

@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use win_wsl_manager::backup_ui::{program_inside_wsl, App, Drive, Glue, Request, BACKUP_CODES};
+use win_wsl_manager::backup_ui::{program_inside_wsl, App, Drive, Glue, Request, RunEnd, BACKUP_CODES};
 use win_wsl_manager_engine::apply::Cancel;
+use win_wsl_manager_engine::backup::BackupEvent;
 use win_wsl_manager_engine::host::{Host, Registered};
 use win_wsl_manager_engine::{CommandOutput, SystemProbe};
 
@@ -33,6 +34,8 @@ enum Export {
     Says(i32, &'static str),
     /// Writes a stub and panics.
     Panic,
+    /// Panics without writing anything, so no partial file is left behind.
+    PanicQuiet,
     /// Writes the first 1234 bytes, signals, waits for the release, writes the rest.
     Slow(Vec<u8>),
 }
@@ -45,10 +48,14 @@ struct Inner {
     behaviors: BTreeMap<String, Vec<Export>>,
     log: Vec<String>,
     gate: Option<Arc<(AtomicBool, AtomicBool)>>,
+    /// Blocks every disk size measure until released, like a slow planning.
+    size_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
     /// Fails this many registry reads before answering.
     registry_failures: u32,
     /// Panics on every registry read.
     registry_panics: bool,
+    /// How many times the registry was read.
+    registry_calls: u64,
 }
 
 #[derive(Default)]
@@ -64,8 +71,10 @@ impl Default for Inner {
             behaviors: BTreeMap::new(),
             log: Vec::new(),
             gate: None,
+            size_gate: None,
             registry_failures: 0,
             registry_panics: false,
+            registry_calls: 0,
         }
     }
 }
@@ -95,6 +104,10 @@ impl Fake {
         self.0.lock().unwrap().gate = Some(gate);
     }
 
+    fn size_gate(&self, gate: Arc<(AtomicBool, AtomicBool)>) {
+        self.0.lock().unwrap().size_gate = Some(gate);
+    }
+
     fn exports(&self) -> Vec<String> {
         self.0.lock().unwrap().log.clone()
     }
@@ -121,6 +134,7 @@ impl SystemProbe for Fake {
 impl Host for Fake {
     fn registered(&self) -> Result<Vec<Registered>, String> {
         let mut inner = self.0.lock().unwrap();
+        inner.registry_calls += 1;
         if inner.registry_panics {
             drop(inner);
             panic!("registry");
@@ -145,6 +159,17 @@ impl Host for Fake {
         Err("refused".into())
     }
     fn disk_size(&self, guid: &str) -> Result<u64, String> {
+        let gate = self.0.lock().unwrap().size_gate.clone();
+        if let Some(gate) = gate {
+            gate.0.store(true, Ordering::SeqCst);
+            let start = Instant::now();
+            while !gate.1.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         self.0.lock().unwrap().sizes.get(guid).copied().ok_or_else(|| "unknown disk".to_string())
     }
     fn free_space(&self, _: &Path) -> Result<u64, String> {
@@ -181,6 +206,7 @@ impl Host for Fake {
                 fs::write(target, b"tar-partial").unwrap();
                 panic!("export");
             }
+            Export::PanicQuiet => panic!("export"),
             Export::Slow(bytes) => {
                 let gate = self.0.lock().unwrap().gate.clone().expect("a gate is set");
                 fs::write(target, &bytes[..1234]).unwrap();
@@ -212,15 +238,31 @@ impl Drop for Temp {
 }
 
 /// A fresh App over a fake host: the folder lands in a private temp directory, the clock is
-/// injected and the keep-awake calls are recorded.
+/// injected, and the keep-awake calls and the run-end notifications are recorded.
 struct Fixture {
     #[allow(dead_code)]
     _temp: Temp,
-    app: App,
+    app: Arc<App>,
     fake: Arc<Fake>,
     awake: Arc<Mutex<Vec<bool>>>,
+    /// One entry per run end: `"Kind lang phase-at-call-time"`.
+    notify: Arc<Mutex<Vec<String>>>,
     #[allow(dead_code)]
     base: PathBuf,
+}
+
+/// The notification the tests record by default: it asks the state the moment it is called,
+/// so the phase at call time proves the notification came after the result was shown (V9b).
+fn recording_notify(app_slot: &Arc<Mutex<Option<Arc<App>>>>, log: &Arc<Mutex<Vec<String>>>) -> Arc<dyn Fn(RunEnd, &str) + Send + Sync> {
+    let app_slot = app_slot.clone();
+    let log = log.clone();
+    Arc::new(move |end, lang| {
+        let phase = match &*app_slot.lock().unwrap() {
+            Some(app) => field(&get(app).1, "phase").unwrap_or_default(),
+            None => "-".to_string(),
+        };
+        log.lock().unwrap().push(format!("{end:?} {lang} {phase}"));
+    })
 }
 
 fn fixture(name: &str) -> Fixture {
@@ -230,12 +272,15 @@ fn fixture(name: &str) -> Fixture {
     let temp = Temp(base.clone());
     let fake = Arc::new(Fake::default());
     let awake = Arc::new(Mutex::new(Vec::new()));
-    let glue = glue(&base, awake.clone());
-    let app = App::at(fake.clone(), glue, PathBuf::from(r"C:\WinWslManager\wwm.exe"));
-    Fixture { _temp: temp, app, fake, awake, base }
+    let notify = Arc::new(Mutex::new(Vec::new()));
+    let app_slot: Arc<Mutex<Option<Arc<App>>>> = Arc::new(Mutex::new(None));
+    let glue = glue(&base, awake.clone(), recording_notify(&app_slot, &notify));
+    let app = Arc::new(App::at(fake.clone(), glue, PathBuf::from(r"C:\WinWslManager\wwm.exe")));
+    *app_slot.lock().unwrap() = Some(app.clone());
+    Fixture { _temp: temp, app, fake, awake, notify, base }
 }
 
-fn glue(base: &Path, awake: Arc<Mutex<Vec<bool>>>) -> Glue {
+fn glue(base: &Path, awake: Arc<Mutex<Vec<bool>>>, notify: Arc<dyn Fn(RunEnd, &str) + Send + Sync>) -> Glue {
     let base = base.to_path_buf();
     Glue {
         drives: Box::new(|| {
@@ -246,6 +291,7 @@ fn glue(base: &Path, awake: Arc<Mutex<Vec<bool>>>) -> Glue {
             ]
         }),
         stamp: Box::new(|| STAMP.to_string()),
+        now: Arc::new(std::time::Instant::now),
         // A real drive root always exists; the fake one is created on demand.
         path_for: Box::new(move |display| {
             let path = base.join(display.replace('\\', "/"));
@@ -255,7 +301,17 @@ fn glue(base: &Path, awake: Arc<Mutex<Vec<bool>>>) -> Glue {
             path
         }),
         keep_awake: Arc::new(move |on| awake.lock().unwrap().push(on)),
+        notify,
     }
+}
+
+/// A glue whose clock the test advances, so a wait can be tested without really waiting.
+fn timed_glue(base: &Path, awake: &Arc<Mutex<Vec<bool>>>, millis: &Arc<Mutex<u64>>, notify: Arc<dyn Fn(RunEnd, &str) + Send + Sync>) -> Glue {
+    let mut glue = glue(base, awake.clone(), notify);
+    let started = Instant::now();
+    let millis = millis.clone();
+    glue.now = Arc::new(move || started + Duration::from_millis(*millis.lock().unwrap()));
+    glue
 }
 
 fn get(app: &App) -> (u16, String) {
@@ -350,9 +406,9 @@ fn drives_are_offered_in_order_and_the_folder_gets_the_local_time() {
 fn free_space_is_read_again_for_every_state() {
     let mut f = fixture("v2-fresh");
     let calls = std::sync::atomic::AtomicU64::new(0);
-    let mut glue = glue(&f.base, f.awake.clone());
+    let mut glue = glue(&f.base, f.awake.clone(), Arc::new(|_, _| ()));
     glue.drives = Box::new(move || vec![Drive { letter: "D:".into(), free: calls.fetch_add(1, Ordering::SeqCst) }]);
-    f.app = App::at(f.fake.clone(), glue, PathBuf::from(r"C:\x.exe"));
+    f.app = Arc::new(App::at(f.fake.clone(), glue, PathBuf::from(r"C:\x.exe")));
     assert!(get(&f.app).1.contains("\"free\":0,"));
     assert!(get(&f.app).1.contains("\"free\":1,"));
 }
@@ -434,6 +490,51 @@ fn a_panic_during_a_run_ends_as_a_failure_that_names_the_leftovers() {
     assert_eq!(*f.awake.lock().unwrap(), vec![true, false]);
 }
 
+/// A panic names a leftover partial only while the file is still there (L41): a partial that
+/// was never written is not reported as one the run could not remove.
+#[test]
+fn a_panic_names_a_partial_only_while_the_file_is_still_there() {
+    let f = fixture("v4-panic-quiet");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a"))).behavior(BETA, Export::PanicQuiet);
+    let id = preview(&f);
+    start(&f, &id);
+    let json = poll(&f.app, "running", &["finished"], 5);
+    assert!(json.contains("\"state\":\"failed\""), "{json}");
+    assert!(json.contains("\"copied\":[\"Alpha\"],\"missing\":[\"Beta\"]"), "{json}");
+    assert!(json.contains("\"cleanupFailed\":[]"), "no file, nothing to name: {json}");
+}
+
+/// Between two distros nothing is being written, so the progress must not show a "0 B": the
+/// checked copy clears the current name and the partial until the next one starts (L40 R3-003).
+#[test]
+fn between_two_distros_nothing_is_reported_as_written() {
+    let f = fixture("v4-between");
+    f.fake.two_distros();
+    let bytes = tar_of("etc/b");
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a")));
+    f.fake.behavior(BETA, Export::Slow(bytes));
+    let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    f.fake.gate(gate.clone());
+    let id = preview(&f);
+    start(&f, &id);
+    let start = Instant::now();
+    while !gate.0.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the second export never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // What the observer will do when the second copy is checked: clear the current one.
+    f.app.observe(&BackupEvent::Checked(BETA.to_string()));
+    let (_, json) = get(&f.app);
+    assert_eq!(field(&json, "current").as_deref(), Some("null"), "no name between distros: {json}");
+    assert!(json.contains("\"bytes\":0"), "no bytes between distros: {json}");
+    assert!(json.contains(&format!("\"copied\":[\"{ALPHA}\",\"{BETA}\"]")), "{json}");
+    gate.1.store(true, Ordering::SeqCst);
+    let json = poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(field(&json, "state").as_deref(), Some("done"), "{json}");
+    assert!(json.contains(&format!("\"copied\":[\"{ALPHA}\",\"{BETA}\"]")), "no duplicate: {json}");
+}
+
 /// Only a plain `true`, given once, is a consent.
 #[test]
 fn an_ambiguous_confirmation_is_not_a_consent() {
@@ -459,20 +560,73 @@ fn only_an_offered_drive_can_be_chosen() {
     assert_eq!(field(&get(&f.app).1, "phase").as_deref(), Some("idle"));
 }
 
-/// A registry that fails once is asked again, and one that panics still gets the page an answer.
+/// A registry that fails once is asked again — after the wait, not on every poll — and one that
+/// panics still gets the page an answer.
 #[test]
 fn the_drives_of_the_distros_survive_a_failing_registry() {
-    let f = fixture("v2-registry");
+    let mut f = fixture("v2-registry");
+    let millis = Arc::new(Mutex::new(0u64));
     f.fake.two_distros();
     f.fake.0.lock().unwrap().registry_failures = 1;
+    f.app = Arc::new(App::at(f.fake.clone(), timed_glue(&f.base, &f.awake, &millis, Arc::new(|_, _| ())), PathBuf::from(r"C:\x.exe")));
     assert!(!get(&f.app).1.contains("\"holdsDistros\":true"));
+    *millis.lock().unwrap() = 31_000;
     assert!(get(&f.app).1.contains("\"holdsDistros\":true"));
     let f = fixture("v2-registry-panic");
     f.fake.0.lock().unwrap().registry_panics = true;
     assert_eq!(get(&f.app).0, 200);
 }
 
+/// A reading where some distro's drive is unknown is used but never trusted as complete: the
+/// state says the drives are unknown, and the reading is tried again after the wait, not on
+/// every one-second poll (L40 R4-002, L41).
+#[test]
+fn an_incomplete_drive_reading_is_not_trusted_and_is_retried_after_the_wait() {
+    let mut f = fixture("v2-incomplete");
+    let millis = Arc::new(Mutex::new(0u64));
+    f.fake.two_distros();
+    f.fake.0.lock().unwrap().registry_failures = 1;
+    f.app = Arc::new(App::at(f.fake.clone(), timed_glue(&f.base, &f.awake, &millis, Arc::new(|_, _| ())), PathBuf::from(r"C:\x.exe")));
+    let calls = || f.fake.0.lock().unwrap().registry_calls;
+
+    // The first reading fails: the drives are not known, yet one is still preselected.
+    let json = get(&f.app).1;
+    assert!(json.contains("\"drivesKnown\":false"), "the state carries the fact: {json}");
+    assert!(json.contains("\"recommended\":true"), "one drive is still preselected: {json}");
+
+    // Polling on does not ask again within the wait.
+    for _ in 0..3 {
+        get(&f.app);
+    }
+    assert_eq!(calls(), 1, "no new reading within half a minute");
+
+    // After the wait the reading is tried again and completes.
+    f.fake.0.lock().unwrap().registry_failures = 0;
+    *millis.lock().unwrap() = 31_000;
+    let json = get(&f.app).1;
+    assert!(json.contains("\"drivesKnown\":true"), "{json}");
+    assert!(json.contains("\"holdsDistros\":true"), "{json}");
+    assert_eq!(calls(), 2);
+
+    // A complete reading is cached: no more reads.
+    *millis.lock().unwrap() = 90_000;
+    get(&f.app);
+    assert_eq!(calls(), 2);
+}
+
+/// One distro whose drive is unknown keeps the drives unknown, while what was read is still
+/// used to mark the drive that holds the distros.
+#[test]
+fn a_distro_with_an_unknown_drive_keeps_the_drives_unknown() {
+    let f = fixture("v2-partial-drives");
+    f.fake.with_distro(GUID_A, ALPHA, 1000, Some("C:")).with_distro(GUID_B, BETA, 2000, None);
+    let json = get(&f.app).1;
+    assert!(json.contains("\"drivesKnown\":false"), "{json}");
+    assert!(json.contains("\"holdsDistros\":true"), "what is known is used: {json}");
+}
+
 /// The path may hide the distro behind a link or a mapped drive; the real location decides.
+#[cfg(unix)]
 #[test]
 fn a_program_that_leads_inside_a_distro_is_refused() {
     let f = fixture("v6-link");
@@ -480,7 +634,7 @@ fn a_program_that_leads_inside_a_distro_is_refused() {
     fs::create_dir_all(&share).unwrap();
     fs::write(share.join("wwm.exe"), b"").unwrap();
     std::os::unix::fs::symlink(&share, f.base.join("drive")).unwrap();
-    let app = App::at(f.fake.clone(), glue(&f.base, f.awake.clone()), f.base.join("drive/wwm.exe"));
+    let app = Arc::new(App::at(f.fake.clone(), glue(&f.base, f.awake.clone(), Arc::new(|_, _| ())), f.base.join("drive/wwm.exe")));
     assert!(get(&app).1.contains("\"blocked\":{\"code\":\"program-inside-wsl\"}"));
 }
 
@@ -494,6 +648,28 @@ fn cancelling_a_preview_discards_it() {
     assert_eq!(field(&get(&f.app).1, "phase").as_deref(), Some("idle"));
     let body = format!("{{\"backupId\":\"{id}\",\"confirm\":true}}");
     assert!(post(&f.app, "/api/backup/start", &body, Some(&token(&f.app)), None).1.contains("no-preview"));
+    assert!(f.fake.exports().is_empty());
+}
+
+/// A cancel asked while the preview is still being computed discards it when it arrives:
+/// the state goes back to idle, never to a ready preview nobody asked for (L40 R3-001).
+#[test]
+fn cancelling_during_planning_discards_the_preview() {
+    let f = fixture("v3-cancel-planning");
+    f.fake.two_distros();
+    let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    f.fake.size_gate(gate.clone());
+    let (_, body) = post(&f.app, "/api/backup/preview", "{\"drive\":\"D\"}", Some(&token(&f.app)), None);
+    assert_eq!(body, "{\"ok\":true}");
+    let start = Instant::now();
+    while !gate.0.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(10), "planning never measured");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(post(&f.app, "/api/backup/cancel", "{}", Some(&token(&f.app)), None).1, "{\"ok\":true}");
+    gate.1.store(true, Ordering::SeqCst);
+    let json = poll(&f.app, "planning", &["idle"], 5);
+    assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
     assert!(f.fake.exports().is_empty());
 }
 
@@ -671,8 +847,8 @@ fn a_program_inside_a_distro_cannot_start_a_backup() {
     let fake = Arc::new(Fake::default());
     fake.two_distros();
     let awake = Arc::new(Mutex::new(Vec::new()));
-    let glue = glue(&base, awake.clone());
-    let app = App::at(fake.clone(), glue, PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\tmp\wwm.exe"));
+    let glue = glue(&base, awake.clone(), Arc::new(|_, _| ()));
+    let app = Arc::new(App::at(fake.clone(), glue, PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\tmp\wwm.exe")));
     let (_, json) = get(&app);
     assert!(json.contains("\"code\":\"program-inside-wsl\""), "{json}");
     let (_, body) = post(&app, "/api/backup/preview", "{\"drive\":\"D\"}", Some(&token(&app)), Some("http://wwm.localhost"));
@@ -806,6 +982,141 @@ fn hostile_texts_arrive_escaped_and_stay_text() {
     );
 }
 
+
+// --- V9: the elapsed time and the end-of-run notification ----------------------
+
+/// The state carries the whole seconds since the run started, from the injected clock, and the
+/// result keeps the final value (V9a).
+#[test]
+fn the_state_carries_the_elapsed_seconds_and_the_result_keeps_the_final_value() {
+    let mut f = fixture("v9a-elapsed");
+    let millis = Arc::new(Mutex::new(0u64));
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Slow(tar_of("etc/a")));
+    f.fake.behavior(BETA, Export::Tar(tar_of("etc/b")));
+    f.app = Arc::new(App::at(f.fake.clone(), timed_glue(&f.base, &f.awake, &millis, Arc::new(|_, _| ())), PathBuf::from(r"C:\x.exe")));
+    let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    f.fake.gate(gate.clone());
+    let id = preview(&f);
+    start(&f, &id);
+    poll(&f.app, "start", &["running"], 5);
+    *millis.lock().unwrap() = 725_000;
+    let (_, json) = get(&f.app);
+    assert_eq!(field(&json, "elapsed").as_deref(), Some("725"), "whole seconds from the injected clock: {json}");
+    *millis.lock().unwrap() = 900_000;
+    gate.1.store(true, Ordering::SeqCst);
+    let json = poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(field(&json, "elapsed").as_deref(), Some("900"), "the result keeps the final value: {json}");
+}
+
+/// A run that ends well notifies once, with the kind and the language the page told in the
+/// start request, and only after the state shows the result (V9b).
+#[test]
+fn a_run_that_ends_done_notifies_once_in_the_page_language_after_the_result() {
+    let f = fixture("v9b-done");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a")));
+    f.fake.behavior(BETA, Export::Tar(tar_of("etc/b")));
+    let id = preview(&f);
+    let (_, body) = post(&f.app, "/api/backup/start", &format!("{{\"backupId\":\"{id}\",\"confirm\":true,\"lang\":\"es\"}}"), Some(&token(&f.app)), None);
+    assert!(body.contains("\"ok\":true"), "{body}");
+    poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(*f.notify.lock().unwrap(), vec!["Done es finished".to_string()], "once, after the result, in Spanish");
+}
+
+/// A failed run (no language given: English) and one the engine refuses at start both notify
+/// failed, exactly once (V9b). Previews and refusals before the run notify nothing (V9c).
+#[test]
+fn a_failed_run_and_an_engine_refusal_notify_failed_once() {
+    let f = fixture("v9b-failed");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Says(1, "no space"));
+    let id = preview(&f);
+    start(&f, &id);
+    let json = poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(field(&json, "state").as_deref(), Some("failed"), "{json}");
+    assert_eq!(*f.notify.lock().unwrap(), vec!["Failed en finished".to_string()], "no language in the request: English");
+
+    // The engine refuses at start: the registry changed since the consent.
+    let f = fixture("v9b-refused");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a")));
+    f.fake.behavior(BETA, Export::Tar(tar_of("etc/b")));
+    let id = preview(&f);
+    f.fake.0.lock().unwrap().registry_failures = 1;
+    start(&f, &id);
+    let json = poll(&f.app, "running", &["error"], 10);
+    assert_eq!(field(&json, "phase").as_deref(), Some("error"), "{json}");
+    assert_eq!(*f.notify.lock().unwrap(), vec!["Failed en error".to_string()], "the engine's refusal is a run end");
+}
+
+/// A cancelled run and a panic notify once each, with their kind (V9b).
+#[test]
+fn a_cancelled_run_and_a_panic_notify_once() {
+    let f = fixture("v9b-cancel");
+    f.fake.two_distros();
+    let bytes = tar_of("etc/a");
+    f.fake.behavior(ALPHA, Export::Slow(bytes));
+    let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    f.fake.gate(gate.clone());
+    let id = preview(&f);
+    start(&f, &id);
+    while !gate.0.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    post(&f.app, "/api/backup/cancel", "{}", Some(&token(&f.app)), None);
+    gate.1.store(true, Ordering::SeqCst);
+    let json = poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(field(&json, "state").as_deref(), Some("cancelled"), "{json}");
+    assert_eq!(*f.notify.lock().unwrap(), vec!["Cancelled en finished".to_string()], "{json}");
+
+    let f = fixture("v9b-panic");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a"))).behavior(BETA, Export::Panic);
+    let id = preview(&f);
+    start(&f, &id);
+    let json = poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(field(&json, "state").as_deref(), Some("failed"), "{json}");
+    assert_eq!(*f.notify.lock().unwrap(), vec!["Failed en finished".to_string()], "{json}");
+}
+
+/// A panic in the notification callback must not change the result: the run still ends as it
+/// ended, and the callback was called (V9b).
+#[test]
+fn a_panic_in_the_notification_does_not_change_the_result() {
+    let mut f = fixture("v9b-notify-panic");
+    f.fake.two_distros();
+    f.fake.behavior(ALPHA, Export::Tar(tar_of("etc/a")));
+    f.fake.behavior(BETA, Export::Tar(tar_of("etc/b")));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notify_calls = calls.clone();
+    let notify = Arc::new(move |_: RunEnd, _: &str| {
+        notify_calls.fetch_add(1, Ordering::SeqCst);
+        panic!("notification");
+    });
+    f.app = Arc::new(App::at(f.fake.clone(), glue(&f.base, f.awake.clone(), notify), PathBuf::from(r"C:\x.exe")));
+    let id = preview(&f);
+    start(&f, &id);
+    let json = poll(&f.app, "running", &["finished"], 10);
+    assert_eq!(field(&json, "state").as_deref(), Some("done"), "the result survives the panicking callback: {json}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the callback was called exactly once");
+}
+
+/// Previews and refusals never notify: no notification is queued when nothing started (V9c).
+#[test]
+fn previews_and_refusals_never_notify() {
+    let f = fixture("v9c-preview");
+    f.fake.two_distros();
+    let id = preview(&f);
+    assert!(f.notify.lock().unwrap().is_empty(), "a preview is not a run end");
+    let (_, body) = post(&f.app, "/api/backup/start", &format!("{{\"backupId\":\"{id}\",\"confirm\":false}}"), Some(&token(&f.app)), None);
+    assert_eq!(field(&body, "code").as_deref(), Some("confirm-missing"), "{body}");
+    assert!(f.notify.lock().unwrap().is_empty(), "a refused start is not a run end");
+    post(&f.app, "/api/backup/preview", "{\"drive\":\"Z\"}", Some(&token(&f.app)), None);
+    post(&f.app, "/api/backup/cancel", "{}", Some(&token(&f.app)), None);
+    assert_eq!(field(&get(&f.app).1, "phase").as_deref(), Some("idle"));
+    assert!(f.notify.lock().unwrap().is_empty(), "refusals and going back are not run ends");
+}
 
 fn token(app: &App) -> String {
     let (_, json) = get(app);

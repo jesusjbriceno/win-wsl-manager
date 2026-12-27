@@ -1,18 +1,19 @@
 //! The native window: a WebView2 page served from the executable, with no network port. This
 //! file is only the Windows glue: the thread that draws the window, its close handling (V5),
-//! the keep-awake switch (V4), the fixed drive list (V2) and the local time (V2). The backup's
-//! state machine and routes live in `backup_ui.rs`, tested on any system.
+//! the keep-awake switch (V4), the end-of-run notification with its tray icon and the taskbar
+//! flash (V9b, V9c), the fixed drive list (V2) and the local time (V2). The backup's state
+//! machine and routes live in `backup_ui.rs`, tested on any system.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
-use tao::platform::windows::IconExtWindows;
+use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
-use win_wsl_manager::backup_ui::{App, Drive, Glue, Request};
+use win_wsl_manager::backup_ui::{App, Drive, Glue, Request, RunEnd};
 use win_wsl_manager_engine::host::RealHost;
 use wry::http::Response;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
@@ -35,7 +36,27 @@ extern "system" {
         total_bytes: *mut u64,
         total_free_bytes: *mut u64,
     ) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
     fn SetThreadExecutionState(flags: u32) -> u32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn FlashWindowEx(info: *mut FlashWInfo) -> i32;
+    fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    fn LoadImageW(
+        module: *mut std::ffi::c_void,
+        name: *const u16,
+        kind: u32,
+        width: i32,
+        height: i32,
+        load: u32,
+    ) -> *mut std::ffi::c_void;
 }
 
 #[repr(C)]
@@ -49,6 +70,53 @@ struct SystemTime {
     second: u16,
     milliseconds: u16,
 }
+
+/// `NOTIFYICONDATAW` up to `dwInfoFlags` (the V2 layout): exactly what `NIM_ADD` with
+/// `NIF_ICON | NIF_TIP | NIF_INFO` reads, no fields of later versions.
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    window: *mut std::ffi::c_void,
+    id: u32,
+    flags: u32,
+    callback_message: u32,
+    icon: *mut std::ffi::c_void,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    timeout: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+}
+
+/// `FLASHWINFO`, for the taskbar button.
+#[repr(C)]
+struct FlashWInfo {
+    cb_size: u32,
+    window: *mut std::ffi::c_void,
+    flags: u32,
+    count: u32,
+    timeout: u32,
+}
+
+// The layouts are checked at compile time: a silent mismatch here would corrupt the stack of
+// whoever calls into Windows (x86_64-pc-windows-gnu).
+const _: () = assert!(std::mem::size_of::<NotifyIconDataW>() == 952, "NOTIFYICONDATAW V2 layout");
+const _: () = assert!(std::mem::size_of::<FlashWInfo>() == 32, "FLASHWINFO layout");
+const _: () = assert!(std::mem::size_of::<SystemTime>() == 16, "SYSTEMTIME layout");
+
+const NIM_ADD: u32 = 0x0;
+const NIM_MODIFY: u32 = 0x1;
+const NIM_DELETE: u32 = 0x2;
+const NIF_ICON: u32 = 0x1;
+const NIF_TIP: u32 = 0x4;
+const NIF_INFO: u32 = 0x10;
+const FLASHW_ALL: u32 = 0x3;
+const FLASHW_TIMERNOFG: u32 = 0xC;
+const IMAGE_ICON: u32 = 1;
+const LR_DEFAULTSIZE: u32 = 0x40;
+const LR_SHARED: u32 = 0x8000;
 
 const DRIVE_FIXED: u32 = 3;
 const ES_CONTINUOUS: u32 = 0x8000_0000;
@@ -89,17 +157,122 @@ fn fixed_drives() -> Vec<Drive> {
     drives
 }
 
-/// The glue the backup logic needs from Windows.
-fn glue() -> Glue {
+/// Copies `text` into a fixed wide field, NUL-terminated, cutting the rest.
+fn fill(field: &mut [u16], text: &str) {
+    for (slot, unit) in field.iter_mut().zip(text.encode_utf16().chain([0])) {
+        *slot = unit;
+    }
+}
+
+/// The notification's plain words: only how the run ended, in the page's language (V9b). No
+/// distro names, no paths, no WSL messages travel with them (V9c).
+fn balloon_text(end: RunEnd, lang: &str) -> (&'static str, &'static str) {
+    match (end, lang) {
+        (RunEnd::Done, "es") => ("Copia de seguridad", "La copia de seguridad terminó bien."),
+        (RunEnd::Cancelled, "es") => ("Copia de seguridad", "La copia de seguridad se canceló."),
+        (RunEnd::Failed, "es") => ("Copia de seguridad", "La copia de seguridad no terminó."),
+        (RunEnd::Done, _) => ("Backup", "The backup finished well."),
+        (RunEnd::Cancelled, _) => ("Backup", "The backup was cancelled."),
+        (RunEnd::Failed, _) => ("Backup", "The backup did not finish."),
+    }
+}
+
+/// The embedded icon as a handle for the tray (resource 1 of the executable).
+fn icon_handle() -> *mut std::ffi::c_void {
+    // SAFETY: GetModuleHandleW(null) is this executable; name 1 is MAKEINTRESOURCE(1), the
+    // icon resource compiled in. A shared icon is loaded once and never freed by hand.
+    unsafe { LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
+}
+
+/// Adds the tray icon with the balloon, or updates the one already there: two runs may end
+/// before the user looks at the window again, and there must never be a second icon (V9b).
+fn show_tray(window: isize, end: RunEnd, lang: &str, tray: &Mutex<bool>) {
+    let (title, body) = balloon_text(end, lang);
+    let mut data = NotifyIconDataW {
+        cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+        window: window as *mut std::ffi::c_void,
+        id: 1,
+        flags: NIF_ICON | NIF_TIP | NIF_INFO,
+        callback_message: 0,
+        icon: icon_handle(),
+        tip: [0; 128],
+        state: 0,
+        state_mask: 0,
+        info: [0; 256],
+        timeout: 0,
+        info_title: [0; 64],
+        info_flags: 0,
+    };
+    fill(&mut data.tip, TITLE);
+    fill(&mut data.info, body);
+    fill(&mut data.info_title, title);
+    // Held during the call: the window may be taking the icon away at this very moment.
+    let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `data` is a valid, correctly sized struct for the duration of the call.
+    let ok = unsafe { Shell_NotifyIconW(if *shown { NIM_MODIFY } else { NIM_ADD }, &mut data) } != 0;
+    // Without a tray no icon exists, so a later run can try again.
+    *shown = *shown || ok;
+}
+
+/// Takes the tray icon away: when the window gets the focus or closes (V9b).
+fn remove_tray(window: &Arc<Mutex<Option<isize>>>, tray: &Mutex<bool>) {
+    let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
+    if !std::mem::take(&mut *shown) {
+        return;
+    }
+    if let Some(window) = *window.lock().unwrap() {
+        let mut data = NotifyIconDataW {
+            cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
+            window: window as *mut std::ffi::c_void,
+            id: 1,
+            flags: 0,
+            callback_message: 0,
+            icon: std::ptr::null_mut(),
+            tip: [0; 128],
+            state: 0,
+            state_mask: 0,
+            info: [0; 256],
+            timeout: 0,
+            info_title: [0; 64],
+            info_flags: 0,
+        };
+        // SAFETY: `data` is a valid struct for the duration of the call.
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &mut data) };
+    }
+}
+
+/// The glue the backup logic needs from Windows. The window handle travels to the run thread
+/// as a plain `isize` behind a mutex — the notification and flash APIs take it from any
+/// thread, and the handle is filled once the window exists.
+fn glue(window_handle: Arc<Mutex<Option<isize>>>, tray_shown: Arc<Mutex<bool>>) -> Glue {
     Glue {
         drives: Box::new(fixed_drives),
         stamp: Box::new(local_stamp),
+        now: Arc::new(std::time::Instant::now),
         path_for: Box::new(|display| PathBuf::from(display)),
         keep_awake: Arc::new(|on| {
             // SAFETY: a single flag argument; the previous state is ignored.
             unsafe {
                 SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
             }
+        }),
+        notify: Arc::new(move |end: RunEnd, lang: &str| {
+            let Some(window) = *window_handle.lock().unwrap() else { return };
+            let handle = window as *mut std::ffi::c_void;
+            // SAFETY: `handle` is the live window's; both calls only read it.
+            unsafe {
+                if GetForegroundWindow() != handle {
+                    let mut flash = FlashWInfo {
+                        cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+                        window: handle,
+                        flags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                        count: 0,
+                        timeout: 0,
+                    };
+                    FlashWindowEx(&mut flash);
+                }
+            }
+            show_tray(window, end, lang, &tray_shown);
         }),
     }
 }
@@ -114,11 +287,13 @@ pub fn open() -> Result<(), String> {
         .with_window_icon(Icon::from_resource(ICON, None).ok())
         .build(&events)
         .map_err(|error| text(&error))?;
+    let window_handle = Arc::new(Mutex::new(Some(window.hwnd() as isize)));
+    let tray_shown = Arc::new(Mutex::new(false));
 
     // The folder of the executable may be read-only.
     let data = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("WinWslManager").join("window"));
     let mut context = WebContext::new(data);
-    let app = Arc::new(App::new(Arc::new(RealHost::default()), glue()));
+    let app = Arc::new(App::new(Arc::new(RealHost::default()), glue(window_handle.clone(), tray_shown.clone())));
     let app_for_requests = app.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_asynchronous_custom_protocol("wwm".into(), move |_, request, responder| {
@@ -154,16 +329,29 @@ pub fn open() -> Result<(), String> {
         .map_err(|error| text(&error))?;
 
     let app_for_close = app.clone();
+    let handle_for_loop = window_handle.clone();
+    let tray_for_loop = tray_shown.clone();
     events.run(move |event, _, flow| {
         // Both live as long as the window.
         let _ = (&view, &context);
         *flow = ControlFlow::Wait;
-        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
-            // Signing out or shutting Windows down is not refused, only closing the window.
-            // During a run the window refuses to close and the page says to cancel first (V5).
-            if app_for_close.request_close() {
-                *flow = ControlFlow::Exit;
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                // Signing out or shutting Windows down is not refused, only closing the window.
+                // During a run the window refuses to close and the page says to cancel first (V5).
+                if app_for_close.request_close() {
+                    remove_tray(&handle_for_loop, &tray_for_loop);
+                    *flow = ControlFlow::Exit;
+                }
             }
+            // The tray icon only points back at the window: once it is in front again, the
+            // icon goes away (V9b).
+            Event::WindowEvent { event: WindowEvent::Focused(true), .. } => {
+                remove_tray(&handle_for_loop, &tray_for_loop);
+            }
+            // Closing the window, or Windows ending the session, must not leave the icon.
+            Event::LoopDestroyed => remove_tray(&handle_for_loop, &tray_for_loop),
+            _ => {}
         }
     })
 }
