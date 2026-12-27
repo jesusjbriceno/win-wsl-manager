@@ -1,0 +1,13 @@
+{
+  "title": "Win WSL Manager — Instalador (demo de diseño)",
+  "brief": "Demo interactiva de diseño para el instalador de Win WSL Manager: icono original de la aplicación, selección de avatar con las fichas de personaje, tema y preferencias, revisión del plan, instalación simulada, finalización y ajustes posteriores. Prototipo visual sin cambios reales en el sistema.",
+  "artboards": [
+    {
+      "file": "01-demo.html",
+      "title": "Instalador guiado con avatares y ajustes",
+      "tradeoff": "Un único artboard interactivo recorre los 5 pasos y el modo ajustes; prioriza probar el flujo completo sobre comparar direcciones visuales alternativas.",
+      "width": 1280,
+      "height": 860
+    }
+  ]
+}

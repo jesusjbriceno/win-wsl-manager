@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "chosen": "01-demo.html",
+  "handoffs": {
+    "01-demo.html": {
+      "status": "implemented",
+      "queued": false,
+      "sentAt": "2026-12-22T13:27:33.658Z",
+      "startedAt": "2026-12-22T13:28:57.352Z",
+      "implementedAt": "2026-12-22T14:30:08.638Z",
+      "note": "Demo en Rust con interfaz bilingüe. Verificados los cinco pasos, la autorización, los ajustes y el reinicio en Chromium. No instala software.",
+      "previewUrl": "http://127.0.0.1:4173/"
+    }
+  }
+}

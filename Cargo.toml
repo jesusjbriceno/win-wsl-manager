@@ -1,0 +1,13 @@
+[package]
+name = "win-wsl-manager-demo"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "win_wsl_manager_demo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "win-wsl-manager-demo"
+path = "src/main.rs"
