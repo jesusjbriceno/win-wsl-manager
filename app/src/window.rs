@@ -109,7 +109,7 @@ const _: () = assert!(std::mem::size_of::<SystemTime>() == 16, "SYSTEMTIME layou
 const NIM_ADD: u32 = 0x0;
 const NIM_MODIFY: u32 = 0x1;
 const NIM_DELETE: u32 = 0x2;
-const NIF_ICON: u32 = 0x1;
+const NIF_ICON: u32 = 0x2;
 const NIF_TIP: u32 = 0x4;
 const NIF_INFO: u32 = 0x10;
 const FLASHW_ALL: u32 = 0x3;
@@ -212,9 +212,10 @@ fn show_tray(window: &Mutex<Option<isize>>, end: RunEnd, lang: &str, tray: &Mute
     fill(&mut data.info, body);
     fill(&mut data.info_title, title);
     // SAFETY: `data` is a valid, correctly sized struct for the duration of the call.
-    let ok = unsafe { Shell_NotifyIconW(if *shown { NIM_MODIFY } else { NIM_ADD }, &mut data) } != 0;
-    // Without a tray no icon exists, so a later run can try again.
-    *shown = *shown || ok;
+    // An icon that cannot be changed is gone (Explorer restarted): it is added again.
+    *shown = unsafe {
+        (*shown && Shell_NotifyIconW(NIM_MODIFY, &mut data) != 0) || Shell_NotifyIconW(NIM_ADD, &mut data) != 0
+    };
 }
 
 /// Takes the tray icon away: when the window gets the focus or closes (V9b). A closing window
@@ -267,16 +268,19 @@ fn glue(window_handle: Arc<Mutex<Option<isize>>>, tray_shown: Arc<Mutex<bool>>) 
             let handle = window as *mut std::ffi::c_void;
             // SAFETY: `handle` is the live window's; both calls only read it.
             unsafe {
-                if GetForegroundWindow() != handle {
-                    let mut flash = FlashWInfo {
-                        cb_size: std::mem::size_of::<FlashWInfo>() as u32,
-                        window: handle,
-                        flags: FLASHW_ALL | FLASHW_TIMERNOFG,
-                        count: 0,
-                        timeout: 0,
-                    };
-                    FlashWindowEx(&mut flash);
+                // In front, the page already shows the result, and no later focus would take the
+                // icon away.
+                if GetForegroundWindow() == handle {
+                    return;
                 }
+                let mut flash = FlashWInfo {
+                    cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+                    window: handle,
+                    flags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                    count: 0,
+                    timeout: 0,
+                };
+                FlashWindowEx(&mut flash);
             }
             show_tray(&window_handle, end, lang, &tray_shown);
         }),
