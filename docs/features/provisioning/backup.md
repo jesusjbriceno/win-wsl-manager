@@ -2,7 +2,7 @@
 
 *[Español](#copia-de-todas-las-distros-g3-t9)*
 
-Engine part in `engine/src/backup.rs`: it previews and runs the backup of **every registered distro** (engine part B1-B8). The window part (V1-V8) is in the application: the page offers a drive, shows the preview and the consent tick, and follows the run. **It has only been tested against a simulated host and fake exports, never a real `wsl.exe`; on Windows only the earlier read-only window has run.**
+Engine part in `engine/src/backup.rs`: it previews and runs the backup of **every registered distro** (engine part B1-B8). The window part (V1-V8) is in the application: the page offers a drive, shows the preview and the consent tick, and follows the run. **One real backup has been made on Windows with one distro: it finished, and an independent full read of the copy matched its manifest. Restoring it, cancelling a real run and the end-of-run notification have not been proven yet.**
 
 ## What it does
 
@@ -50,14 +50,14 @@ The whole page conversation is checked from the repository with one command (`py
 
 - Exports have no time limit; cancelling is the way to stop one.
 - The disk size is an estimate: a copy that runs out of space fails and is reported, leaving the finished copies intact.
-- Nothing has run against a real `wsl.exe` or a real Windows window yet: the engine part is tested against a simulated host and fake exports, and the window part against a fake host on Linux.
+- Only one real backup has been made, on one computer with one distro. Everything else (failures, cancelling, several distros, the refusal to close, the notification) is tested against a simulated host and fake exports.
 - Names are refused, not encoded, so a distro with an unusable name cannot be backed up until it is renamed.
 
 # Copia de todas las distros (G3, T9)
 
 *[English](#backup-of-every-distro-g3-t9)*
 
-Parte de motor en `engine/src/backup.rs`: muestra y ejecuta la copia de seguridad de **todas las distros registradas** (parte de motor B1-B8). La parte de ventana (V1-V8) está en la aplicación: la página ofrece una unidad, muestra la vista previa y la casilla de consentimiento, y sigue la ejecución. **Solo se ha probado con un host simulado y exportaciones falsas, nunca con un `wsl.exe` real; en Windows solo se ha ejecutado la ventana anterior, de solo lectura.**
+Parte de motor en `engine/src/backup.rs`: muestra y ejecuta la copia de seguridad de **todas las distros registradas** (parte de motor B1-B8). La parte de ventana (V1-V8) está en la aplicación: la página ofrece una unidad, muestra la vista previa y la casilla de consentimiento, y sigue la ejecución. **Se ha hecho una copia real en Windows con una distro: terminó, y una lectura completa independiente coincidió con su manifiesto. Todavía no se ha probado a restaurarla, a cancelar una copia real ni la notificación final.**
 
 ## Qué hace
 
@@ -105,5 +105,5 @@ Toda la conversación de la página se comprueba desde el repositorio con un com
 
 - Las exportaciones no tienen límite de tiempo; cancelar es la forma de detenerlas.
 - El tamaño del disco es una estimación: una copia que se quede sin espacio falla y se informa, dejando intactas las copias terminadas.
-- Nada se ha ejecutado todavía contra un `wsl.exe` real o una ventana real de Windows: la parte de motor se prueba contra un host simulado y exportaciones falsas, y la de ventana contra un host falso en Linux.
+- Solo se ha hecho una copia real, en un equipo con una distro. Todo lo demás (fallos, cancelación, varias distros, la negativa a cerrarse, la notificación) se prueba contra un host simulado y exportaciones falsas.
 - Los nombres se rechazan, no se codifican, así que una distro con un nombre inutilizable no se puede copiar hasta que se renombre.

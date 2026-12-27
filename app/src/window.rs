@@ -186,7 +186,12 @@ fn icon_handle() -> *mut std::ffi::c_void {
 
 /// Adds the tray icon with the balloon, or updates the one already there: two runs may end
 /// before the user looks at the window again, and there must never be a second icon (V9b).
-fn show_tray(window: isize, end: RunEnd, lang: &str, tray: &Mutex<bool>) {
+fn show_tray(window: &Mutex<Option<isize>>, end: RunEnd, lang: &str, tray: &Mutex<bool>) {
+    // Held during the call: the window may be taking the icon away at this very moment. Both
+    // functions lock the icon first and the handle second.
+    let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
+    // A window that closed meanwhile gets no icon: nobody would take it away.
+    let Some(window) = *window.lock().unwrap_or_else(PoisonError::into_inner) else { return };
     let (title, body) = balloon_text(end, lang);
     let mut data = NotifyIconDataW {
         cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
@@ -206,21 +211,22 @@ fn show_tray(window: isize, end: RunEnd, lang: &str, tray: &Mutex<bool>) {
     fill(&mut data.tip, TITLE);
     fill(&mut data.info, body);
     fill(&mut data.info_title, title);
-    // Held during the call: the window may be taking the icon away at this very moment.
-    let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: `data` is a valid, correctly sized struct for the duration of the call.
     let ok = unsafe { Shell_NotifyIconW(if *shown { NIM_MODIFY } else { NIM_ADD }, &mut data) } != 0;
     // Without a tray no icon exists, so a later run can try again.
     *shown = *shown || ok;
 }
 
-/// Takes the tray icon away: when the window gets the focus or closes (V9b).
-fn remove_tray(window: &Arc<Mutex<Option<isize>>>, tray: &Mutex<bool>) {
+/// Takes the tray icon away: when the window gets the focus or closes (V9b). A closing window
+/// also forgets its handle, so a run that ends later cannot add an icon.
+fn remove_tray(window: &Mutex<Option<isize>>, tray: &Mutex<bool>, closing: bool) {
     let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut handle = window.lock().unwrap_or_else(PoisonError::into_inner);
+    let window = if closing { handle.take() } else { *handle };
     if !std::mem::take(&mut *shown) {
         return;
     }
-    if let Some(window) = *window.lock().unwrap() {
+    if let Some(window) = window {
         let mut data = NotifyIconDataW {
             cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
             window: window as *mut std::ffi::c_void,
@@ -272,7 +278,7 @@ fn glue(window_handle: Arc<Mutex<Option<isize>>>, tray_shown: Arc<Mutex<bool>>) 
                     FlashWindowEx(&mut flash);
                 }
             }
-            show_tray(window, end, lang, &tray_shown);
+            show_tray(&window_handle, end, lang, &tray_shown);
         }),
     }
 }
@@ -340,17 +346,17 @@ pub fn open() -> Result<(), String> {
                 // Signing out or shutting Windows down is not refused, only closing the window.
                 // During a run the window refuses to close and the page says to cancel first (V5).
                 if app_for_close.request_close() {
-                    remove_tray(&handle_for_loop, &tray_for_loop);
+                    remove_tray(&handle_for_loop, &tray_for_loop, true);
                     *flow = ControlFlow::Exit;
                 }
             }
             // The tray icon only points back at the window: once it is in front again, the
             // icon goes away (V9b).
             Event::WindowEvent { event: WindowEvent::Focused(true), .. } => {
-                remove_tray(&handle_for_loop, &tray_for_loop);
+                remove_tray(&handle_for_loop, &tray_for_loop, false);
             }
             // Closing the window, or Windows ending the session, must not leave the icon.
-            Event::LoopDestroyed => remove_tray(&handle_for_loop, &tray_for_loop),
+            Event::LoopDestroyed => remove_tray(&handle_for_loop, &tray_for_loop, true),
             _ => {}
         }
     })

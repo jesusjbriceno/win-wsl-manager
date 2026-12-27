@@ -38,7 +38,7 @@ def find_browser():
     """The browser: `WWM_BROWSER`, else the newest one in the Playwright cache."""
     env = os.environ.get("WWM_BROWSER", "").strip()
     if env:
-        return env
+        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
     home = os.path.expanduser("~")
     patterns = [os.path.join(home, ".cache", "ms-playwright", "chromium-*", "chrome-linux*", "chrome"),
                 os.path.join(home, ".cache", "ms-playwright", "chromium_headless_shell-*", "chrome-linux*", "chrome-headless-shell")]
@@ -498,8 +498,8 @@ def c_no_zero_bytes_between_distros(browser, lang):
 
 
 def c_unknown_drives_note(browser, lang):
-    drives = [{"letter": d["letter"], "free": d["free"], "recommended": False, "holdsDistros": d["holdsDistros"]}
-              for d in DEFAULTS["drives"]]
+    # The program still suggests a drive; the page must not present it as recommended.
+    drives = [dict(d) for d in DEFAULTS["drives"]]
     control(browser, reset=True, drivesKnown=False, drives=drives)
     check(browser.wait(f"!document.getElementById('drivesUnknown').hidden && "
                        f"document.getElementById('drivesUnknown').textContent === TEXTS[document.documentElement.lang].drivesUnknown"),
@@ -555,6 +555,8 @@ def c_recovery_after_a_drawing_error(browser, lang):
           "the page did not recover after a drawing error")
     check(browser.evaluate("window.__drawErrors") > before_draw and len(browser.evaluate("window.__errors")) >= before,
           "the drawing error never happened, so recovery was not proved")
+    control(browser, phase="running")
+    check(browser.wait("!document.getElementById('run').hidden"), "polling stopped after a drawing error")
 
 
 def c_connection_error_text(browser, lang):
@@ -655,7 +657,7 @@ def run_suite(browser, lang):
 def main():
     browser_path = find_browser()
     if not browser_path:
-        print("check: no headless Chromium found. Set WWM_BROWSER to the browser's path, "
+        print("check: no headless Chromium found (or WWM_BROWSER is not a program). Set WWM_BROWSER to the browser's path, "
               "or install Playwright's Chromium (python3 -m playwright install chromium).")
         return 3
     print(f"check: {browser_path}")

@@ -30,6 +30,7 @@ const TEXTS = {
     holdsDistros: 'Aquí están tus entornos',
     drivesUnknown: 'No se pudo leer en qué unidad están tus entornos, así que ninguna va marcada como recomendada. Elige la que prefieras.',
     planning: 'Preparando la copia…',
+    between: 'Preparando el siguiente paso…',
     previewTitle: 'Esto es lo que hará la copia:',
     folder: 'Carpeta nueva',
     resultFolder: 'Carpeta',
@@ -84,6 +85,7 @@ const TEXTS = {
     holdsDistros: 'Your environments live here',
     drivesUnknown: 'The drive of your environments could not be read, so none is marked as recommended. Choose the one you prefer.',
     planning: 'Preparing the backup…',
+    between: 'Preparing the next step…',
     previewTitle: 'This is what the backup will do:',
     folder: 'New folder',
     resultFolder: 'Folder',
@@ -344,7 +346,7 @@ function renderRun(t) {
   const progress = backup.progress;
   const stage = progress.stage === 'checking' ? t.checking : t.exporting;
   const name = progress.current || '';
-  say($('runStatus'), name ? stage(name) : t.planning);
+  say($('runStatus'), name ? stage(name) : t.between);
   say($('runBytes'), name ? t.written(formatBytes(progress.bytes), formatBytes(progress.expected)) : '');
   // The elapsed time is a plain paragraph, not an aria-live one: it changes every second and a
   // screen reader must not repeat it (V9a).
