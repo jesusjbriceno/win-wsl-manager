@@ -63,6 +63,8 @@ label.drive .mark { color: var(--muted); font-size: 13px; }
 #previewWarnings, #previewDistros { margin: 8px 0; }
 #previewWarnings li { display: block; background: none; border: none; padding: 2px 0; color: var(--muted); }
 #previewWarnings li::before { content: "⚠ "; color: var(--accent); }
+#previewAcls li.warn { border-color: var(--accent); font-weight: 600; }
+#previewAcls li.warn::before { content: "⚠ "; color: var(--accent); }
 #runBytes, #resultFolder { color: var(--muted); }
 .row { display: flex; gap: 10px; margin-top: 12px; }
 label.confirm { display: flex; align-items: center; gap: 8px; margin-top: 12px; }

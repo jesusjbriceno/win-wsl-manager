@@ -1759,6 +1759,29 @@ mod acl_script {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// An `ls` killed halfway through a line leaves that line open: the error marker must
+    /// still be seen, or a search cut short would read as "none".
+    #[test]
+    fn an_ls_killed_in_the_middle_of_a_line_prints_nothing() {
+        let base = std::env::temp_dir().join(format!("wwm-acl-midline-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (bin, root) = (base.join("bin"), base.join("distro"));
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        isolate(&bin);
+        let journal = root.join("var/log/journal").display().to_string();
+        for entry in [
+            "drwxr-xr-x 2 0 0 5 Jan 1 2026 /a".to_string(),
+            format!("drwxr-xr-x+ 2 0 0 5 Jan 1 2026 {journal}"),
+        ] {
+            let _ = fs::remove_file(bin.join("ls"));
+            let body = format!("printf '%s\\n' '{entry}'; printf drwx; kill -9 $$\n");
+            gated_ls(&bin, "ls", "ls (GNU coreutils) 9.4", Some(&body));
+            assert_eq!(run_script(&root, Some(&bin)).trim(), "", "{entry}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     /// A name cannot invent an entry, whoever wrote it (a real GNU `ls` is needed to tell).
     #[test]
     fn a_file_name_cannot_forge_an_acl() {

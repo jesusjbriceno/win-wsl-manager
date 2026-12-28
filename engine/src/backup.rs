@@ -54,7 +54,7 @@ const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 /// argument of wsl.exe, never part of the script, and `$1` is the root to scan (`/` in real
 /// use, an invented tree in the tests). It prints exactly one fixed marker line with two
 /// numbers — the ACLs (`+` marks of `ls -ldnb`) found in all, and those under
-/// `/var/log/journal`, which Linux normally sets again — or nothing when the result is "not
+/// `/var/log/journal`, the system logs — or nothing when the result is "not
 /// checked". Only GNU's own `ls` is trusted to show the mark, in this order: `gnuls` when it
 /// is in `PATH` and its `--version` says GNU coreutils, then `ls` when its `--version` says
 /// GNU coreutils; otherwise nothing is printed. The uutils build of coreutils marks any file
@@ -62,8 +62,9 @@ const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 /// that ships it and offers no GNU `ls` as `gnuls` is not checked. Files that vanish during the
 /// search are normal and skipped. Any other error (no `find`, an unreadable folder, a killed
 /// search) or a search that listed nothing also prints nothing, unless an ACL outside the logs
-/// was already seen: that warning is still true. `-b` keeps every name on its own line, so a file name with a newline or a `+` cannot change
-/// the count: only lines whose first field is a full permission string of ten or eleven
+/// was already seen: that warning is still true. The error marker starts on a new line, so a
+/// line cut short by a killed `ls` cannot hide it. `-b` keeps every name on its own line, so a
+/// file name with a newline or a `+` cannot change the count: only lines whose first field is a full permission string of ten or eleven
 /// characters with numeric links, uid, gid and size after it are counted, and the mark must
 /// be that field's last character.
 pub const ACL_SCRIPT: &str = r#"LS=
@@ -84,7 +85,7 @@ export LC_ALL
 	{
 		find "$1" -xdev -exec "$LS" -ldnb -- {} +
 		[ $? -lt 128 ] || echo killed >&2
-	} 2>&1 >&3 | awk '!/No such file or directory$/ { bad = 1 } END { if (bad) print "WWM-BAD" }' >&3
+	} 2>&1 >&3 | awk '!/No such file or directory$/ { bad = 1 } END { if (bad) print "\nWWM-BAD" }' >&3
 } 3>&1 | awk -v root="${1%/}" '
 function ismode(m,   c, i) {
 	if (length(m) != 10 && length(m) != 11) return 0
@@ -134,7 +135,7 @@ pub enum Acl {
     NotChecked,
     /// No ACL anywhere the search could read.
     None,
-    /// ACLs only under /var/log/journal, which Linux normally sets again; how many.
+    /// ACLs only under /var/log/journal; how many.
     InLogs(u64),
     /// ACLs outside /var/log/journal; how many. The page warns before the tick.
     Elsewhere(u64),

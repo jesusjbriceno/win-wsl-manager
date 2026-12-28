@@ -606,6 +606,13 @@ def c_acl_notes(browser, lang):
                 f"Example-2: {browser.evaluate('TEXTS[document.documentElement.lang].aclLogs(3)')}",
                 f"Example-3: {browser.evaluate('TEXTS[document.documentElement.lang].aclUnknown()')}"]
     check(lines == expected, f"the per-distro notes are wrong: {lines}")
+    classes = browser.evaluate("Array.from(document.getElementById('previewAcls').children).map(li => li.className)")
+    check(classes == ["warn", "", ""], f"only the ACLs outside the logs are a warning: {classes}")
+    check(browser.evaluate("!!(document.getElementById('previewAcls').compareDocumentPosition("
+                           "document.getElementById('confirmSave')) & Node.DOCUMENT_POSITION_FOLLOWING)"),
+          "the ACL notes must come before the tick")
+    one = browser.evaluate("TEXTS[document.documentElement.lang].aclElsewhere(1)")
+    check(("1 permiso extra" if lang == "es" else "1 extra permission ") in one, f"wrong singular: {one}")
     # A distro without ACLs gets no note; the explanation is still there.
     control(browser, reset=True)
     clicked(browser, "#backupOpen")

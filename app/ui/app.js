@@ -29,7 +29,7 @@ const TEXTS = {
     recommended: 'Recomendada',
     holdsDistros: 'Aquí están tus entornos',
     drivesUnknown: 'No se pudo leer en qué unidad están tus entornos, así que ninguna va marcada como recomendada. Elige la que prefieras.',
-    planning: 'Preparando la copia…',
+    planning: 'Preparando la copia… Puede tardar unos dos minutos.',
     between: 'Preparando el siguiente paso…',
     previewTitle: 'Esto es lo que hará la copia:',
     folder: 'Carpeta nueva',
@@ -40,8 +40,8 @@ const TEXTS = {
     notImportedWarning: 'Cada copia se comprueba, pero eso no garantiza que se pueda restaurar.',
     privacyWarning: 'Quien pueda leer esa carpeta podrá leer todos los archivos de las copias, incluidas tus claves.',
     aclAlways: 'Las copias que hace Windows no guardan los «permisos extra» (ACL) que algunas carpetas tienen: permisos añadidos además de los normales. Los archivos, sus dueños y los permisos normales sí se conservan.',
-    aclLogs: (n) => `tiene ${n} permisos extra (ACL) solo en los registros del sistema; Linux normalmente los vuelve a crear.`,
-    aclElsewhere: (n) => `tiene ${n} permisos extra (ACL) fuera de los registros del sistema, y la copia no los guarda.`,
+    aclLogs: (n) => `tiene ${n} ${n === 1 ? 'permiso' : 'permisos'} extra (ACL), solo en los registros del sistema; la copia no los guarda.`,
+    aclElsewhere: (n) => `tiene ${n} ${n === 1 ? 'permiso' : 'permisos'} extra (ACL) fuera de los registros del sistema, y la copia no los guarda.`,
     aclUnknown: () => 'no se pudo comprobar si tiene permisos extra (ACL).',
     confirmSave: 'He guardado mi trabajo',
     backupStart: 'Empezar la copia',
@@ -88,7 +88,7 @@ const TEXTS = {
     recommended: 'Recommended',
     holdsDistros: 'Your environments live here',
     drivesUnknown: 'The drive of your environments could not be read, so none is marked as recommended. Choose the one you prefer.',
-    planning: 'Preparing the backup…',
+    planning: 'Preparing the backup… It can take about two minutes.',
     between: 'Preparing the next step…',
     previewTitle: 'This is what the backup will do:',
     folder: 'New folder',
@@ -99,8 +99,8 @@ const TEXTS = {
     notImportedWarning: 'Each copy is checked, but that does not prove it can be restored.',
     privacyWarning: 'Anyone who can read that folder can read every file in the copies, keys included.',
     aclAlways: 'The copies Windows makes do not keep the extra permissions (ACLs) some folders carry: permissions added on top of the normal ones. File contents, owners and normal permissions are kept.',
-    aclLogs: (n) => `has ${n} extra permissions (ACLs) only in its system logs; Linux normally sets those again.`,
-    aclElsewhere: (n) => `has ${n} extra permissions (ACLs) outside the system logs, and the copy will not keep them.`,
+    aclLogs: (n) => `has ${n} extra ${n === 1 ? 'permission' : 'permissions'} (ACLs), only in its system logs; the copy will not keep them.`,
+    aclElsewhere: (n) => `has ${n} extra ${n === 1 ? 'permission' : 'permissions'} (ACLs) outside the system logs, and the copy will not keep them.`,
     aclUnknown: () => 'it could not be checked whether it has extra permissions (ACLs).',
     confirmSave: 'I have saved my work',
     backupStart: 'Start the backup',
@@ -356,6 +356,7 @@ function renderPreview(t) {
     if (!note) continue;
     const item = document.createElement('li');
     item.textContent = `${distro.name}: ${note(distro.aclCount || 0)}`;
+    if (distro.acl === 'elsewhere') item.className = 'warn';
     acls.append(item);
   }
   $('backupStart').disabled = !$('confirmSave').checked;
