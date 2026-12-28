@@ -14,11 +14,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::apply::Cancel;
-use crate::host::Host;
+use crate::host::{Host, Registered};
 use crate::provision::WSL_PROGRAM;
-use crate::{decode_windows_text, CommandOutput};
+use crate::{decode_windows_text, parse_wsl_list, CommandOutput};
 use crate::store::{now_ms, private_dir, sha256_hex, sync_dir, Journal, Result, Sha256, StoreError};
 
 /// The manifest file, written last; without it the backup is not complete (B6).
@@ -31,13 +32,112 @@ const MAX_META_PAYLOAD: u64 = 1024 * 1024;
 pub const WARNING: &str = "every distro will be stopped and unsaved work will be lost; \
      each copy is checked, which does not prove that it can be imported";
 
-/// One distro of a backup: its identifier, its name and the size of its virtual disk, which is
-/// an estimate of the space its copy needs, not an upper bound (a tar can expand sparse files).
+/// The limits of the ACL search of the preview (A2): at most 60 seconds per running distro
+/// and 120 seconds for the whole search, listing included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AclLimits {
+    pub per_distro: Duration,
+    pub total: Duration,
+}
+
+impl Default for AclLimits {
+    fn default() -> Self {
+        Self { per_distro: Duration::from_secs(60), total: Duration::from_secs(120) }
+    }
+}
+
+/// How long listing the running distros may take, within the whole budget.
+const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The constant, read-only search for ACLs (A2, A3). It runs inside a distro as root through
+/// `wsl.exe -d <name> -u root --exec /bin/sh -c <script> sh /`: the distro name is an
+/// argument of wsl.exe, never part of the script, and `$1` is the root to scan (`/` in real
+/// use, an invented tree in the tests). It prints exactly one fixed marker line with two
+/// numbers — the ACLs (`+` marks of `ls -ldn`) found in all, and those under
+/// `/var/log/journal`, which Linux normally sets again — or nothing when the result is "not
+/// checked". Only GNU's own `ls` is trusted to show the mark, in this order: `gnuls` when it
+/// is in `PATH` and its `--version` says GNU coreutils, then `ls` when its `--version` says
+/// GNU coreutils; otherwise nothing is printed. The uutils build of coreutils marks any file
+/// that has any extended attribute — not only ACLs — so its count would be wrong; a distro
+/// that ships it and offers no GNU `ls` as `gnuls` is not checked. Files that vanish during the
+/// search are normal and skipped. Any other error (no `find`, an unreadable folder, a killed
+/// search) or a search that listed nothing also prints nothing, unless an ACL outside the logs
+/// was already seen: that warning is still true. A file name with a newline or a `+` cannot change
+/// the count: only lines whose first field is a full permission string of ten or eleven
+/// characters with numeric links, uid, gid and size after it are counted, and the mark must
+/// be that field's last character.
+pub const ACL_SCRIPT: &str = r#"LS=
+if command -v gnuls >/dev/null 2>&1; then
+	case "$(gnuls --version 2>/dev/null | head -n 1)" in
+	*"GNU coreutils"*) LS=gnuls ;;
+	esac
+fi
+if [ -z "$LS" ]; then
+	case "$(ls --version 2>/dev/null | head -n 1)" in
+	*"GNU coreutils"*) LS=ls ;;
+	*) exit 0 ;;
+	esac
+fi
+LC_ALL=C
+export LC_ALL
+{
+	{
+		find "$1" -xdev -exec "$LS" -ldn -- {} +
+		[ $? -lt 128 ] || echo killed >&2
+	} 2>&1 >&3 | awk '!/No such file or directory$/ { bad = 1 } END { if (bad) print "WWM-BAD" }' >&3
+} 3>&1 | awk -v root="${1%/}" '
+function ismode(m,   c, i) {
+	if (length(m) != 10 && length(m) != 11) return 0
+	c = substr(m, 1, 1)
+	if (c != "-" && c != "b" && c != "c" && c != "d" && c != "l" && c != "p" && c != "s") return 0
+	for (i = 2; i <= 10; i++) {
+		c = substr(m, i, 1)
+		if (c != "-" && c != "r" && c != "w" && c != "x" && c != "s" && c != "S" && c != "t" && c != "T" && c != ".") return 0
+	}
+	if (length(m) == 11 && substr(m, 11, 1) != "+") return 0
+	return 1
+}
+function numeric(s) { return s ~ /^[0-9]+$/ }
+BEGIN { prefix = root "/var/log/journal"; plen = length(prefix); seen = 0; total = 0; journal = 0 }
+$0 == "WWM-BAD" { bad = 1; next }
+{
+	if (!ismode($1)) next
+	if (!numeric($2) || !numeric($3) || !numeric($4) || !numeric($5)) next
+	seen++
+	if (substr($1, 11, 1) != "+") next
+	total++
+	path = $9
+	for (i = 10; i <= NF; i++) path = path " " $i
+	if (index(path, prefix) == 1 && (length(path) == plen || substr(path, plen + 1, 1) == "/")) journal++
+}
+END { if (seen && (!bad || total > journal)) print "WWM-ACL " total " " journal }
+'"#;
+
+/// One distro of a backup: its identifier, its name, the size of its virtual disk, which is
+/// an estimate of the space its copy needs, not an upper bound (a tar can expand sparse
+/// files), and what the ACL search found for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupDistro {
     pub guid: String,
     pub name: String,
     pub size: u64,
+    /// What the ACL search found while planning (A3); never part of the `backupId` (A4).
+    pub acls: Acl,
+}
+
+/// What the ACL search found for one distro (A3). Only numbers travel to the page, never
+/// paths, and an unknown is never shown as "none".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Acl {
+    /// Not searched, or the search could not answer: the distro was stopped, the time ran
+    /// out, the `ls` cannot show the mark, or the output was not the expected marker.
+    NotChecked,
+    /// No ACL anywhere the search could read.
+    None,
+    /// ACLs only under /var/log/journal, which Linux normally sets again; how many.
+    InLogs(u64),
+    /// ACLs outside /var/log/journal; how many. The page warns before the tick.
+    Elsewhere(u64),
 }
 
 /// What a backup would do. `plan` builds it, `run` re-checks it against the real state.
@@ -125,6 +225,11 @@ struct ManifestEntry {
 
 /// The preview (B3): changes nothing, refuses what cannot be backed up honestly.
 pub fn plan(host: &dyn Host, destination: &Path) -> Result<BackupPlan> {
+    plan_with_limits(host, destination, AclLimits::default())
+}
+
+/// The same, with explicit ACL search limits (the tests use short ones).
+pub fn plan_with_limits(host: &dyn Host, destination: &Path, limits: AclLimits) -> Result<BackupPlan> {
     refuse_inside_wsl(host)?;
     check_destination(destination)?;
     if fs::symlink_metadata(destination).is_ok() {
@@ -158,13 +263,19 @@ pub fn plan(host: &dyn Host, destination: &Path) -> Result<BackupPlan> {
     for entry in &registered {
         let size = measure(host, &entry.guid, &entry.name)?;
         needed = needed.saturating_add(size);
-        distros.push(BackupDistro { guid: entry.guid.clone(), name: entry.name.clone(), size });
+        distros.push(BackupDistro { guid: entry.guid.clone(), name: entry.name.clone(), size, acls: Acl::NotChecked });
     }
     let free = host
         .free_space(destination)
         .map_err(|error| StoreError::new("space-unknown", error))?;
     if free < needed {
         return Err(StoreError::new("not-enough-space", format!("the copies need {needed} bytes, only {free} are free")));
+    }
+    // The search for ACLs never blocks or fails the preview, and its result is not part of
+    // the id (A4).
+    let acls = search_acls(host, &registered, limits);
+    for (distro, acl) in distros.iter_mut().zip(acls) {
+        distro.acls = acl;
     }
     let mut commands = Vec::with_capacity(distros.len());
     for (distro, file) in distros.iter().zip(&files) {
@@ -537,6 +648,80 @@ fn refuse_inside_wsl(host: &dyn Host) -> Result<()> {
 /// The size of a distro's virtual disk; unknown is an error, never zero (B3).
 fn measure(host: &dyn Host, guid: &str, name: &str) -> Result<u64> {
     host.disk_size(guid).map_err(|error| StoreError::new("disk-size-unknown", format!("{name}: {error}")))
+}
+
+/// The names of the distros that are running right now, exactly as WSL writes them. Anything
+/// unreadable means "cannot tell": no distro is searched and every result stays not checked
+/// (A2, A3).
+fn running_distros(host: &dyn Host) -> Vec<String> {
+    let args = vec!["--list".to_string(), "--verbose".to_string()];
+    let Ok(output) = host.run_read_only(&args, RUNNING_TIMEOUT) else {
+        return Vec::new();
+    };
+    if output.timed_out || output.truncated {
+        return Vec::new();
+    }
+    match parse_wsl_list(&decode_windows_text(&output.stdout)) {
+        Ok(distros) => distros
+            .into_iter()
+            .filter(|distro| distro.state.eq_ignore_ascii_case("running"))
+            .map(|distro| distro.name)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Searches the ACLs of every distro that is ALREADY running (A2, A3): one constant
+/// read-only script per distro, as root, on its own disk only, with a time limit per distro
+/// and for all together. A stopped distro is never started for this; its result, and that of
+/// any distro the search could not answer within its limits, is "not checked". The search
+/// never blocks or fails the preview (A4).
+fn search_acls(host: &dyn Host, registered: &[Registered], limits: AclLimits) -> Vec<Acl> {
+    let started = Instant::now();
+    let running = running_distros(host);
+    registered
+        .iter()
+        .map(|entry| {
+            if !running.iter().any(|name| name == &entry.name) {
+                return Acl::NotChecked;
+            }
+            let left = limits.total.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Acl::NotChecked;
+            }
+            let argv: Vec<String> = ["-d", entry.name.as_str(), "-u", "root", "--exec", "/bin/sh", "-c", ACL_SCRIPT, "sh", "/"]
+                .iter()
+                .map(|part| part.to_string())
+                .collect();
+            match host.run_read_only(&argv, limits.per_distro.min(left)) {
+                Ok(output) if !output.timed_out && !output.truncated => parse_acls(&output.stdout),
+                _ => Acl::NotChecked,
+            }
+        })
+        .collect()
+}
+
+/// Reads the marker line. Anything else — missing, extra or unparseable output — is "not
+/// checked", never "none" (A3).
+fn parse_acls(stdout: &[u8]) -> Acl {
+    let text = decode_windows_text(stdout);
+    let parts: Vec<&str> = text.trim().split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "WWM-ACL" {
+        return Acl::NotChecked;
+    }
+    let (Ok(total), Ok(journal)) = (parts[1].parse::<u64>(), parts[2].parse::<u64>()) else {
+        return Acl::NotChecked;
+    };
+    if journal > total {
+        return Acl::NotChecked;
+    }
+    if total == 0 {
+        Acl::None
+    } else if journal == total {
+        Acl::InLogs(journal)
+    } else {
+        Acl::Elsewhere(total - journal)
+    }
 }
 
 /// Refuses relative paths and folders inside a distro, because removing the distro would delete

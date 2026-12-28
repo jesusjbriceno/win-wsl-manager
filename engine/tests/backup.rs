@@ -57,6 +57,12 @@ struct Inner {
     behaviors: RefCell<BTreeMap<String, Vec<Behavior>>>,
     log: RefCell<Vec<String>>,
     base: PathBuf,
+    /// Distro names that `--list --verbose` reports as running.
+    running: RefCell<Vec<String>>,
+    /// What the fake answers to one ACL search inside a distro, consumed in order.
+    scripts: RefCell<BTreeMap<String, Vec<ScriptAnswer>>>,
+    /// The arguments of every read-only run, so tests can check the exact command.
+    read_only: RefCell<Vec<Vec<String>>>,
     /// When set, every disk size query signals `started` and only answers once `release`.
     measure_gate: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>>,
     /// The same gate for the free space query.
@@ -78,6 +84,17 @@ fn output(code: Option<i32>) -> CommandOutput {
     CommandOutput { exit_code: code, stdout: Vec::new(), stderr: Vec::new(), timed_out: false, truncated: false }
 }
 
+/// How the fake answers one ACL search inside a distro; behaviours are consumed in order.
+enum ScriptAnswer {
+    /// Answers with this text on stdout and exit code 0.
+    Says(&'static str),
+    /// Fails, like a command that could not run.
+    Fails(&'static str),
+    /// Answers after this many milliseconds, but reports a timeout when asked to stop sooner,
+    /// like a search killed by its time limit.
+    Slow(u64, &'static str),
+}
+
 impl Fake {
     fn new(name: &str) -> (Temp, Fake) {
         let base = std::env::temp_dir().join(format!("wwm-backup-{}-{name}", std::process::id()));
@@ -94,6 +111,9 @@ impl Fake {
             base: base.clone(),
             measure_gate: RefCell::new(None),
             free_gate: RefCell::new(None),
+            running: RefCell::new(Vec::new()),
+            scripts: RefCell::new(BTreeMap::new()),
+            read_only: RefCell::new(Vec::new()),
         };
         (Temp(PathBuf::from(base)), Fake(Rc::new(inner)))
     }
@@ -146,6 +166,23 @@ impl Fake {
     fn gate_free_space(&self, gate: std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>) {
         *self.0.free_gate.borrow_mut() = Some(gate);
     }
+
+    /// The distros that `--list --verbose` reports as running, names exactly as WSL writes them.
+    fn running(&self, names: &[&str]) -> &Self {
+        *self.0.running.borrow_mut() = names.iter().map(|name| name.to_string()).collect();
+        self
+    }
+
+    /// Lines up one answer for the next ACL search inside `name`.
+    fn script(&self, name: &str, answer: ScriptAnswer) -> &Self {
+        self.0.scripts.borrow_mut().entry(name.to_string()).or_default().push(answer);
+        self
+    }
+
+    /// The arguments of every read-only run so far, in order.
+    fn read_only_calls(&self) -> Vec<Vec<String>> {
+        self.0.read_only.borrow().clone()
+    }
 }
 
 impl SystemProbe for Fake {
@@ -192,7 +229,54 @@ impl Host for Fake {
         Err("refused".to_string())
     }
 
-    fn run_read_only(&self, _: &[String], _: Duration) -> Result<CommandOutput, String> {
+    fn run_read_only(&self, args: &[String], timeout: Duration) -> Result<CommandOutput, String> {
+        self.0.read_only.borrow_mut().push(args.to_vec());
+        // The list of running distros, in UTF-16 like the real wsl.exe writes it.
+        if args.len() == 2 && args[0] == "--list" && args[1] == "--verbose" {
+            let text = self
+                .0
+                .running
+                .borrow()
+                .iter()
+                .map(|name| format!("  {name}    Running    2"))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let mut out = output(Some(0));
+            let mut bytes = vec![0xFFu8, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            out.stdout = bytes;
+            return Ok(out);
+        }
+        // One ACL search inside a distro.
+        if args.first().map(String::as_str) == Some("-d") {
+            let name = args.get(1).cloned().unwrap_or_default();
+            let answer = self.0.scripts.borrow_mut().get_mut(&name).and_then(|queue| queue.pop());
+            return match answer {
+                Some(ScriptAnswer::Says(text)) => {
+                    let mut out = output(Some(0));
+                    out.stdout = text.as_bytes().to_vec();
+                    Ok(out)
+                }
+                Some(ScriptAnswer::Fails(reason)) => Err(reason.to_string()),
+                Some(ScriptAnswer::Slow(ms, text)) => {
+                    let wait = Duration::from_millis(ms);
+                    if timeout < wait {
+                        // A search killed by its time limit: the kill still takes as long as
+                        // the limit allowed, then there is no answer.
+                        thread::sleep(timeout);
+                        let mut out = output(None);
+                        out.timed_out = true;
+                        Ok(out)
+                    } else {
+                        thread::sleep(wait);
+                        let mut out = output(Some(0));
+                        out.stdout = text.as_bytes().to_vec();
+                        Ok(out)
+                    }
+                }
+                None => Err("refused".to_string()),
+            };
+        }
         Err("refused".to_string())
     }
 
@@ -1346,4 +1430,470 @@ fn an_old_gnu_magic_does_not_read_the_prefix() {
 #[allow(dead_code)]
 fn run_plan(fake: &Fake, plan: &backup::BackupPlan, cancel: &Cancel) -> Result<backup::BackupOutcome, StoreError> {
     backup::run(fake, plan, &plan.id, cancel, &mut |_| {})
+}
+
+// --- A1-A5: the search for ACLs before the copy --------------------------------
+
+#[test]
+fn the_plan_reports_the_acls_of_each_running_distro() {
+    let (_temp, fake) = Fake::new("a2-statuses");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    // 105 ACLs in all, 103 of them under the system logs: 2 are elsewhere.
+    fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 105 103"));
+    fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::Elsewhere(2));
+    assert_eq!(plan.distros[1].acls, backup::Acl::None);
+    assert_eq!(plan.distros[0].size, 1000, "the plan still carries everything else");
+    // ACLs only under the system logs are reported on their own.
+    fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 5 5"));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::InLogs(5));
+}
+
+#[test]
+fn a_distro_that_is_not_running_is_never_started_for_the_search() {
+    let (_temp, fake) = Fake::new("a2-stopped");
+    fake.two_distros();
+    fake.running(&[ALPHA]);
+    fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::None);
+    assert_eq!(plan.distros[1].acls, backup::Acl::NotChecked);
+    // Only the running distro was searched.
+    let calls = fake.read_only_calls();
+    let searched: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("-d"))
+        .collect();
+    assert_eq!(searched.len(), 1, "{searched:?}");
+    assert_eq!(searched[0][1], ALPHA);
+}
+
+#[test]
+fn the_acl_search_is_one_constant_script_with_the_name_as_an_argument() {
+    let (_temp, fake) = Fake::new("a2-command");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    backup::plan(&fake, &fake.destination()).unwrap();
+    let calls = fake.read_only_calls();
+    // The running list is one read-only call of its own.
+    assert!(calls.iter().any(|args| args == &vec!["--list".to_string(), "--verbose".to_string()]));
+    // Every search is the same constant script: the name is an argument of wsl.exe, never
+    // part of the script.
+    for name in [ALPHA, BETA] {
+        let expected: Vec<String> = ["-d", name, "-u", "root", "--exec", "/bin/sh", "-c", backup::ACL_SCRIPT, "sh", "/"]
+            .iter()
+            .map(|part| part.to_string())
+            .collect();
+        assert!(calls.contains(&expected), "{name} was not searched with the constant script");
+    }
+    assert!(!backup::ACL_SCRIPT.contains(ALPHA) && !backup::ACL_SCRIPT.contains(BETA), "a name inside the script");
+}
+
+#[test]
+fn an_acl_search_that_cannot_answer_is_never_shown_as_none() {
+    let (_temp, fake) = Fake::new("a3-unknown");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    for _ in 0..6 {
+        fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    }
+    for answer in [
+        ScriptAnswer::Says(""),
+        ScriptAnswer::Says("WWM-ACL 5"),
+        ScriptAnswer::Says("WWM-ACL 5 7"),
+        ScriptAnswer::Says("WWM-ACL many 0"),
+        ScriptAnswer::Says("WWM-ACL 1 0 and junk"),
+        ScriptAnswer::Fails("the command could not run"),
+    ] {
+        fake.script(ALPHA, answer);
+        let plan = backup::plan(&fake, &fake.destination()).unwrap();
+        assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked, "a search that cannot answer is not checked");
+        assert_eq!(plan.distros[1].acls, backup::Acl::None, "a good answer still counts");
+    }
+    // A search that runs out of its own time is not checked, never "none".
+    fake.script(ALPHA, ScriptAnswer::Slow(500, "WWM-ACL 0 0"));
+    let limits = backup::AclLimits { per_distro: Duration::from_millis(50), total: Duration::from_secs(120) };
+    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked);
+}
+
+#[test]
+fn the_acl_search_is_not_part_of_the_id_and_a_run_never_searches_again() {
+    let (_temp, fake) = Fake::new("a4-id");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 9 0"));
+    fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    let warned = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(warned.distros[0].acls, backup::Acl::Elsewhere(9));
+    // The same distros with a different search result: the same id.
+    fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    let quiet = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(quiet.distros[0].acls, backup::Acl::None);
+    assert_eq!(quiet.id, warned.id, "the ACL result is not part of the backupId");
+    // A run recomputes the plan from what is already in it: it never searches again.
+    fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a")])));
+    fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b")])));
+    let before = fake.read_only_calls().len();
+    let outcome = run_plan(&fake, &quiet, &Cancel::default()).unwrap();
+    assert_eq!(outcome.state, BackupState::Done);
+    assert_eq!(fake.read_only_calls().len(), before, "the run searched again");
+}
+
+#[test]
+fn the_acl_search_stops_at_its_time_limits() {
+    // Seven running distros, each answer arriving after 60 ms; the whole search may take
+    // 310 ms: five answers fit, the last two are left as not checked.
+    let (_temp, fake) = Fake::new("a2-total-limit");
+    let guids = [
+        "33333333-3333-3333-3333-000000000001",
+        "33333333-3333-3333-3333-000000000002",
+        "33333333-3333-3333-3333-000000000003",
+        "33333333-3333-3333-3333-000000000004",
+        "33333333-3333-3333-3333-000000000005",
+        "33333333-3333-3333-3333-000000000006",
+        "33333333-3333-3333-3333-000000000007",
+    ];
+    for (index, guid) in guids.iter().enumerate() {
+        let name = format!("Distro-{}", index + 1);
+        fake.with_distro(guid, &name, 1000);
+        fake.running(&[&name]);
+        fake.script(&name, ScriptAnswer::Slow(60, "WWM-ACL 0 0"));
+    }
+    fake.running(&["Distro-1", "Distro-2", "Distro-3", "Distro-4", "Distro-5", "Distro-6", "Distro-7"]);
+    let limits = backup::AclLimits { per_distro: Duration::from_secs(1), total: Duration::from_millis(310) };
+    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
+    for distro in &plan.distros[..5] {
+        assert_eq!(distro.acls, backup::Acl::None, "{}", distro.name);
+    }
+    for distro in &plan.distros[5..] {
+        assert_eq!(distro.acls, backup::Acl::NotChecked, "{}", distro.name);
+    }
+    assert!(
+        !fake.read_only_calls().iter().any(|args| args.len() > 1 && args[1] == "Distro-7"),
+        "a distro beyond the whole budget is not even asked"
+    );
+
+    // Each distro also has a limit of its own, shorter than the whole one.
+    let (_temp, fake) = Fake::new("a2-per-distro");
+    fake.with_distro(GUID_A, ALPHA, 1000);
+    fake.running(&[ALPHA]);
+    fake.script(ALPHA, ScriptAnswer::Slow(500, "WWM-ACL 0 0"));
+    let limits = backup::AclLimits { per_distro: Duration::from_millis(100), total: Duration::from_secs(120) };
+    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked);
+}
+
+// The constant script itself, run on invented trees exactly as the engine runs it:
+// `/bin/sh -c <script> sh <root>`. Read-only: it only lists.
+#[cfg(unix)]
+mod acl_script {
+    use super::*;
+    use std::process::Command;
+
+    /// Runs the constant script over an invented tree, exactly as the engine runs it:
+    /// `/bin/sh -c <script> sh <root>`. With `bin`, the `PATH` is ONLY that folder, so the
+    /// machine's own `ls` and `gnuls` cannot interfere; `isolate` must have linked the tools
+    /// the script needs into it.
+    fn run_script(root: &Path, path: Option<&Path>) -> String {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(backup::ACL_SCRIPT).arg("sh").arg(root);
+        if let Some(dir) = path {
+            command.env("PATH", dir);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "the script always exits 0: {:?}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Links the tools the script needs into an isolated `PATH` folder, leaving `ls` and
+    /// `gnuls` to the test's own stand-ins.
+    fn isolate(bin: &Path) {
+        for tool in ["find", "awk", "head"] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| format!("{dir}/{tool}"))
+                .find(|path| Path::new(path).exists())
+                .unwrap_or_else(|| panic!("{tool} is needed for the isolated PATH"));
+            std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+        }
+    }
+
+    /// A stand-in `ls` (or `gnuls`) that answers `--version` with the given line and renders
+    /// every real argument as an entry, marking the journal ones with `+`: it lets the
+    /// counting be tested on any machine, with marks that only real ACLs would produce.
+    fn marking_ls(dir: &Path, name: &str, version: &str) -> PathBuf {
+        let program = dir.join(name);
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) printf '%s\\n' '{version}'; exit 0;;\nesac\nfor f in \"$@\"; do\n  case \"$f\" in\n    -*) continue;;\n    */var/log/journal/*) printf -- '-rw-rwxr--+ 1 0 0 5 Jan  1  2026 %s\\n' \"$f\";;\n    *) printf -- '-rw-r--r-- 1 0 0 5 Jan  1  2026 %s\\n' \"$f\";;\n  esac\ndone\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        program
+    }
+
+    /// An `ls` whose `--version` cannot be recognised, like BusyBox's.
+    fn busybox_ls(dir: &Path) -> PathBuf {
+        let program = dir.join("ls");
+        fs::write(
+            &program,
+            "#!/bin/sh\ncase \"$1\" in\n--version) printf 'BusyBox v1.36.1 multi-call binary.\\n' >&2; exit 1;;\nesac\nexec /bin/ls \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        program
+    }
+
+    /// An `ls` or `gnuls` that passes or fails the gate with a given version line and then
+    /// executes `exec` (when given, a real GNU `ls`), else the machine's ls: it proves which
+    /// program the gate trusts without depending on which coreutils this computer has.
+    fn gated_ls(dir: &Path, name: &str, version: &str, exec: Option<&str>) -> PathBuf {
+        let program = dir.join(name);
+        let exec = exec.unwrap_or(
+            "for d in /usr/bin/gnuls /usr/bin /bin; do\n  [ -x \"$d/ls\" ] && exec \"$d/ls\" \"$@\"\ndone\n",
+        );
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) printf '%s\\n' '{version}'; exit 0;;\nesac\n{exec}"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        program
+    }
+
+    /// A real GNU `ls` program on this machine, if there is one: only it can show how a GNU
+    /// ls renders an ordinary extended attribute.
+    fn real_gnu_ls() -> Option<String> {
+        ["/usr/bin/gnuls", "/bin/ls", "/usr/bin/ls"]
+            .iter()
+            .find(|candidate| {
+                Command::new(candidate)
+                    .arg("--version")
+                    .output()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).contains("GNU coreutils"))
+                    .unwrap_or(false)
+            })
+            .map(|candidate| candidate.to_string())
+    }
+
+    /// The real `ls` this machine runs, from its version line.
+    fn real_ls_is_gnu() -> bool {
+        let Ok(out) = Command::new("ls").arg("--version").output() else {
+            return false;
+        };
+        String::from_utf8_lossy(&out.stdout).contains("GNU coreutils")
+    }
+
+    #[test]
+    fn the_acl_script_counts_the_marks_and_admits_what_it_could_not_read() {
+        let base = std::env::temp_dir().join(format!("wwm-acl-script-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let root = base.join("distro");
+        let journal = root.join("var/log/journal");
+        fs::create_dir_all(&journal).unwrap();
+        fs::create_dir_all(root.join("home/user")).unwrap();
+        fs::create_dir_all(root.join("var/tmp/locked")).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        isolate(&bin);
+        // Ordinary files, a name with a `+` and one with a newline: none of them may add a
+        // mark of its own to the count.
+        fs::write(journal.join("plain"), b"x").unwrap();
+        fs::write(journal.join("with+plus"), b"x").unwrap();
+        fs::write(root.join("home/user/file"), b"x").unwrap();
+        fs::write(root.join("home/user/plus+file"), b"x").unwrap();
+        fs::write(root.join("home/user/broken\nname"), b"x").unwrap();
+        fs::write(root.join("var/tmp/locked/hidden"), b"x").unwrap();
+        // A stand-in ls that shows the mark only on the journal entries: it lets the counting
+        // be tested on any machine, with marks that only real ACLs would produce. Only GNU's
+        // ls is trusted, so the stand-in says GNU.
+        marking_ls(&bin, "ls", "ls (GNU coreutils) 9.4");
+        // Exactly the two marks, both under the journal: the names with `+` and the newline
+        // added no phantom mark.
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 2 2");
+        // An unreadable folder may hide ACLs outside the logs, so "only in the logs" can no
+        // longer be said: not checked.
+        let locked = root.join("var/tmp/locked");
+        let mut perms = fs::metadata(&locked).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o000);
+        fs::set_permissions(&locked, perms).unwrap();
+        let text = run_script(&root, Some(&bin));
+        assert_eq!(text.trim(), "");
+        // Restore the folder so the temp directory can be removed.
+        let mut perms = fs::metadata(&locked).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        fs::set_permissions(&locked, perms).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A search that did not really happen must never read as "none" (A3).
+    #[test]
+    fn a_failed_acl_search_prints_nothing() {
+        let base = std::env::temp_dir().join(format!("wwm-acl-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let root = base.join("distro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        isolate(&bin);
+        marking_ls(&bin, "ls", "ls (GNU coreutils) 9.4");
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0", "the control");
+        assert_eq!(run_script(&base.join("missing"), Some(&bin)).trim(), "", "a root that is not there");
+        let find = |body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::remove_file(bin.join("find"));
+            fs::write(bin.join("find"), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(bin.join("find"), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let line = "printf '%s\\n' 'drwxr-xr-x 2 0 0 5 Jan  1  2026 /'";
+        find(&format!("{line}; echo 'find: /x: Input/output error' >&2; exit 1"));
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "", "a read error");
+        find(&format!("{line}; kill -9 $$"));
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "", "a killed search");
+        // A file that vanished meanwhile is normal in a running distro.
+        find(&format!("{line}; echo 'find: /x: No such file or directory' >&2; exit 1"));
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0", "a vanished file");
+        // With an ACL already seen outside the logs, an error does not hide the warning.
+        find("printf '%s\\n' 'drwxr-xr-x+ 2 0 0 5 Jan  1  2026 /srv'; echo 'find: /x: Input/output error' >&2; exit 1");
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 1 0", "an ACL seen is still told");
+        fs::remove_file(bin.join("find")).unwrap();
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "", "no find program");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_acl_script_only_trusts_gnu_ls_and_prefers_gnuls() {
+        let base = std::env::temp_dir().join(format!("wwm-acl-gate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let root = base.join("distro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        isolate(&bin);
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), b"x").unwrap();
+        }
+        // No gnuls, and the distro's ls is the uutils build: it marks any file with an
+        // extended attribute, so it is not trusted. The script prints nothing: not checked.
+        gated_ls(&bin, "ls", "ls (uutils coreutils) 0.10.0", None);
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "", "the uutils build is not trusted");
+        // No gnuls, and the distro's ls is GNU: used.
+        gated_ls(&bin, "ls", "ls (GNU coreutils) 9.4", None);
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0");
+        // gnuls present and GNU: preferred, even when the distro's ls is the uutils build.
+        gated_ls(&bin, "gnuls", "ls (GNU coreutils) 9.4", None);
+        gated_ls(&bin, "ls", "ls (uutils coreutils) 0.10.0", None);
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0", "gnuls was used, not ls");
+        // gnuls present but not GNU: the gate falls back to a GNU ls.
+        gated_ls(&bin, "gnuls", "ls (uutils coreutils) 0.10.0", None);
+        gated_ls(&bin, "ls", "ls (GNU coreutils) 9.4", None);
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0");
+        // And an unrecognised ls, like BusyBox's, is not checked either.
+        fs::remove_file(bin.join("gnuls")).unwrap();
+        busybox_ls(&bin);
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "", "an unrecognised ls: not checked");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Sets a `user.*` extended attribute on `path`: with `setfattr` when present, with
+    /// Python's os.setxattr otherwise. False when no tool is available.
+    fn set_ordinary_attribute(path: &Path) -> bool {
+        if Command::new("setfattr").args(["-n", "user.demo", "-v", "v"]).arg(path).status().map(|s| s.success()).unwrap_or(false) {
+            return true;
+        }
+        Command::new("python3")
+            .args(["-c", "import os,sys; os.setxattr(sys.argv[1], b'user.demo', b'v')"])
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Whether a real ACL can be set, with `setfacl` when present.
+    fn set_real_acl(path: &Path) -> bool {
+        Command::new("setfacl")
+            .args(["-m", "g:0:r--"])
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Whether the machine offers a trusted GNU ls under its real `PATH`.
+    fn a_trusted_gnu_ls() -> bool {
+        if real_ls_is_gnu() {
+            return true;
+        }
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg("command -v gnuls >/dev/null 2>&1 && gnuls --version 2>/dev/null | head -n 1 | grep -q 'GNU coreutils'")
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn an_ordinary_attribute_is_never_counted_as_an_acl() {
+        let base = std::env::temp_dir().join(format!("wwm-acl-xattr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let root = base.join("distro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let plain = root.join("plain");
+        let marked = root.join("with-attribute");
+        fs::write(&plain, b"x").unwrap();
+        fs::write(&marked, b"x").unwrap();
+        if !set_ordinary_attribute(&marked) {
+            eprintln!("no tool to set an extended attribute; the xattr half is skipped");
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        // The real PATH, with whatever ls or gnuls this machine has: a uutils ls marks the
+        // file with the attribute, so it must not be trusted; a GNU ls must not mark it.
+        let text = run_script(&root, None).trim().to_string();
+        if a_trusted_gnu_ls() {
+            assert_eq!(text, "WWM-ACL 0 0", "a GNU ls does not mark an ordinary attribute");
+        } else {
+            assert_eq!(text, "", "no trusted GNU ls: not checked");
+        }
+        // With a real GNU ls the gate passes and the attribute is still not a mark; when no
+        // GNU ls exists on this machine, only the gate could be proven, and the stand-in
+        // tests above already did.
+        if let Some(gnu) = real_gnu_ls() {
+            isolate(&bin);
+            gated_ls(&bin, "ls", "ls (GNU coreutils) 9.4", Some(&format!("exec {gnu} \"$@\"\n")));
+            assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0", "an ordinary extended attribute is not an ACL");
+        } else {
+            eprintln!("no real GNU ls to count with; the GNU counting half is skipped");
+        }
+        // The ACL half: only when a tool can set a real ACL.
+        if a_trusted_gnu_ls() && set_real_acl(&plain) {
+            assert_eq!(run_script(&root, None).trim(), "WWM-ACL 1 0", "a real ACL is counted");
+        } else {
+            eprintln!("no tool to set a real ACL; the ACL half is skipped");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }
