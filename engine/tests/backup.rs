@@ -57,7 +57,7 @@ struct Inner {
     behaviors: RefCell<BTreeMap<String, Vec<Behavior>>>,
     log: RefCell<Vec<String>>,
     base: PathBuf,
-    /// Distro names that `--list --verbose` reports as running.
+    /// Distro names that `--list --running --quiet` reports.
     running: RefCell<Vec<String>>,
     /// What the fake answers to one ACL search inside a distro, consumed in order.
     scripts: RefCell<BTreeMap<String, Vec<ScriptAnswer>>>,
@@ -88,6 +88,8 @@ fn output(code: Option<i32>) -> CommandOutput {
 enum ScriptAnswer {
     /// Answers with this text on stdout and exit code 0.
     Says(&'static str),
+    /// Answers with this text, and every distro stops meanwhile.
+    AllStop(&'static str),
     /// Fails, like a command that could not run.
     Fails(&'static str),
     /// Answers after this many milliseconds, but reports a timeout when asked to stop sooner,
@@ -167,7 +169,7 @@ impl Fake {
         *self.0.free_gate.borrow_mut() = Some(gate);
     }
 
-    /// The distros that `--list --verbose` reports as running, names exactly as WSL writes them.
+    /// The distros that `--list --running --quiet` reports, names exactly as WSL writes them.
     fn running(&self, names: &[&str]) -> &Self {
         *self.0.running.borrow_mut() = names.iter().map(|name| name.to_string()).collect();
         self
@@ -232,15 +234,8 @@ impl Host for Fake {
     fn run_read_only(&self, args: &[String], timeout: Duration) -> Result<CommandOutput, String> {
         self.0.read_only.borrow_mut().push(args.to_vec());
         // The list of running distros, in UTF-16 like the real wsl.exe writes it.
-        if args.len() == 2 && args[0] == "--list" && args[1] == "--verbose" {
-            let text = self
-                .0
-                .running
-                .borrow()
-                .iter()
-                .map(|name| format!("  {name}    Running    2"))
-                .collect::<Vec<_>>()
-                .join("\r\n");
+        if args == ["--list", "--running", "--quiet"] {
+            let text = self.0.running.borrow().join("\r\n");
             let mut out = output(Some(0));
             let mut bytes = vec![0xFFu8, 0xFE];
             bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
@@ -253,6 +248,12 @@ impl Host for Fake {
             let answer = self.0.scripts.borrow_mut().get_mut(&name).and_then(|queue| queue.pop());
             return match answer {
                 Some(ScriptAnswer::Says(text)) => {
+                    let mut out = output(Some(0));
+                    out.stdout = text.as_bytes().to_vec();
+                    Ok(out)
+                }
+                Some(ScriptAnswer::AllStop(text)) => {
+                    self.0.running.borrow_mut().clear();
                     let mut out = output(Some(0));
                     out.stdout = text.as_bytes().to_vec();
                     Ok(out)
@@ -1473,14 +1474,27 @@ fn a_distro_that_is_not_running_is_never_started_for_the_search() {
 }
 
 #[test]
+fn a_distro_that_stops_during_the_search_is_not_started_again() {
+    let (_temp, fake) = Fake::new("a2-stops");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    fake.script(ALPHA, ScriptAnswer::AllStop("WWM-ACL 0 0"));
+    fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::None);
+    assert_eq!(plan.distros[1].acls, backup::Acl::NotChecked);
+    assert!(!fake.read_only_calls().iter().any(|args| args.len() > 1 && args[1] == BETA), "it would have been started");
+}
+
+#[test]
 fn the_acl_search_is_one_constant_script_with_the_name_as_an_argument() {
     let (_temp, fake) = Fake::new("a2-command");
     fake.two_distros();
     fake.running(&[ALPHA, BETA]);
     backup::plan(&fake, &fake.destination()).unwrap();
     let calls = fake.read_only_calls();
-    // The running list is one read-only call of its own.
-    assert!(calls.iter().any(|args| args == &vec!["--list".to_string(), "--verbose".to_string()]));
+    // The running distros are asked by name only: their state word can be translated.
+    assert!(calls.iter().any(|args| args[..] == ["--list", "--running", "--quiet"]));
     // Every search is the same constant script: the name is an argument of wsl.exe, never
     // part of the script.
     for name in [ALPHA, BETA] {

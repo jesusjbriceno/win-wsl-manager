@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::apply::Cancel;
 use crate::host::{Host, Registered};
 use crate::provision::WSL_PROGRAM;
-use crate::{decode_windows_text, parse_wsl_list, CommandOutput};
+use crate::{decode_windows_text, CommandOutput};
 use crate::store::{now_ms, private_dir, sha256_hex, sync_dir, Journal, Result, Sha256, StoreError};
 
 /// The manifest file, written last; without it the backup is not complete (B6).
@@ -46,7 +46,7 @@ impl Default for AclLimits {
     }
 }
 
-/// How long listing the running distros may take, within the whole budget.
+/// How long each listing of the running distros may take, within the whole budget.
 const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The constant, read-only search for ACLs (A2, A3). It runs inside a distro as root through
@@ -650,24 +650,16 @@ fn measure(host: &dyn Host, guid: &str, name: &str) -> Result<u64> {
     host.disk_size(guid).map_err(|error| StoreError::new("disk-size-unknown", format!("{name}: {error}")))
 }
 
-/// The names of the distros that are running right now, exactly as WSL writes them. Anything
-/// unreadable means "cannot tell": no distro is searched and every result stays not checked
-/// (A2, A3).
-fn running_distros(host: &dyn Host) -> Vec<String> {
-    let args = vec!["--list".to_string(), "--verbose".to_string()];
-    let Ok(output) = host.run_read_only(&args, RUNNING_TIMEOUT) else {
-        return Vec::new();
-    };
-    if output.timed_out || output.truncated {
-        return Vec::new();
-    }
-    match parse_wsl_list(&decode_windows_text(&output.stdout)) {
-        Ok(distros) => distros
-            .into_iter()
-            .filter(|distro| distro.state.eq_ignore_ascii_case("running"))
-            .map(|distro| distro.name)
-            .collect(),
-        Err(_) => Vec::new(),
+/// Whether a distro is running at this moment. WSL is asked for names only, because the state
+/// word of its verbose list can be translated. Anything unreadable is "no": the distro is not
+/// searched and its result stays not checked (A2, A3).
+fn is_running(host: &dyn Host, name: &str, timeout: Duration) -> bool {
+    let args = ["--list", "--running", "--quiet"].map(String::from);
+    match host.run_read_only(&args, timeout) {
+        Ok(output) if !output.timed_out && !output.truncated => {
+            decode_windows_text(&output.stdout).lines().any(|line| line.trim_end_matches('\r') == name)
+        }
+        _ => false,
     }
 }
 
@@ -678,14 +670,16 @@ fn running_distros(host: &dyn Host) -> Vec<String> {
 /// never blocks or fails the preview (A4).
 fn search_acls(host: &dyn Host, registered: &[Registered], limits: AclLimits) -> Vec<Acl> {
     let started = Instant::now();
-    let running = running_distros(host);
     registered
         .iter()
         .map(|entry| {
-            if !running.iter().any(|name| name == &entry.name) {
+            // Asked again right before each search: `wsl.exe -d` would start a distro that
+            // stopped while the previous ones were searched.
+            let left = || limits.total.saturating_sub(started.elapsed());
+            if left().is_zero() || !is_running(host, &entry.name, RUNNING_TIMEOUT.min(left())) {
                 return Acl::NotChecked;
             }
-            let left = limits.total.saturating_sub(started.elapsed());
+            let left = left();
             if left.is_zero() {
                 return Acl::NotChecked;
             }

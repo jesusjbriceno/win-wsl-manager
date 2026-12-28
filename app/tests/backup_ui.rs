@@ -56,7 +56,7 @@ struct Inner {
     registry_panics: bool,
     /// How many times the registry was read.
     registry_calls: u64,
-    /// Distro names that `--list --verbose` reports as running.
+    /// Distro names that `--list --running --quiet` reports.
     running: Vec<String>,
     /// What the fake answers to one ACL search inside a distro.
     scripts: BTreeMap<String, String>,
@@ -121,7 +121,7 @@ impl Fake {
         self.0.lock().unwrap().log.clone()
     }
 
-    /// The distros that `--list --verbose` reports as running.
+    /// The distros that `--list --running --quiet` reports.
     fn running(&self, names: &[&str]) -> &Self {
         self.0.lock().unwrap().running = names.iter().map(|name| name.to_string()).collect();
         self
@@ -177,13 +177,8 @@ impl Host for Fake {
         let mut inner = self.0.lock().unwrap();
         inner.read_only_log.push(args.to_vec());
         // The list of running distros, in UTF-16 like the real wsl.exe writes it.
-        if args.len() == 2 && args[0] == "--list" && args[1] == "--verbose" {
-            let text = inner
-                .running
-                .iter()
-                .map(|name| format!("  {name}    Running    2"))
-                .collect::<Vec<_>>()
-                .join("\r\n");
+        if args == ["--list", "--running", "--quiet"] {
+            let text = inner.running.join("\r\n");
             let mut bytes = vec![0xFFu8, 0xFE];
             bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
             return Ok(CommandOutput { exit_code: Some(0), stdout: bytes, stderr: Vec::new(), timed_out: false, truncated: false });
