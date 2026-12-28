@@ -17,7 +17,7 @@
 
 `analyse(host, guid, ids, allow_start, limits, cancel)`:
 
-1. Refuses an unknown component, an unknown GUID or a renamed distro before entering anything.
+1. Refuses an empty list, an unknown component, an unknown GUID or a renamed distro before entering anything.
 2. Asks WSL which distros are running right before entering. A stopped one gives `needs-start`; it is started only with `allow_start`, and the result says so (`started`).
 3. Enters as the distro's **default user**, never `-u root`, so no password is asked. If that user is root the result says so (`defaultUserRoot`).
 4. Runs one constant script with `/bin/sh`, starting at `/` so that `git` does not read a repository's settings.
@@ -34,9 +34,9 @@
 
 ## How each answer is found
 
-- **The user's PATH.** Their own login shell is asked once, so Homebrew, NVM and user folders are seen as in a real terminal. **This runs the user's start-up files**, such as `.bashrc`, and the page must say so. Greetings do not matter: only the text between markers is read. A shell that hangs is ended after 10 seconds, and a background program it leaves behind cannot hold the answer.
+- **The user's PATH.** Their own login shell is asked once, so Homebrew, NVM and user folders are seen as in a real terminal. **This runs the user's start-up files**, such as `.bashrc`, and the page must say so. Greetings do not matter: only the text between markers is read. A shell that hangs is ended after about 12 seconds, and a program it leaves behind cannot hold the answer. Only a whole answer counts. Without the `timeout` command the shell is not asked and versions are not checked.
 - **If the shell fails** (`loginShell: failed`), the standard folders are searched instead. What is found there is ready; the rest is not checked, because calling it missing would be a guess.
-- **Commands loaded by the shell.** NVM is often a function that loads `node` on first use. The same question asks the shell which commands it knows by name; a function or an alias counts as ready with the note `loaded-by-shell`. If the shell answers with a path, that is a file and is looked for on disk.
+- **Commands loaded by the shell.** NVM is often a function that loads `node` on first use. The same question asks the shell which commands it knows by name; a function in front of NVM's own `node` or `npm` is ready, with the note `loaded-by-shell`. Any other function or alias with no program found in the PATH is `not-checked`, with the same note: the name alone does not prove that it works. In front of a program that is in the PATH, the note warns that the terminal may use another version than the one shown. If the shell names a file, directly or through an alias to a path, that file is the one used.
 - **Windows programs never count** as installed in Linux: entries under `/mnt/<letter>` or in a `9p`, `drvfs` or `virtiofs` mount are left out, also after following links.
 - **Known folders**: Homebrew, NVM, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/go/bin`, `~/.dotnet`, `~/.opencode/bin`, `~/.fzf/bin`, `/opt`, `/usr/local` (also `/usr/local/go/bin`) and snap.
 - **Origin**, as a word and never a path: `apt` only when `dpkg` confirms the file; otherwise Homebrew, NVM, user folder, `/opt`, `/usr/local`, snap or system. `copies` lists the origins of other copies of the same tool.
@@ -53,7 +53,7 @@ The JSON for the page carries no paths and no file contents. An answer with any 
 
 ## What the tests prove and what they do not
 
-48 tests (`engine/tests/analysis.rs`) use a simulated host, and run the real script with `/bin/sh` on an invented HOME with stand-in tools and shells. They cover the refusals, the states, the shell's failures, lazy NVM, copies, forged names, cancelling and damaged answers.
+59 tests (`engine/tests/analysis.rs`) use a simulated host, and run the real script with `/bin/sh` on an invented HOME with stand-in tools and shells. The machine's own programs do not count, except the standard folders when the shell fails. They cover the refusals, the states, the shell's failures, lazy NVM, copies, forged names, cancelling and damaged answers.
 
 They do not prove: real start-up files with bash, zsh or fish; real Homebrew, NVM, `dpkg` and snap; Windows mounts outside `/mnt` and the `apt` question for merged folders, checked only by reading; the answer and timing of a real `wsl.exe`; or that starting a distro this way works as expected.
 
@@ -82,7 +82,7 @@ They do not prove: real start-up files with bash, zsh or fish; real Homebrew, NV
 
 `analyse(host, guid, ids, allow_start, limits, cancel)`:
 
-1. Rechaza un componente desconocido, un GUID desconocido o una distro que ha cambiado de nombre antes de entrar en ninguna.
+1. Rechaza una lista vacía, un componente desconocido, un GUID desconocido o una distro que ha cambiado de nombre antes de entrar en ninguna.
 2. Pregunta a WSL qué distros están en marcha justo antes de entrar. Una detenida da `needs-start`; solo se arranca con `allow_start`, y el resultado lo dice (`started`).
 3. Entra como el **usuario predeterminado** de la distro, nunca con `-u root`, así que no se pide contraseña. Si ese usuario es root, el resultado lo dice (`defaultUserRoot`).
 4. Ejecuta un único guion constante con `/bin/sh`, empezando en `/` para que `git` no lea la configuración de un repositorio.
@@ -99,9 +99,9 @@ They do not prove: real start-up files with bash, zsh or fish; real Homebrew, NV
 
 ## Cómo se obtiene cada respuesta
 
-- **El PATH del usuario.** Se pregunta una vez a su propia shell de inicio, así que Homebrew, NVM y las carpetas del usuario se ven como en una terminal real. **Esto ejecuta sus archivos de inicio**, como `.bashrc`, y la página debe decirlo. Los saludos no importan: solo se lee el texto entre marcas. Una shell bloqueada se termina a los 10 segundos, y un programa que deje en segundo plano no puede retener la respuesta.
+- **El PATH del usuario.** Se pregunta una vez a su propia shell de inicio, así que Homebrew, NVM y las carpetas del usuario se ven como en una terminal real. **Esto ejecuta sus archivos de inicio**, como `.bashrc`, y la página debe decirlo. Los saludos no importan: solo se lee el texto entre marcas. Una shell bloqueada se termina a los 12 segundos, más o menos, y un programa que deje atrás no puede retener la respuesta. Solo cuenta una respuesta entera. Sin la orden `timeout` no se pregunta a la shell y las versiones quedan sin comprobar.
 - **Si la shell falla** (`loginShell: failed`), se buscan las carpetas estándar. Lo que está ahí está listo; el resto queda sin comprobar, porque decir que falta sería adivinar.
-- **Comandos que carga la shell.** NVM suele ser una función que carga `node` al usarlo por primera vez. En la misma pregunta, la shell dice qué comandos conoce por su nombre; una función o un alias cuenta como listo, con la nota `loaded-by-shell`. Si la shell responde con una ruta, es un archivo y se busca en el disco.
+- **Comandos que carga la shell.** NVM suele ser una función que carga `node` al usarlo por primera vez. En la misma pregunta, la shell dice qué comandos conoce por su nombre; una función delante del `node` o el `npm` del propio NVM está lista, con la nota `loaded-by-shell`. Cualquier otra función o alias sin un programa encontrado en el PATH queda en `not-checked`, con la misma nota: el nombre por sí solo no demuestra que funcione. Delante de un programa que sí está en el PATH, la nota avisa de que la terminal puede usar otra versión distinta de la mostrada. Si la shell indica un archivo, directamente o con un alias a una ruta, se usa ese archivo.
 - **Los programas de Windows nunca cuentan** como instalados en Linux: se descartan las entradas bajo `/mnt/<letra>` o en un montaje `9p`, `drvfs` o `virtiofs`, también después de seguir enlaces.
 - **Carpetas conocidas**: Homebrew, NVM, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/go/bin`, `~/.dotnet`, `~/.opencode/bin`, `~/.fzf/bin`, `/opt`, `/usr/local` (también `/usr/local/go/bin`) y snap.
 - **Origen**, como palabra y nunca como ruta: `apt` solo cuando `dpkg` confirma el archivo; si no, Homebrew, NVM, carpeta del usuario, `/opt`, `/usr/local`, snap o sistema. `copies` lista los orígenes de otras copias de la misma herramienta.
@@ -118,7 +118,7 @@ El JSON para la página no lleva rutas ni contenido de archivos. Una respuesta c
 
 ## Qué demuestran las pruebas y qué no
 
-48 pruebas (`engine/tests/analysis.rs`) usan un host simulado y ejecutan el guion real con `/bin/sh` sobre un HOME inventado, con herramientas y shells de imitación. Cubren los rechazos, los estados, los fallos de la shell, NVM con carga diferida, las copias, los nombres falsificados, la cancelación y las respuestas dañadas.
+59 pruebas (`engine/tests/analysis.rs`) usan un host simulado y ejecutan el guion real con `/bin/sh` sobre un HOME inventado, con herramientas y shells de imitación. Los programas de este equipo no cuentan, salvo los de las carpetas estándar cuando falla la shell. Cubren los rechazos, los estados, los fallos de la shell, NVM con carga diferida, las copias, los nombres falsificados, la cancelación y las respuestas dañadas.
 
 No demuestran: archivos de inicio reales con bash, zsh o fish; Homebrew, NVM, `dpkg` y snap reales; los montajes de Windows fuera de `/mnt` y la pregunta a `apt` por las carpetas unidas, comprobados solo leyendo el código; la respuesta y los tiempos de un `wsl.exe` real; ni que arrancar una distro así funcione como se espera.
 

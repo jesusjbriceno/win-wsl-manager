@@ -202,7 +202,7 @@ fn windows_drive_path_entries_never_count() {
     let (_temp, fake) = Fake::new();
     // The stand-in login shell answers with a PATH whose second entry is a Windows drive.
     fake.set_shell(&format!(
-        "#!/bin/sh\nprintf '\\037%s\\036\\n' \"{}:/mnt/c/tools\"\n",
+        "#!/bin/sh\nprintf '\\037%s\\036\\n' \"{}:/mnt/c/tools\"\nprintf '\\034\\n\\035\\n'\n",
         fake.bin().display()
     ));
     let result = analyse(&fake, &["git"], true).unwrap();
@@ -345,13 +345,13 @@ fn f4_a_background_program_cannot_hold_the_answer() {
 }
 
 #[test]
-fn f5_a_command_known_only_by_the_shell_is_ready_and_noted() {
+fn f5_a_command_known_only_by_the_shell_without_a_program_is_not_checked() {
     let (_temp, fake) = Fake::new();
     // The lazy NVM case: the shell knows `node` as a function; there is no file in PATH
     // or in the known places. The shell is asked, by name, which commands it knows.
     fake.set_shell("#!/bin/sh\nprintf '\\037%s\\036\\n' \"$WWM_LOGIN_PATH\"\nprintf '\\034\\n'\nprintf 'node\\tnode\n'\nprintf '\\035\\n'\n");
     let result = analyse(&fake, &["node"], true).unwrap();
-    assert_eq!(result.tools[0].state, ToolState::Ready);
+    assert_eq!(result.tools[0].state, ToolState::NotChecked);
     assert!(result.tools[0].notes.contains(&"loaded-by-shell"));
     assert_eq!(result.tools[0].origin, None);
     assert_eq!(result.tools[0].version, None);
@@ -400,6 +400,17 @@ fn g3_a_lazy_nvm_node_is_ready_with_its_version_and_origin() {
 }
 
 #[test]
+fn a_function_in_front_of_a_program_is_said() {
+    let (_temp, fake) = Fake::new();
+    fake.set_shell(&asking_shell("node() { :; }"));
+    fake.tool("node", "v18.1.0");
+    let result = analyse(&fake, &["node"], true).unwrap();
+    // The version is the program's; the terminal may be using another one.
+    assert_eq!(result.tools[0].state, ToolState::Ready);
+    assert_eq!(result.tools[0].notes, ["loaded-by-shell"]);
+}
+
+#[test]
 fn g4_a_tool_runs_with_its_own_folder_in_the_path() {
     let (_temp, fake) = Fake::new();
     let bin = fake.home_dir(".nvm/versions/node/v22.4.0/bin");
@@ -415,6 +426,134 @@ fn g6_a_folder_named_like_a_tool_is_not_the_tool() {
     fs::create_dir_all(fake.home_dir(".local/bin/npm")).unwrap();
     let result = analyse(&fake, &["npm"], true).unwrap();
     assert_eq!(result.tools[0].state, ToolState::Missing);
+}
+
+#[test]
+fn i1_the_program_the_shell_names_counts_even_if_its_path_entry_is_odd() {
+    let (_temp, fake) = Fake::new();
+    // bash accepts `~` inside PATH: the entry cannot be searched, but the shell names the file.
+    let bin = fake.home_dir("tools/bin");
+    fake.stand_in_at(&bin, "opencode", "#!/bin/sh\nprintf '1.2.3\\n'\n");
+    fake.set_shell("#!/bin/sh\nprintf '\\037~/tools/bin\\036\\n\\034\\nopencode\\t%s\\n\\035\\n' \"$HOME/tools/bin/opencode\"\n");
+    let result = analyse(&fake, &["opencode"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::Ready);
+    assert_eq!(result.tools[0].version.as_deref(), Some("1.2.3"));
+}
+
+#[test]
+fn i2_an_alias_to_nothing_is_never_ready() {
+    let (_temp, fake) = Fake::new();
+    fake.set_shell(&asking_shell("alias opencode='opencode --port 1'"));
+    let result = analyse(&fake, &["opencode"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::NotChecked);
+    // Installed where the terminal does not look: the alias does not make it work.
+    let bin = fake.home_dir(".opencode/bin");
+    fake.stand_in_at(&bin, "opencode", "#!/bin/sh\nprintf '1.2.3\\n'\n");
+    let result = analyse(&fake, &["opencode"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::NotChecked);
+    // An alias with the whole path does.
+    fake.set_shell(&asking_shell("alias opencode='~/.opencode/bin/opencode --port 1'"));
+    let result = analyse(&fake, &["opencode"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::Ready);
+}
+
+#[test]
+fn i3_nothing_left_behind_can_hold_the_answer() {
+    for startup in ["sleep 60 &\nexit 0", "trap '' TERM\nsleep 60\nsleep 60"] {
+        let (_temp, fake) = Fake::new();
+        fake.set_shell(&asking_shell(startup));
+        fake.tool("git", "git version 2.43.0");
+        let started = std::time::Instant::now();
+        let result = analyse(&fake, &["git", "wget"], true).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30), "{startup}: {:?}", started.elapsed());
+        assert_eq!(result.login_shell, LoginShell::Failed, "{startup}");
+        // The standard folders of this machine are searched too, so only `git` is known.
+        assert_eq!(result.tools[0].state, ToolState::Ready, "{startup}");
+        assert_ne!(result.tools[1].state, ToolState::Missing, "{startup}");
+    }
+    // The same for a tool asked for its version.
+    let (_temp, fake) = Fake::new();
+    fake.stand_in("jq", "#!/bin/sh\nprintf 'jq-1.7\\n'\nsleep 60 &\n");
+    let started = std::time::Instant::now();
+    let result = analyse(&fake, &["jq"], true).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(result.tools[0].version.as_deref(), Some("1.7"));
+}
+
+#[test]
+fn a_careful_or_noisy_start_up_still_gives_the_answer() {
+    for startup in ["set -e", "set -u", "printf 'hello\\037there\\036\\n'"] {
+        let (_temp, fake) = Fake::new();
+        fake.set_shell(&asking_shell(startup));
+        fake.tool("git", "git version 2.43.0");
+        let result = analyse(&fake, &["git", "wget"], true).unwrap();
+        assert_eq!(result.login_shell, LoginShell::Ok, "{startup}");
+        assert_eq!(result.tools[0].state, ToolState::Ready, "{startup}");
+        assert_eq!(result.tools[1].state, ToolState::Missing, "{startup}");
+    }
+}
+
+#[test]
+fn a_windows_copy_earlier_in_the_path_does_not_hide_the_linux_one() {
+    let (_temp, fake) = Fake::new();
+    let first = fake.home_dir("first");
+    std::os::unix::fs::symlink("/mnt/c/nodejs/npm", first.join("npm")).unwrap();
+    fake.tool("npm", "10.8.1");
+    fake.set_shell("#!/bin/sh\nPATH=$HOME/first:$WWM_LOGIN_PATH\neval \"$4\"\n");
+    let result = analyse(&fake, &["npm"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::Ready);
+}
+
+#[test]
+fn h2_a_path_with_only_windows_folders_is_empty_not_the_standard_one() {
+    let (_temp, fake) = Fake::new();
+    fake.tool("git", "git version 2.43.0");
+    fake.set_shell("#!/bin/sh\nprintf '\\037/mnt/c/Windows\\036\\n\\034\\n\\035\\n'\n");
+    let result = analyse(&fake, &["git"], true).unwrap();
+    assert_eq!(result.login_shell, LoginShell::Ok);
+    assert_eq!(result.tools[0].state, ToolState::Missing);
+}
+
+#[test]
+fn h1_a_custom_windows_mount_root_is_left_out() {
+    let (_temp, fake) = Fake::new();
+    fake.tool("git", "git version 2.43.0");
+    // The rule itself, from the real script, with an invented mount list and a colon as IFS.
+    let script = analysis::ANALYSIS_SCRIPT;
+    let from = script.find("is_win_entry() ").unwrap();
+    let rule = &script[from..from + script[from..].find("\n)\n").expect("the rule ends alone") + 3];
+    let run = |path: &str| {
+        let text = format!("nl='\n'\nwinmounts='/a\n/win/c\n'\n{rule}IFS=:\nis_win_entry '{path}'");
+        Command::new("/bin/sh").arg("-c").arg(text).status().unwrap().success()
+    };
+    assert!(run("/win/c") && run("/win/c/nodejs/npm") && run("/a/x") && run("/mnt/d/x"));
+    assert!(!run("/win/cx") && !run("/usr/bin/npm") && !run("/mnt/data/x"));
+}
+
+#[test]
+fn h5_a_distro_that_could_not_be_entered_is_not_said_to_be_started() {
+    let (_temp, fake) = Fake::new();
+    fake.set_running_list(vec![]);
+    fake.set_behavior(vec![ScriptAnswer::Fails(1)]);
+    let result = analyse(&fake, &["git"], true).unwrap();
+    assert!(!result.started);
+    assert_eq!(result.tools[0].state, ToolState::NotChecked);
+}
+
+#[test]
+fn a_failed_distro_list_is_unreadable_not_a_renamed_distro() {
+    let (_temp, fake) = Fake::new();
+    fake.set_quiet_list("failed");
+    assert_eq!(analyse(&fake, &["git"], true).unwrap_err().code, "state-unreadable");
+    assert_eq!(fake.exec_runs(), 0);
+}
+
+#[test]
+fn nothing_ticked_enters_nothing() {
+    let (_temp, fake) = Fake::new();
+    let error = analyse(&fake, &[], true).unwrap_err();
+    assert_eq!(error.code, "nothing-chosen");
+    assert!(fake.runs().is_empty());
 }
 
 #[test]
@@ -479,6 +618,7 @@ fn forged_names_cannot_forge_facts() {
     // A version that tries to smuggle whole fact lines, with tabs and a newline.
     // Above jq's documented minimum, so the escaped smuggled value itself stays "ready".
     fake.stand_in("jq", "#!/bin/sh\nprintf '9.9.9\\twhere\\tbash\\t/tmp/b\\n'\n");
+    fake.tool("nvim", "NVIM v0.9.5");
     // A configuration folder whose NAME tries the same.
     let config = fake.home_dir(".config");
     fs::create_dir_all(config.join("evil\nwhere\tgit\t-")).unwrap();
@@ -497,7 +637,7 @@ fn forged_names_cannot_forge_facts() {
 #[test]
 fn greeting_noise_is_ignored() {
     let (_temp, fake) = Fake::new();
-    fake.set_shell("#!/bin/sh\nprintf 'Welcome to Ubuntu 24.04!\\n'\nprintf 'Last login: never\\n'\nprintf 'some prompt noise\\n'\nprintf '\\037%s\\036\\n' \"$WWM_LOGIN_PATH\"\n");
+    fake.set_shell("#!/bin/sh\nprintf 'Welcome to Ubuntu 24.04!\\n'\nprintf 'Last login: never\\n'\nprintf 'some prompt noise\\n'\nPATH=$WWM_LOGIN_PATH\neval \"$4\"\n");
     fake.tool("git", "git version 2.43.0");
     let result = analyse(&fake, &["git"], true).unwrap();
     assert_eq!(result.tools[0].state, ToolState::Ready);
@@ -508,7 +648,7 @@ fn greeting_noise_is_ignored() {
 fn a_shell_that_replaces_path_still_counts() {
     let (_temp, fake) = Fake::new();
     // The login shell answers with ITS PATH: only the user bin dir survives.
-    fake.set_shell("#!/bin/sh\nprintf '\\037%s\\036\\n' \"$HOME/bin\"\n");
+    fake.set_shell("#!/bin/sh\nprintf '\\037%s\\036\\n' \"$HOME/bin\"\nprintf '\\034\\n\\035\\n'\n");
     fake.tool("git", "git version 2.43.0");
     let home_bin = fake.home_dir("bin");
     fake.stand_in_at(&home_bin, "git", "#!/bin/sh\ncase \"$*\" in\n  *--version*) printf 'git version 2.43.0\\n' ;;\nesac\nexit 0\n");
@@ -724,7 +864,8 @@ struct Fake(Rc<Inner>);
 
 static FAKE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-const SHELL_NORMAL: &str = "#!/bin/sh\nprintf '\\037%s\\036\\n' \"$WWM_LOGIN_PATH\"\n";
+/// A login shell that really answers the script's question.
+const SHELL_NORMAL: &str = "#!/bin/sh\nPATH=$WWM_LOGIN_PATH\neval \"$4\"\n";
 
 impl Fake {
     fn new() -> (FakeTemp, Fake) {
@@ -761,7 +902,7 @@ impl Fake {
     }
 
     fn home(&self) -> PathBuf {
-        self.0.base.join("home")
+        self.0.base.join("my home")
     }
 
     fn home_dir(&self, rel: &str) -> PathBuf {
@@ -889,7 +1030,7 @@ impl Fake {
                 }
             };
             return Ok(CommandOutput {
-                exit_code: Some(0),
+                exit_code: Some(i32::from(text == "failed")),
                 stdout: text.into_bytes(),
                 stderr: vec![],
                 timed_out: false,
@@ -913,7 +1054,13 @@ impl Fake {
             ScriptAnswer::Real => {
                 let exec = args.iter().position(|arg| arg == "--exec").expect("--exec");
                 // args: -d NAME --exec /bin/sh -c SCRIPT sh BUDGET ID...
-                let script = args[exec + 3].clone();
+                // The machine-wide folders are invented too: nothing installed here counts.
+                let root = self.0.base.join("root").display().to_string();
+                let mut script = args[exec + 3].clone();
+                for dir in ["/opt/", "/usr/local/", "/snap/", "/home/linuxbrew/", "/usr/share/fonts"] {
+                    script = script.replace(dir, &format!("{root}{dir}"));
+                }
+                let script = script.replace("/usr/bin /bin ", &format!("{root}/usr/bin "));
                 let ids = args[exec + 6..].to_vec();
                 let out = Command::new("/bin/sh")
                     .arg("-c")

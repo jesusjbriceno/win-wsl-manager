@@ -291,10 +291,13 @@ export npm_config_logs_max=0 npm_config_update_notifier=false PYTHONDONTWRITEBYT
 budget=${1:-0}; shift
 
 t0=$(date +%s 2>/dev/null)
+nl='
+'
 time_left() {
   [ "$budget" -ge 1 ] || return 1
   now=$(date +%s 2>/dev/null)
-  [ -n "$now" ] || return 0
+  ## Without a clock nothing says there is time left.
+  [ -n "$t0" ] && [ -n "$now" ] || return 1
   [ "$((now - t0))" -lt "$budget" ]
 }
 
@@ -308,22 +311,24 @@ winmounts=
 if [ -r /proc/mounts ]; then
   while IFS=' ' read -r dev mp fstype rest; do
     case $fstype in
-      9p|drvfs|virtiofs) winmounts="$winmounts $mp " ;;
+      9p|drvfs|virtiofs) winmounts="$winmounts$mp$nl" ;;
     esac
   done < /proc/mounts
 fi
 
-is_win_entry() { # path, already link-followed
+## Its own subshell: it is also called while a PATH is being split by colons.
+is_win_entry() (
   case $1 in
-    /mnt/[a-zA-Z]/*|/mnt/[a-zA-Z]) return 0 ;;
+    /mnt/[a-zA-Z]/*|/mnt/[a-zA-Z]) exit 0 ;;
   esac
+  IFS=$nl; set -f
   for m in $winmounts; do
     case $1 in
-      "$m"/*|"$m") return 0 ;;
+      "$m"/*|"$m") exit 0 ;;
     esac
   done
-  return 1
-}
+  exit 1
+)
 
 uid=$(id -u 2>/dev/null)
 out user - "$(esc "${uid:-?}")"
@@ -334,55 +339,49 @@ shell=$(getent passwd "$user_name" 2>/dev/null | cut -d: -f7)
 
 ## The user's own shell is asked once, bounded; a greeting or a hang cannot forge facts
 ## because only the text between the marker characters is read (N4). The time limit ends
-## with KILL, because an interactive shell ignores TERM (F4); the answer is read through a
-## filter that quits at the end marker (`sed`, because mawk waits for a full buffer), so a background program left by the start-up files
-## and holding the output cannot hold the answer either (F4). After the PATH the shell is
-## asked, by name, which commands it knows — a function or an alias is a command too (F5).
-m1=$(printf '\037'); m2=$(printf '\036'); m3=$(printf '\034'); m4=$(printf '\035')
+## with KILL, because an interactive shell ignores TERM. `sed` quits at the end marker (mawk
+## would wait for a full buffer), and a mark of our own follows `timeout`: programs left behind
+## by the start-up files may hold the output open, but not the answer (F4). After the PATH the
+## shell is asked, by name, which commands it knows (F5); `|| true` survives a `set -e`.
+m1=$(printf '\037'); m2=$(printf '\036'); m3=$(printf '\034'); m4=$(printf '\035'); m5=$(printf '\027')
 answer=
 if [ -n "$shell" ] && time_left && command -v timeout >/dev/null 2>&1; then
-  answer=$(timeout -k 2 10 "$shell" -l -i -c 'printf "\037%s\036\n" "$PATH"
+  answer=$({ timeout -k 2 10 "$shell" -l -i -c 'printf "\037%s\036\n" "$PATH"
 printf "\034\n"
-printf "\nbash\t"; command -v bash
-printf "\ngit\t"; command -v git
-printf "\ncurl\t"; command -v curl
-printf "\nwget\t"; command -v wget
-printf "\njq\t"; command -v jq
-printf "\nripgrep\t"; command -v rg
-printf "\nfd\t"; command -v fd
-printf "\nfd\t"; command -v fdfind
-printf "\nfzf\t"; command -v fzf
-printf "\nzoxide\t"; command -v zoxide
-printf "\neza\t"; command -v eza
-printf "\nstarship\t"; command -v starship
-printf "\nlazygit\t"; command -v lazygit
-printf "\ndelta\t"; command -v delta
-printf "\nfastfetch\t"; command -v fastfetch
-printf "\nghostty\t"; command -v ghostty
-printf "\nnode\t"; command -v node
-printf "\nnpm\t"; command -v npm
-printf "\npython3\t"; command -v python3
-printf "\npip3\t"; command -v pip3
-printf "\ngo\t"; command -v go
-printf "\ndotnet\t"; command -v dotnet
-printf "\nopencode\t"; command -v opencode
-printf "\nneovim\t"; command -v nvim
-printf "\n\035\n"' </dev/null 2>/dev/null | sed "/$m4/q")
-elif [ -n "$shell" ] && time_left; then
-  answer=$("$shell" -l -i -c 'printf "\037%s\036\n" "$PATH"' </dev/null 2>/dev/null)
+printf "\nbash\t"; command -v bash || true
+printf "\ngit\t"; command -v git || true
+printf "\ncurl\t"; command -v curl || true
+printf "\nwget\t"; command -v wget || true
+printf "\njq\t"; command -v jq || true
+printf "\nripgrep\t"; command -v rg || true
+printf "\nfd\t"; command -v fd || true
+printf "\nfd\t"; command -v fdfind || true
+printf "\nfzf\t"; command -v fzf || true
+printf "\nzoxide\t"; command -v zoxide || true
+printf "\neza\t"; command -v eza || true
+printf "\nstarship\t"; command -v starship || true
+printf "\nlazygit\t"; command -v lazygit || true
+printf "\ndelta\t"; command -v delta || true
+printf "\nfastfetch\t"; command -v fastfetch || true
+printf "\nghostty\t"; command -v ghostty || true
+printf "\nnode\t"; command -v node || true
+printf "\nnpm\t"; command -v npm || true
+printf "\npython3\t"; command -v python3 || true
+printf "\npip3\t"; command -v pip3 || true
+printf "\ngo\t"; command -v go || true
+printf "\ndotnet\t"; command -v dotnet || true
+printf "\nopencode\t"; command -v opencode || true
+printf "\nneovim\t"; command -v nvim || true
+printf "\n\035\n"' </dev/null 2>/dev/null; printf '\n%s\n' "$m5"; } | sed -e "/$m4/q" -e "/$m5/q")
 fi
-lpath=
+## Only a whole answer counts: cut before the end mark, what it does not name is unknown.
+lpath=; cmdblock=
 case $answer in
-  *"$m1"*"$m2"*)
-    lpath=${answer#*"$m1"}
-    lpath=${lpath%"$m2"*}
-    ;;
-esac
-cmdblock=
-case $answer in
-  *"$m3"*"$m4"*)
-    cmdblock=${answer#*"$m3"}
-    cmdblock=${cmdblock%"$m4"*}
+  *"$m1"*"$m2"*"$m3"*"$m4"*)
+    lpath=${answer##*"$m1"}
+    lpath=${lpath%%"$m2"*}
+    cmdblock=${answer##*"$m3"}
+    cmdblock=${cmdblock%%"$m4"*}
     ;;
 esac
 shellstate=failed
@@ -407,14 +406,54 @@ out shell - "$shellstate"
 
 ## With the shell failed, the standard PATH is searched instead (F1); the engine then reads
 ## a tool found there as ready, and one found only in a known place or nowhere as not checked.
-in_path() {
-  if [ "$shellstate" = ok ] && [ -n "$lfiltered" ]; then search=$lfiltered; else search=$PATH; fi
-  [ -n "$search" ] || return 1
-  old=$PATH
-  PATH=$search
-  found=$(command -v "$1" 2>/dev/null)
-  PATH=$old
-  [ -n "$found" ] && printf '%s' "$found"
+in_path() (
+  if [ "$shellstate" = ok ]; then search=$lfiltered; else search=$PATH; fi
+  IFS=:; set -f
+  for entry in $search; do
+    case $entry in /*) ;; *) continue ;; esac
+    [ -f "$entry/$1" ] && [ -x "$entry/$1" ] || continue
+    ## A link to a Windows program does not hide a Linux one further on (F7).
+    is_win_entry "$(real_of "$entry/$1")" && continue
+    printf '%s' "$entry/$1"
+    exit 0
+  done
+  exit 1
+)
+
+## What the shell said about one component, one answer per line: a path, a name or an alias.
+said() { printf '%s\n' "$cmdblock" | sed -n "s/^$1	//p"; }
+
+## The program the shell itself names, as a path or as an alias to a path. It covers what
+## cannot be searched for, like the `~` that bash accepts inside PATH.
+shell_file() {
+  said "$1" | {
+    while IFS= read -r a; do
+      case $a in
+        "alias "*=*) a=${a#*=}; a=${a#[\'\"]}; a=${a%% *}; a=${a%[\'\"]} ;;
+      esac
+      case $a in "~/"*) a=$HOME/${a#"~/"} ;; esac
+      case $a in /*) ;; *) continue ;; esac
+      [ -f "$a" ] && [ -x "$a" ] || continue
+      is_win_entry "$(real_of "$a")" && continue
+      printf '%s' "$a"
+      exit 0
+    done
+    exit 1
+  }
+}
+
+## The shell knows the name without a file behind it: `f` a function, `a` an alias (F5).
+shellknows() {
+  said "$1" | {
+    while IFS= read -r a; do
+      case $a in
+        ''|/*) ;;
+        "alias "*) printf a; exit 0 ;;
+        *) printf f; exit 0 ;;
+      esac
+    done
+    exit 1
+  }
 }
 
 known_place() {
@@ -483,15 +522,13 @@ origin_of() {
 
 ## Runs a tool, bounded, with its own folder and the user's PATH first: the npm of NVM needs
 ## the node next to it.
-ask() (
+## A program it leaves behind cannot hold the answer. Without `timeout` nothing is run.
+ask() {
+  command -v timeout >/dev/null 2>&1 || return 0
   tool=$1; shift
-  tpath="${tool%/*}:${lfiltered:+$lfiltered:}$PATH"
-  if command -v timeout >/dev/null 2>&1; then
-    PATH=$tpath exec "$(command -v timeout)" -k 2 10 "$tool" "$@" </dev/null 2>/dev/null
-  else
-    PATH=$tpath exec "$tool" "$@" </dev/null 2>/dev/null
-  fi
-)
+  { PATH="${tool%/*}:${lfiltered:+$lfiltered:}$PATH" timeout -k 2 10 "$tool" "$@" </dev/null 2>/dev/null
+    printf '\n%s\n' "$m5"; } | sed -n -e "/$m5/q" -e p
+}
 
 ## `apt` is only claimed when the package database confirms the file (E4); merged folders
 ## count too, so a file under /bin is also asked for without /usr (F9).
@@ -511,14 +548,6 @@ version_of() { # $1: binary, $2: id — the first lines only, with a length limi
     *) vopt=--version ;;
   esac
   ask "$1" "$vopt" | head -n 3 | head -c 400
-}
-
-## The shell knows the command by name (a function or an alias): one line per question in the
-## captured block, `id<TAB>answer`, empty when unknown. A path is a file, not a function: the
-## files are looked for on disk, where the Windows ones are left out (F5).
-shellknows() {
-  [ -n "$cmdblock" ] || return 1
-  printf '%s\n' "$cmdblock" | grep -q "^$1	[^/]"
 }
 
 ## Every other copy of the tool, in the PATH, the system folders and the known places (F6):
@@ -541,15 +570,18 @@ add_copy() { # id, candidate, primary_real
   r=$(real_of "$2")
   is_win_entry "$r" && return 0
   [ "$r" = "$3" ] && return 0
-  case " $cseen " in *" $r "*) return 0 ;; esac
-  cseen="$cseen $r"
+  case "$nl$cseen" in *"$nl$r$nl"*) return 0 ;; esac
+  cseen="$cseen$r$nl"
   out copy "$1" "$(origin_of "$r")"
 }
 copies_of() { # id, primary_real
+  dirs=$(scan_dirs)
   for name in $(bin_names "$1"); do
-    for d in $(scan_dirs); do
+    oldifs=$IFS; IFS=$nl; set -f
+    for d in $dirs; do
       [ -f "$d/$name" ] && [ -x "$d/$name" ] && add_copy "$1" "$d/$name" "$2"
     done
+    IFS=$oldifs; set +f
     p=$(in_path "$name")
     [ -n "$p" ] && add_copy "$1" "$p" "$2"
   done
@@ -584,6 +616,8 @@ for id in "$@"; do
       ;;
     *)
       found=$(find_in path "$id"); k=
+      [ -n "$found" ] || found=$(shell_file "$id")
+      byshell=$(shellknows "$id")
       [ -n "$found" ] || { k=$(find_in place "$id"); found=$k; }
       if [ -n "$found" ]; then
         r=$(real_of "$found")
@@ -591,18 +625,17 @@ for id in "$@"; do
         is_win_entry "$r" && found= && k=
       fi
       if [ -z "$found" ]; then
-        ## Known by the shell but not on disk (a function or an alias) is still ready (F5).
-        if shellknows "$id"; then out cmd "$id" -; else out none "$id" -; fi
+        ## A name the shell knows with no program behind it proves nothing (F5).
+        if [ -n "$byshell" ]; then out cmd "$id" "$byshell"; else out none "$id" -; fi
         continue
       fi
       ## `where`: in the searched PATH. `known`: only in a known place (N5).
       if [ -n "$k" ]; then
         out known "$id" -
-        ## Loaded by the shell on first use, like NVM often is: the terminal does find it.
-        shellknows "$id" && out cmd "$id" -
       else
         out where "$id" -
       fi
+      [ -n "$byshell" ] && out cmd "$id" "$byshell"
       out origin "$id" "$(origin_of "$r")"
       out apt "$id" "$(is_apt "$r" && printf y || printf n)"
       cseen=
@@ -632,7 +665,7 @@ for id in "$@"; do
           if [ -n "$HOME" ] && [ -d "$HOME/.config" ]; then
             for d in "$HOME/.config"/*/; do
               [ -f "${d}init.lua" ] || [ -f "${d}init.vim" ] || continue
-              name=${d%/}; name=${name##*/}
+              name=${d%/}; name=$(printf '%s' "${name##*/}" | tr '\037' '?')
               [ -n "$configs" ] && configs="$configs$m1"
               configs="$configs$(esc "$name")"
             done
@@ -676,9 +709,16 @@ fn ticked_tools(ids: &[String]) -> Result<Vec<(&'static str, &'static str)>, Sto
 /// One `--list` answer: names, or `None` when the answer is unreadable, late, cut or the
 /// analysis was cancelled — never guessed (A2/A3 pattern of the backup search).
 fn list_names(host: &dyn Host, args: &[&str], timeout: Duration, cancel: &Cancel) -> Option<Vec<String>> {
+    // Asking for the running ones may exit with an error when there are none.
+    let may_fail = args.contains(&"--running");
     let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     match host.run_read_only_until_cancelled(&args, timeout, cancel) {
-        Ok(output) if !output.timed_out && !output.truncated && !cancel.is_cancelled() => Some(
+        Ok(output)
+            if !output.timed_out
+                && !output.truncated
+                && !cancel.is_cancelled()
+                && (may_fail || output.exit_code == Some(0)) =>
+        Some(
             decode_windows_text(&output.stdout)
                 .lines()
                 .map(|line| line.trim().to_string())
@@ -716,6 +756,9 @@ pub fn analyse(
     cancel: &Cancel,
 ) -> Result<Analysis, StoreError> {
     let ticked = ticked_tools(ids)?;
+    if ticked.is_empty() {
+        return Err(StoreError::new("nothing-chosen", "choose at least one component"));
+    }
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -800,8 +843,14 @@ pub fn analyse(
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    if let Some(facts) = facts {
-        apply_facts(&mut analysis, &facts);
+    match facts {
+        Some(facts) => apply_facts(&mut analysis, &facts),
+        // No answer: whether the distro was started at all is asked, not supposed.
+        None if analysis.started => {
+            let running = list_names(host, &["--list", "--running", "--quiet"], LIST_TIMEOUT, cancel);
+            analysis.started = running.is_some_and(|names| names.contains(&analysis.name));
+        }
+        None => {}
     }
     Ok(analysis)
 }
@@ -905,7 +954,8 @@ fn parse_facts(stdout: &[u8], ticked: &[(&'static str, &'static str)]) -> Option
 
 fn value_ok(key: &str, value: &str) -> bool {
     match key {
-        "where" | "known" | "none" | "miss" | "cmd" | "fonts" => value == "-",
+        "where" | "known" | "none" | "miss" | "fonts" => value == "-",
+        "cmd" => value == "f" || value == "a",
         "apt" | "gitname" | "gitemail" | "sdk" => value == "y" || value == "n",
         "shell" => value == "ok" || value == "failed",
         "user" => value.bytes().all(|b| b.is_ascii_digit()) || value == "?",
@@ -956,12 +1006,10 @@ fn apply_facts(analysis: &mut Analysis, facts: &Facts) {
         if !in_path && !in_place && !by_shell {
             continue; // no answer for this component: not checked, never missing (N5)
         }
-        // F5: the shell knows the command by name but no file was found anywhere — it is a
-        // function or an alias, and the terminal does find it: ready, with its note.
+        // F5: the shell knows the name, but no program was found behind it: it may work or
+        // not, so it is neither ready nor missing.
         if by_shell && !in_path && !in_place {
-            tool.state = ToolState::Ready;
             tool.notes = vec!["loaded-by-shell"];
-            tool.copies = copy_words(facts, id);
             continue;
         }
         tool.origin = if facts.get("apt", id) == Some("y") {
@@ -983,7 +1031,13 @@ fn apply_facts(analysis: &mut Analysis, facts: &Facts) {
                 ToolState::NotChecked
             }
         } else if by_shell {
-            ToolState::Ready
+            // A function in front of NVM's own program is its lazy loading: the terminal finds
+            // it on first use. Any other name may not reach the program found.
+            if tool.origin == Some("NVM") && facts.get("cmd", id) == Some("f") && tool.version.is_some() {
+                ToolState::Ready
+            } else {
+                ToolState::NotChecked
+            }
         } else if shell_ok {
             ToolState::NotFoundByTerminal
         } else {
