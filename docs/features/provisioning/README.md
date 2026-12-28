@@ -50,6 +50,7 @@ status: draft
 | [`gaps-and-decisions.md`](gaps-and-decisions.md) | Actual-vs-proposed gaps, contradictions, safe resolution, open decisions, staged first vertical slice |
 | [`durable-core.md`](durable-core.md) | Implemented G2 library: flow, guarantees and limits |
 | [`wsl-provisioning.md`](wsl-provisioning.md) | G3 preview: steps for WSL2 and a new distro, and how Windows steps will be recorded |
+| [`analysis.md`](analysis.md) | Implemented engine part T5a: read-only analysis of one existing distro (groups, states, versions, origins, notes) |
 | [`verification.md`](verification.md) | Reproducible checks, read ranges, limitations, S1–S3 coverage |
 
 ## Español
@@ -86,4 +87,5 @@ status: draft
 | [`gaps-and-decisions.md`](gaps-and-decisions.md) | Diferencias real-vs-propuesto, contradicciones, resolución segura, decisiones abiertas, primer corte vertical por etapas |
 | [`durable-core.md`](durable-core.md#núcleo-durable-g2) | Biblioteca G2 implementada: flujo, garantías y límites |
 | [`wsl-provisioning.md`](wsl-provisioning.md#wsl2-y-distro-g3) | Vista previa de G3: pasos para WSL2 y una distro nueva, y cómo se registrarán los pasos de Windows |
+| [`analysis.md`](analysis.md#análisis-de-una-distro-existente-t5a) | Parte del motor T5a implementada: análisis de solo lectura de una distro existente (grupos, estados, versiones, orígenes, notas) |
 | [`verification.md`](verification.md) | Comprobaciones reproducibles, rangos leídos, limitaciones, cobertura de S1–S3 |

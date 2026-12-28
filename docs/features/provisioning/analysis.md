@@ -1,0 +1,129 @@
+# Analysis of an existing distro (T5a)
+
+*[Español](#análisis-de-una-distro-existente-t5a)*
+
+`engine/src/analysis.rs` looks at **one existing distro**, only for the components the user ticked, and says for each one its state, version, origin, notes and other copies. It installs and changes nothing. The window is not built yet. **Nothing here has been run against a real distro or a real Windows yet.**
+
+## What it does
+
+`groups()` gives the components in four groups; only the first one is ticked by default:
+
+| Group | Components |
+|---|---|
+| basic | `bash`, `git`, `curl`, `wget`, `jq` |
+| terminal | `ripgrep`, `fd`, `fzf`, `zoxide`, `eza`, `starship`, `lazygit`, `delta`, `fastfetch`, `ghostty`, `nerd-font` |
+| development | `node`, `npm`, `python3`, `pip3`, `go`, `dotnet`, `opencode` |
+| editor | `neovim` |
+
+`analyse(host, guid, ids, allow_start, limits, cancel)`:
+
+1. Refuses an unknown component, an unknown GUID or a renamed distro before entering anything.
+2. Asks WSL which distros are running right before entering. A stopped one gives `needs-start`; it is started only with `allow_start`, and the result says so (`started`).
+3. Enters as the distro's **default user**, never `-u root`, so no password is asked. If that user is root the result says so (`defaultUserRoot`).
+4. Runs one constant script with `/bin/sh`, starting at `/` so that `git` does not read a repository's settings.
+
+## States
+
+| State | Meaning |
+|---|---|
+| `ready` | The terminal finds it and it gives its version |
+| `old` | Below an agreed minimum. **None is agreed yet**, so nothing is old today |
+| `not-found-by-terminal` | Installed in a known folder, but the terminal does not find it |
+| `missing` | Found nowhere |
+| `not-checked` | Error, time limit, cancelled, unreadable answer or version. Never shown as missing |
+
+## How each answer is found
+
+- **The user's PATH.** Their own login shell is asked once, so Homebrew, NVM and user folders are seen as in a real terminal. **This runs the user's start-up files**, such as `.bashrc`, and the page must say so. Greetings do not matter: only the text between markers is read. A shell that hangs is ended after 10 seconds, and a background program it leaves behind cannot hold the answer.
+- **If the shell fails** (`loginShell: failed`), the standard folders are searched instead. What is found there is ready; the rest is not checked, because calling it missing would be a guess.
+- **Commands loaded by the shell.** NVM is often a function that loads `node` on first use. The same question asks the shell which commands it knows by name; a function or an alias counts as ready with the note `loaded-by-shell`. If the shell answers with a path, that is a file and is looked for on disk.
+- **Windows programs never count** as installed in Linux: entries under `/mnt/<letter>` or in a `9p`, `drvfs` or `virtiofs` mount are left out, also after following links.
+- **Known folders**: Homebrew, NVM, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/go/bin`, `~/.dotnet`, `~/.opencode/bin`, `~/.fzf/bin`, `/opt`, `/usr/local` (also `/usr/local/go/bin`) and snap.
+- **Origin**, as a word and never a path: `apt` only when `dpkg` confirms the file; otherwise Homebrew, NVM, user folder, `/opt`, `/usr/local`, snap or system. `copies` lists the origins of other copies of the same tool.
+- **Version**: each tool is asked with its own version option, with its own folder in the PATH (NVM's `npm` needs the `node` next to it). Only the number is kept.
+- **Names**: `rg` is `ripgrep`, `nvim` is `neovim`, and Ubuntu's `fdfind` is `fd`.
+- **Notes**: `git-no-name`, `git-no-email`, `dotnet-no-sdk`, `nvim-configs`. Neovim lists the folder names under `~/.config` that hold an `init.lua` or `init.vim`; none is assumed.
+- **Nerd Fonts**: by font file names in the user's and the system's font folders.
+
+`other_program(name)` marks Docker Desktop's distros so that the page does not offer them by default. No other name is special.
+
+The JSON for the page carries no paths and no file contents. An answer with any unexpected line is rejected whole.
+
+`detect_tools` (`lib.rs`) and `plan.rs` are older and different: they read the package list and fixed folders, and do not see Homebrew, NVM or user folders. They are unchanged because other commands use them.
+
+## What the tests prove and what they do not
+
+48 tests (`engine/tests/analysis.rs`) use a simulated host, and run the real script with `/bin/sh` on an invented HOME with stand-in tools and shells. They cover the refusals, the states, the shell's failures, lazy NVM, copies, forged names, cancelling and damaged answers.
+
+They do not prove: real start-up files with bash, zsh or fish; real Homebrew, NVM, `dpkg` and snap; Windows mounts outside `/mnt` and the `apt` question for merged folders, checked only by reading; the answer and timing of a real `wsl.exe`; or that starting a distro this way works as expected.
+
+## Limits
+
+- 10 seconds per question to WSL; 120 for the script, which stops asking 30 seconds before so that its answer is never lost. The rest is `not-checked`.
+- The script writes nothing itself. The start-up files, or a tool when asked for its version, may write their own logs or caches; they are told not to where they have an option for it.
+- It runs programs found in the user's folders, as that user, only to ask their version.
+
+# Análisis de una distro existente (T5a)
+
+*[English](#analysis-of-an-existing-distro-t5a)*
+
+`engine/src/analysis.rs` examina **una distro existente**, solo para los componentes que el usuario ha marcado, y dice de cada uno su estado, versión, origen, notas y otras copias. No instala ni cambia nada. La ventana todavía no está hecha. **Nada de esto se ha ejecutado aún contra una distro real ni en un Windows real.**
+
+## Qué hace
+
+`groups()` da los componentes en cuatro grupos; solo el primero viene marcado:
+
+| Grupo | Componentes |
+|---|---|
+| básico | `bash`, `git`, `curl`, `wget`, `jq` |
+| terminal | `ripgrep`, `fd`, `fzf`, `zoxide`, `eza`, `starship`, `lazygit`, `delta`, `fastfetch`, `ghostty`, `nerd-font` |
+| desarrollo | `node`, `npm`, `python3`, `pip3`, `go`, `dotnet`, `opencode` |
+| editor | `neovim` |
+
+`analyse(host, guid, ids, allow_start, limits, cancel)`:
+
+1. Rechaza un componente desconocido, un GUID desconocido o una distro que ha cambiado de nombre antes de entrar en ninguna.
+2. Pregunta a WSL qué distros están en marcha justo antes de entrar. Una detenida da `needs-start`; solo se arranca con `allow_start`, y el resultado lo dice (`started`).
+3. Entra como el **usuario predeterminado** de la distro, nunca con `-u root`, así que no se pide contraseña. Si ese usuario es root, el resultado lo dice (`defaultUserRoot`).
+4. Ejecuta un único guion constante con `/bin/sh`, empezando en `/` para que `git` no lea la configuración de un repositorio.
+
+## Estados
+
+| Estado | Significado |
+|---|---|
+| `ready` | La terminal lo encuentra y da su versión |
+| `old` | Por debajo de un mínimo acordado. **Todavía no hay ninguno**, así que hoy nada es antiguo |
+| `not-found-by-terminal` | Instalado en una carpeta conocida, pero la terminal no lo encuentra |
+| `missing` | No está en ningún sitio |
+| `not-checked` | Error, límite de tiempo, cancelación, o respuesta o versión ilegible. Nunca se muestra como que falta |
+
+## Cómo se obtiene cada respuesta
+
+- **El PATH del usuario.** Se pregunta una vez a su propia shell de inicio, así que Homebrew, NVM y las carpetas del usuario se ven como en una terminal real. **Esto ejecuta sus archivos de inicio**, como `.bashrc`, y la página debe decirlo. Los saludos no importan: solo se lee el texto entre marcas. Una shell bloqueada se termina a los 10 segundos, y un programa que deje en segundo plano no puede retener la respuesta.
+- **Si la shell falla** (`loginShell: failed`), se buscan las carpetas estándar. Lo que está ahí está listo; el resto queda sin comprobar, porque decir que falta sería adivinar.
+- **Comandos que carga la shell.** NVM suele ser una función que carga `node` al usarlo por primera vez. En la misma pregunta, la shell dice qué comandos conoce por su nombre; una función o un alias cuenta como listo, con la nota `loaded-by-shell`. Si la shell responde con una ruta, es un archivo y se busca en el disco.
+- **Los programas de Windows nunca cuentan** como instalados en Linux: se descartan las entradas bajo `/mnt/<letra>` o en un montaje `9p`, `drvfs` o `virtiofs`, también después de seguir enlaces.
+- **Carpetas conocidas**: Homebrew, NVM, `~/.local/bin`, `~/bin`, `~/.cargo/bin`, `~/go/bin`, `~/.dotnet`, `~/.opencode/bin`, `~/.fzf/bin`, `/opt`, `/usr/local` (también `/usr/local/go/bin`) y snap.
+- **Origen**, como palabra y nunca como ruta: `apt` solo cuando `dpkg` confirma el archivo; si no, Homebrew, NVM, carpeta del usuario, `/opt`, `/usr/local`, snap o sistema. `copies` lista los orígenes de otras copias de la misma herramienta.
+- **Versión**: se pregunta a cada herramienta con su propia opción de versión y con su propia carpeta en el PATH (el `npm` de NVM necesita el `node` que tiene al lado). Solo se conserva el número.
+- **Nombres**: `rg` es `ripgrep`, `nvim` es `neovim` y el `fdfind` de Ubuntu es `fd`.
+- **Notas**: `git-no-name`, `git-no-email`, `dotnet-no-sdk`, `nvim-configs`. De Neovim se listan los nombres de las carpetas de `~/.config` que tienen un `init.lua` o `init.vim`; no se da ninguna por supuesta.
+- **Nerd Fonts**: por el nombre de los archivos en las carpetas de fuentes del usuario y del sistema.
+
+`other_program(name)` marca las distros de Docker Desktop para que la página no las ofrezca de entrada. Ningún otro nombre es especial.
+
+El JSON para la página no lleva rutas ni contenido de archivos. Una respuesta con cualquier línea inesperada se rechaza entera.
+
+`detect_tools` (`lib.rs`) y `plan.rs` son anteriores y distintos: leen la lista de paquetes y carpetas fijas, y no ven Homebrew, NVM ni las carpetas del usuario. No han cambiado, porque otros comandos los usan.
+
+## Qué demuestran las pruebas y qué no
+
+48 pruebas (`engine/tests/analysis.rs`) usan un host simulado y ejecutan el guion real con `/bin/sh` sobre un HOME inventado, con herramientas y shells de imitación. Cubren los rechazos, los estados, los fallos de la shell, NVM con carga diferida, las copias, los nombres falsificados, la cancelación y las respuestas dañadas.
+
+No demuestran: archivos de inicio reales con bash, zsh o fish; Homebrew, NVM, `dpkg` y snap reales; los montajes de Windows fuera de `/mnt` y la pregunta a `apt` por las carpetas unidas, comprobados solo leyendo el código; la respuesta y los tiempos de un `wsl.exe` real; ni que arrancar una distro así funcione como se espera.
+
+## Límites
+
+- 10 segundos por pregunta a WSL; 120 para el guion, que deja de preguntar 30 segundos antes para no perder nunca su respuesta. El resto queda en `not-checked`.
+- El guion en sí no escribe nada. Los archivos de inicio, o una herramienta al preguntarle la versión, pueden escribir sus propios registros o cachés; se les pide que no lo hagan cuando tienen una opción para ello.
+- Ejecuta programas de las carpetas del usuario, como ese usuario, solo para preguntarles la versión.

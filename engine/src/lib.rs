@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod apply;
 pub mod backup;
 pub mod guest;
