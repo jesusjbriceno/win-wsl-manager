@@ -226,7 +226,8 @@ struct ManifestEntry {
 }
 
 /// The preview (B3): changes nothing, refuses what cannot be backed up honestly. Cancelling
-/// stops the ACL search; the result of the cancelled ones is "not checked", never "none".
+/// while the disks are measured is an error (`cancelled`); later it stops the ACL
+/// search, and the result of the cancelled ones is "not checked", never "none".
 pub fn plan(host: &dyn Host, destination: &Path, cancel: &Cancel) -> Result<BackupPlan> {
     plan_with_limits(host, destination, AclLimits::default(), cancel)
 }
@@ -267,6 +268,10 @@ pub fn plan_with_limits(host: &dyn Host, destination: &Path, limits: AclLimits, 
         let size = measure(host, &entry.guid, &entry.name)?;
         needed = needed.saturating_add(size);
         distros.push(BackupDistro { guid: entry.guid.clone(), name: entry.name.clone(), size, acls: Acl::NotChecked });
+        // Each measure can take seconds: a cancel is honoured between them.
+        if cancel.is_cancelled() {
+            return Err(StoreError::new("cancelled", "the preparation was cancelled"));
+        }
     }
     let free = host
         .free_space(destination)

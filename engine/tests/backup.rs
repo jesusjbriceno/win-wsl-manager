@@ -1655,6 +1655,33 @@ fn the_acl_search_stops_at_its_time_limits() {
     assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked);
 }
 
+/// Cancelling while the first disk is measured: the other ones, and the free space, are not
+/// asked (each can take ten seconds).
+#[test]
+fn a_cancel_while_measuring_measures_no_further_disk() {
+    let (_temp, fake) = Fake::new("a5-cancel-measure");
+    fake.two_distros();
+    let flag = || std::sync::atomic::AtomicBool::new(false);
+    let gate = std::sync::Arc::new((flag(), flag()));
+    *fake.0.measure_gate.borrow_mut() = Some(gate.clone());
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    thread::spawn(move || {
+        while !gate.0.load(std::sync::atomic::Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        waiter.cancel();
+        gate.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let free = std::sync::Arc::new((flag(), flag()));
+    *fake.0.free_gate.borrow_mut() = Some(free.clone());
+    free.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = backup::plan(&fake, &fake.destination(), &cancel).unwrap_err();
+    assert_eq!(error.code, "cancelled");
+    assert!(!free.0.load(std::sync::atomic::Ordering::SeqCst), "the free space was asked after the cancel");
+    assert!(fake.read_only_calls().is_empty());
+}
+
 /// Cancelling while WSL is asked which distros are running: no search starts after it.
 #[test]
 fn a_cancel_while_asking_what_is_running_starts_no_search() {

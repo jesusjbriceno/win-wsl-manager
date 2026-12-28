@@ -1531,6 +1531,25 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
 
+    /// The real host really kills what it waits for, not only the simulated one.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_read_only_run_kills_the_real_program() {
+        use std::time::Instant;
+        let host = RealHost { wsl: PathBuf::from("/bin/sh"), powershell: PathBuf::from("/bin/false"), dir: None };
+        let cancel = Cancel::default();
+        let waiter = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            waiter.cancel();
+        });
+        let started = Instant::now();
+        let args = ["-c", "exec sleep 30"].map(String::from);
+        let output = host.run_read_only_until_cancelled(&args, Duration::from_secs(25), &cancel).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15), "the program was waited for");
+        assert!(!output.timed_out && output.exit_code.is_none());
+    }
+
     /// A minimal host: no registered distros at first, a platform install that exits with 0,
     /// and a `--version` probe that fails until the simulated restart is done.
     struct Tiny {
