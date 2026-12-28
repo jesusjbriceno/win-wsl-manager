@@ -60,6 +60,10 @@ struct Inner {
     running: Vec<String>,
     /// What the fake answers to one ACL search inside a distro.
     scripts: BTreeMap<String, String>,
+    /// What the fake answers to one ACL search that only ends when cancelled.
+    until_cancel: BTreeMap<String, String>,
+    /// When set, an until-cancelled answer signals `gate.0` before it waits.
+    search_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
     /// The arguments of every read-only run.
     read_only_log: Vec<Vec<String>>,
 }
@@ -83,6 +87,8 @@ impl Default for Inner {
             registry_calls: 0,
             running: Vec::new(),
             scripts: BTreeMap::new(),
+            until_cancel: BTreeMap::new(),
+            search_gate: None,
             read_only_log: Vec::new(),
         }
     }
@@ -132,6 +138,44 @@ impl Fake {
         self.0.lock().unwrap().scripts.insert(name.to_string(), answer.to_string());
         self
     }
+
+    /// What the fake answers to one ACL search inside `name` that only ends when cancelled.
+    fn script_until_cancel(&self, name: &str, answer: &str) -> &Self {
+        self.0.lock().unwrap().until_cancel.insert(name.to_string(), answer.to_string());
+        self
+    }
+
+    /// Makes an until-cancelled answer signal `gate.0` before it waits for the cancel.
+    fn gate_search(&self, gate: Arc<(AtomicBool, AtomicBool)>) {
+        self.0.lock().unwrap().search_gate = Some(gate);
+    }
+
+    /// The answers of a read-only run, without logging.
+    fn answer_read_only(&self, args: &[String]) -> Result<CommandOutput, String> {
+        let inner = self.0.lock().unwrap();
+        // The list of running distros, in UTF-16 like the real wsl.exe writes it.
+        if args == ["--list", "--running", "--quiet"] {
+            let text = inner.running.join("\r\n");
+            let mut bytes = vec![0xFFu8, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            return Ok(CommandOutput { exit_code: Some(0), stdout: bytes, stderr: Vec::new(), timed_out: false, truncated: false });
+        }
+        // One ACL search inside a distro.
+        if args.first().map(String::as_str) == Some("-d") {
+            let name = args.get(1).cloned().unwrap_or_default();
+            return match inner.scripts.get(&name) {
+                Some(text) => Ok(CommandOutput {
+                    exit_code: Some(0),
+                    stdout: text.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    truncated: false,
+                }),
+                None => Err("refused".into()),
+            };
+        }
+        Err("refused".into())
+    }
 }
 
 impl SystemProbe for Fake {
@@ -174,31 +218,44 @@ impl Host for Fake {
         Err("refused".into())
     }
     fn run_read_only(&self, args: &[String], _: Duration) -> Result<CommandOutput, String> {
-        let mut inner = self.0.lock().unwrap();
-        inner.read_only_log.push(args.to_vec());
-        // The list of running distros, in UTF-16 like the real wsl.exe writes it.
-        if args == ["--list", "--running", "--quiet"] {
-            let text = inner.running.join("\r\n");
-            let mut bytes = vec![0xFFu8, 0xFE];
-            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-            return Ok(CommandOutput { exit_code: Some(0), stdout: bytes, stderr: Vec::new(), timed_out: false, truncated: false });
-        }
-        // One ACL search inside a distro.
+        self.0.lock().unwrap().read_only_log.push(args.to_vec());
+        self.answer_read_only(args)
+    }
+
+    fn run_read_only_until_cancelled(
+        &self,
+        args: &[String],
+        _: Duration,
+        cancel: &Cancel,
+    ) -> Result<CommandOutput, String> {
+        self.0.lock().unwrap().read_only_log.push(args.to_vec());
+        // A cancelled search: it signals that it started and answers only once cancelled, like
+        // a `wsl.exe` child being killed.
         if args.first().map(String::as_str) == Some("-d") {
             let name = args.get(1).cloned().unwrap_or_default();
-            return match inner.scripts.get(&name) {
-                Some(text) => Ok(CommandOutput {
+            let (text, gate) = {
+                let mut inner = self.0.lock().unwrap();
+                (inner.until_cancel.remove(&name), inner.search_gate.clone())
+            };
+            if let Some(text) = text {
+                if let Some(gate) = gate {
+                    gate.0.store(true, Ordering::SeqCst);
+                }
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Ok(CommandOutput {
                     exit_code: Some(0),
-                    stdout: text.as_bytes().to_vec(),
+                    stdout: text.into_bytes(),
                     stderr: Vec::new(),
                     timed_out: false,
                     truncated: false,
-                }),
-                None => Err("refused".into()),
-            };
+                });
+            }
         }
-        Err("refused".into())
+        self.answer_read_only(args)
     }
+
     fn run_stdin(&self, _: &[String], _: &[u8], _: Duration) -> Result<CommandOutput, String> {
         Err("refused".into())
     }
@@ -715,6 +772,46 @@ fn cancelling_during_planning_discards_the_preview() {
     let json = poll(&f.app, "planning", &["idle"], 5);
     assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
     assert!(f.fake.exports().is_empty());
+}
+
+/// Cancelling while the ACL search is running stops it promptly (it may take about two
+/// minutes otherwise): the `wsl.exe` child being waited on is killed, no further distro is
+/// searched, and the page returns to idle with no preview and no error (A5, L83).
+#[test]
+fn cancelling_while_preparing_stops_the_search_and_returns_to_idle() {
+    let f = fixture("a5-cancel-planning");
+    f.fake.two_distros();
+    f.fake.running(&[ALPHA, BETA]);
+    // The first search only answers once cancelled, like a killed `wsl.exe` child.
+    f.fake.script_until_cancel(ALPHA, "WWM-ACL 0 0");
+    f.fake.script(BETA, "WWM-ACL 0 0");
+    let gate = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+    f.fake.gate_search(gate.clone());
+    let (_, body) = post(&f.app, "/api/backup/preview", "{\"drive\":\"D\"}", Some(&token(&f.app)), None);
+    assert_eq!(body, "{\"ok\":true}");
+    let start = Instant::now();
+    while !gate.0.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the search never started");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let cancelled_at = Instant::now();
+    assert_eq!(post(&f.app, "/api/backup/cancel", "{}", Some(&token(&f.app)), None).1, "{\"ok\":true}");
+    let json = poll(&f.app, "planning", &["idle"], 5);
+    assert!(cancelled_at.elapsed() < Duration::from_secs(5), "the cancel was not prompt");
+    assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
+    assert!(json.contains("\"preview\":null"), "no preview after a cancel: {json}");
+    assert!(json.contains("\"error\":null"), "no error after a cancel: {json}");
+    // No distro is searched after the cancel.
+    let searched = f
+        .fake
+        .0
+        .lock()
+        .unwrap()
+        .read_only_log
+        .iter()
+        .filter(|args| args.len() > 1 && args.get(1).map(String::as_str) == Some(BETA))
+        .count();
+    assert_eq!(searched, 0, "the distro after the cancelled one was searched anyway");
 }
 
 // --- V3: the preview's content and the consent ---------------------------------

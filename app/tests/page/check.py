@@ -587,6 +587,26 @@ def c_elapsed_time(browser, lang):
           "the result did not keep the elapsed time")
 
 
+def c_cancel_while_preparing(browser, lang):
+    """While preparing there is a cancel button of its own (nothing is copied yet): going back
+    leaves no preview and no error, and the focus is not lost when the drives return."""
+    control(browser, reset=True, phase="planning")
+    check(browser.wait("!document.getElementById('planningCancel').hidden && "
+                       "document.getElementById('planningCancel').textContent === TEXTS[document.documentElement.lang].planningCancel"),
+          "the cancel button did not show while preparing")
+    check(browser.evaluate("document.getElementById('planningCancel').textContent !== "
+                           "document.getElementById('backupCancel').textContent"),
+          "the words of preparing are those of the copy, which has not started")
+    clicked(browser, "#planningCancel")
+    check(browser.wait("document.getElementById('planningCancel').hidden && !document.getElementById('drives').hidden"),
+          "cancelling while preparing did not go back to the drives")
+    check(browser.evaluate("document.getElementById('preview').hidden && "
+                           "document.getElementById('backupError').textContent === ''"),
+          "a cancel while preparing must not show a preview or an error")
+    check(browser.evaluate("document.activeElement && document.getElementById('driveList').contains(document.activeElement)"),
+          f"the focus was lost after the cancel: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+
+
 def c_acl_notes(browser, lang):
     """The ACL search: the explanation is always there, the per-distro notes match the state,
     and a distro without ACLs gets no note at all."""
@@ -613,6 +633,20 @@ def c_acl_notes(browser, lang):
           "the ACL notes must come before the tick")
     one = browser.evaluate("TEXTS[document.documentElement.lang].aclElsewhere(1)")
     check(("1 permiso extra" if lang == "es" else "1 extra permission ") in one, f"wrong singular: {one}")
+    # ONE ACL is written in the singular in both notes, and the pronoun with it; several, in
+    # the plural (L83).
+    one_logs = browser.evaluate("TEXTS[document.documentElement.lang].aclLogs(1)")
+    many_logs = browser.evaluate("TEXTS[document.documentElement.lang].aclLogs(3)")
+    if lang == "es":
+        check("no lo guarda" in one_logs and "no los guarda" not in one_logs, f"wrong singular in the logs: {one_logs}")
+        check("no los guarda" in many_logs, f"wrong plural in the logs: {many_logs}")
+        check("no lo guarda" in one and "no los guarda" not in one, f"wrong singular elsewhere: {one}")
+        check("no los guarda" in t, f"wrong plural elsewhere: {t}")
+    else:
+        check("will not keep it" in one_logs and "will not keep them" not in one_logs, f"wrong singular in the logs: {one_logs}")
+        check("will not keep them" in many_logs, f"wrong plural in the logs: {many_logs}")
+        check("will not keep it" in one and "will not keep them" not in one, f"wrong singular elsewhere: {one}")
+        check("will not keep them" in t, f"wrong plural elsewhere: {t}")
     # A distro without ACLs gets no note; the explanation is still there.
     control(browser, reset=True)
     clicked(browser, "#backupOpen")
@@ -662,6 +696,7 @@ CHECKS = [
     (c_unknown_drives_note, "unknown drives note"),
     (c_retry_after_a_failure, "retry after a failure"),
     (c_blocked_program, "blocked program"),
+    (c_cancel_while_preparing, "cancel while preparing"),
     (c_recovery_after_a_drawing_error, "recovery after a drawing error"),
     (c_connection_error_text, "connection error text"),
     (c_elapsed_time, "elapsed time"),

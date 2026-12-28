@@ -70,6 +70,18 @@ pub trait Host: SystemProbe {
     /// Runs a read-only command, bounded and with captured output.
     fn run_read_only(&self, args: &[String], timeout: Duration)
         -> std::result::Result<CommandOutput, String>;
+    /// The same, but cancelling kills the child while it is being waited on (the ACL search of
+    /// the preview, whose `wsl.exe` can take minutes). Killing a read-only child stops nothing
+    /// and starts nothing in WSL. The default keeps waiting until the time limit.
+    fn run_read_only_until_cancelled(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> std::result::Result<CommandOutput, String> {
+        let _ = cancel;
+        self.run_read_only(args, timeout)
+    }
     /// Runs a command with bytes on stdin, bounded and with captured output.
     fn run_stdin(&self, args: &[String], stdin: &[u8], timeout: Duration)
         -> std::result::Result<CommandOutput, String>;
@@ -223,6 +235,15 @@ impl Host for RealHost {
         timeout: Duration,
     ) -> std::result::Result<CommandOutput, String> {
         run_captured(&self.wsl, args, None, Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES, None)
+    }
+
+    fn run_read_only_until_cancelled(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> std::result::Result<CommandOutput, String> {
+        run_captured(&self.wsl, args, None, Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES, Some(cancel))
     }
 
     fn run_stdin(

@@ -65,6 +65,10 @@ struct Inner {
     read_only: RefCell<Vec<Vec<String>>>,
     /// When set, every disk size query signals `started` and only answers once `release`.
     measure_gate: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>>,
+    /// When set, a cancelled-search answer signals `gate.0` before it waits for the cancel.
+    /// The user cancels while WSL is being asked which distros are running.
+    cancel_on_list: std::cell::Cell<bool>,
+    search_gate: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>>,
     /// The same gate for the free space query.
     free_gate: RefCell<Option<std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>>,
 }
@@ -92,6 +96,8 @@ enum ScriptAnswer {
     AllStop(&'static str),
     /// Fails, like a command that could not run.
     Fails(&'static str),
+    /// Answers with this text, but only once cancelled, like a `wsl.exe` child being killed.
+    UntilCancel(&'static str),
     /// Answers after this many milliseconds, but reports a timeout when asked to stop sooner,
     /// like a search killed by its time limit.
     Slow(u64, &'static str),
@@ -112,6 +118,8 @@ impl Fake {
             log: RefCell::new(Vec::new()),
             base: base.clone(),
             measure_gate: RefCell::new(None),
+            search_gate: RefCell::new(None),
+            cancel_on_list: std::cell::Cell::new(false),
             free_gate: RefCell::new(None),
             running: RefCell::new(Vec::new()),
             scripts: RefCell::new(BTreeMap::new()),
@@ -169,6 +177,11 @@ impl Fake {
         *self.0.free_gate.borrow_mut() = Some(gate);
     }
 
+    /// Makes a cancelled-search answer signal `gate.0` before it waits for the cancel.
+    fn gate_search(&self, gate: std::sync::Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>) {
+        *self.0.search_gate.borrow_mut() = Some(gate);
+    }
+
     /// The distros that `--list --running --quiet` reports, names exactly as WSL writes them.
     fn running(&self, names: &[&str]) -> &Self {
         *self.0.running.borrow_mut() = names.iter().map(|name| name.to_string()).collect();
@@ -185,6 +198,60 @@ impl Fake {
     fn read_only_calls(&self) -> Vec<Vec<String>> {
         self.0.read_only.borrow().clone()
     }
+
+    /// The answers of a read-only run, without logging.
+    fn answer_read_only(&self, args: &[String], timeout: Duration) -> Result<CommandOutput, String> {
+        // The list of running distros, in UTF-16 like the real wsl.exe writes it.
+        if args == ["--list", "--running", "--quiet"] {
+            let text = self.0.running.borrow().join("\r\n");
+            let mut out = output(Some(0));
+            let mut bytes = vec![0xFFu8, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            out.stdout = bytes;
+            return Ok(out);
+        }
+        // One ACL search inside a distro.
+        if args.first().map(String::as_str) == Some("-d") {
+            let name = args.get(1).cloned().unwrap_or_default();
+            let answer = self.0.scripts.borrow_mut().get_mut(&name).and_then(|queue| queue.pop());
+            return match answer {
+                Some(ScriptAnswer::Says(text)) => {
+                    let mut out = output(Some(0));
+                    out.stdout = text.as_bytes().to_vec();
+                    Ok(out)
+                }
+                Some(ScriptAnswer::AllStop(text)) => {
+                    self.0.running.borrow_mut().clear();
+                    let mut out = output(Some(0));
+                    out.stdout = text.as_bytes().to_vec();
+                    Ok(out)
+                }
+                Some(ScriptAnswer::Fails(reason)) => Err(reason.to_string()),
+                Some(ScriptAnswer::Slow(ms, text)) => {
+                    let wait = Duration::from_millis(ms);
+                    if timeout < wait {
+                        // A search killed by its time limit: the kill still takes as long as
+                        // the limit allowed, then there is no answer.
+                        thread::sleep(timeout);
+                        let mut out = output(None);
+                        out.timed_out = true;
+                        Ok(out)
+                    } else {
+                        thread::sleep(wait);
+                        let mut out = output(Some(0));
+                        out.stdout = text.as_bytes().to_vec();
+                        Ok(out)
+                    }
+                }
+                None => Err("refused".to_string()),
+                // The cancellable kind is only consumed through the cancellable run; a plain
+                // read-only run must not eat it.
+                Some(ScriptAnswer::UntilCancel(_)) => Err("refused".to_string()),
+            };
+        }
+        Err("refused".to_string())
+    }
+
 }
 
 impl SystemProbe for Fake {
@@ -233,52 +300,42 @@ impl Host for Fake {
 
     fn run_read_only(&self, args: &[String], timeout: Duration) -> Result<CommandOutput, String> {
         self.0.read_only.borrow_mut().push(args.to_vec());
-        // The list of running distros, in UTF-16 like the real wsl.exe writes it.
-        if args == ["--list", "--running", "--quiet"] {
-            let text = self.0.running.borrow().join("\r\n");
-            let mut out = output(Some(0));
-            let mut bytes = vec![0xFFu8, 0xFE];
-            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-            out.stdout = bytes;
-            return Ok(out);
+        self.answer_read_only(args, timeout)
+    }
+
+    fn run_read_only_until_cancelled(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: &Cancel,
+    ) -> Result<CommandOutput, String> {
+        self.0.read_only.borrow_mut().push(args.to_vec());
+        if self.0.cancel_on_list.get() && args.first().map(String::as_str) == Some("--list") {
+            cancel.cancel();
         }
-        // One ACL search inside a distro.
+        // A cancelled search: it signals that it started and answers only once cancelled, like
+        // a `wsl.exe` child being killed.
         if args.first().map(String::as_str) == Some("-d") {
             let name = args.get(1).cloned().unwrap_or_default();
             let answer = self.0.scripts.borrow_mut().get_mut(&name).and_then(|queue| queue.pop());
-            return match answer {
-                Some(ScriptAnswer::Says(text)) => {
-                    let mut out = output(Some(0));
-                    out.stdout = text.as_bytes().to_vec();
-                    Ok(out)
+            if let Some(ScriptAnswer::UntilCancel(text)) = answer {
+                if let Some(gate) = self.0.search_gate.borrow().clone() {
+                    use std::sync::atomic::Ordering;
+                    gate.0.store(true, Ordering::SeqCst);
                 }
-                Some(ScriptAnswer::AllStop(text)) => {
-                    self.0.running.borrow_mut().clear();
-                    let mut out = output(Some(0));
-                    out.stdout = text.as_bytes().to_vec();
-                    Ok(out)
+                while !cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(2));
                 }
-                Some(ScriptAnswer::Fails(reason)) => Err(reason.to_string()),
-                Some(ScriptAnswer::Slow(ms, text)) => {
-                    let wait = Duration::from_millis(ms);
-                    if timeout < wait {
-                        // A search killed by its time limit: the kill still takes as long as
-                        // the limit allowed, then there is no answer.
-                        thread::sleep(timeout);
-                        let mut out = output(None);
-                        out.timed_out = true;
-                        Ok(out)
-                    } else {
-                        thread::sleep(wait);
-                        let mut out = output(Some(0));
-                        out.stdout = text.as_bytes().to_vec();
-                        Ok(out)
-                    }
-                }
-                None => Err("refused".to_string()),
-            };
+                let mut out = output(Some(0));
+                out.stdout = text.as_bytes().to_vec();
+                return Ok(out);
+            }
+            // Not the cancellable kind: put it back where it was and answer normally.
+            if let Some(answer) = answer {
+                self.0.scripts.borrow_mut().entry(name).or_default().push(answer);
+            }
         }
-        Err("refused".to_string())
+        self.answer_read_only(args, timeout)
     }
 
     fn run_stdin(&self, _: &[String], _: &[u8], _: Duration) -> Result<CommandOutput, String> {
@@ -479,16 +536,16 @@ fn plan_covers_every_distro_and_refuses_an_unreadable_or_empty_registry() {
     let (_temp, fake) = Fake::new("b1-scope");
     // An unreadable registry is an error, not an empty backup.
     fake.registry_error(Some("registry unreadable"));
-    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    let error = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "registry-unreadable");
     assert!(fs::metadata(fake.destination()).is_err());
     // No distros is an error too.
     fake.registry_error(None);
-    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    let error = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "no-distros");
     // Every registered distro is in the plan, with the size of its virtual disk.
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(
         plan.distros
             .iter()
@@ -505,16 +562,16 @@ fn plan_and_run_refuse_to_run_inside_wsl() {
     let (_temp, fake) = Fake::new("b2-inside");
     fake.two_distros();
     fake.set_os("linux");
-    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    let error = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "inside-wsl");
     // Even on Windows, running inside a distro is refused: exporting stops every distro.
     fake.set_os("windows");
     fake.set_env_distro(Some("Ubuntu-26.04"));
     // The preview refuses as well: nothing of the backup may run from inside a distro.
-    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    let error = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "inside-wsl");
     fake.set_env_distro(None);
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     fake.set_env_distro(Some("Ubuntu-26.04"));
     let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
     assert_eq!(error.code, "inside-wsl");
@@ -528,7 +585,7 @@ fn plan_and_run_refuse_to_run_inside_wsl() {
 fn preview_reports_everything_and_the_id_ignores_sizes() {
     let (_temp, fake) = Fake::new("b3-preview");
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(plan.destination, fake.destination());
     assert_eq!(plan.free_space, 1_000_000);
     // The exact command of each export, to the partial file that is renamed once checked.
@@ -549,14 +606,14 @@ fn preview_reports_everything_and_the_id_ignores_sizes() {
     // The id covers distros, folder and commands, not sizes.
     let id = plan.id.clone();
     assert!(id.starts_with("backup-"));
-    assert_eq!(backup::plan(&fake, &fake.destination()).unwrap().id, id);
+    assert_eq!(backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap().id, id);
     fake.0.sizes.borrow_mut().insert(GUID_A.to_string(), 9999);
-    assert_eq!(backup::plan(&fake, &fake.destination()).unwrap().id, id);
+    assert_eq!(backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap().id, id);
     fake.0.registry.borrow_mut()[1].1 = "Gamma".to_string();
-    assert_ne!(backup::plan(&fake, &fake.destination()).unwrap().id, id);
+    assert_ne!(backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap().id, id);
     fake.0.registry.borrow_mut()[1].1 = BETA.to_string();
     let other = _temp.0.join("elsewhere");
-    assert_ne!(backup::plan(&fake, &other).unwrap().id, id);
+    assert_ne!(backup::plan(&fake, &other, &Cancel::default()).unwrap().id, id);
     // The preview changes nothing: no command ran and no folder was created.
     assert!(fake.exports().is_empty());
     assert!(fs::metadata(fake.destination()).is_err());
@@ -567,12 +624,12 @@ fn not_enough_space_blocks_the_plan_and_the_run() {
     let (_temp, fake) = Fake::new("b3-space");
     fake.two_distros();
     fake.set_free(100);
-    let error = backup::plan(&fake, &fake.destination()).unwrap_err();
+    let error = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "not-enough-space");
     assert!(fs::metadata(fake.destination()).is_err());
     // Space that disappears between preview and run blocks the run as well.
     fake.set_free(1_000_000);
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     fake.set_free(100);
     let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
     assert_eq!(error.code, "not-enough-space");
@@ -586,7 +643,7 @@ fn not_enough_space_blocks_the_plan_and_the_run() {
 fn run_refuses_changed_distros_or_a_wrong_id() {
     let (_temp, fake) = Fake::new("b4-stale");
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     // A wrong id is refused.
     let error = backup::run(&fake, &plan, "backup-wrong", &Cancel::default(), &mut |_| {}).unwrap_err();
     assert_eq!(error.code, "authorization-stale");
@@ -611,12 +668,12 @@ fn run_refuses_changed_distros_or_a_wrong_id() {
 fn an_existing_destination_is_refused_and_left_unchanged() {
     let (_temp, fake) = Fake::new("b4-destination");
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let destination = fake.destination();
     fs::create_dir_all(&destination).unwrap();
     fs::write(destination.join("keep.txt"), b"keep").unwrap();
     // The plan refuses an existing folder as well: WSL would overwrite the copies.
-    let error = backup::plan(&fake, &destination).unwrap_err();
+    let error = backup::plan(&fake, &destination, &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "destination-exists");
     let error = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap_err();
     assert_eq!(error.code, "destination-exists");
@@ -659,7 +716,7 @@ fn names_windows_cannot_use_or_case_collisions_are_refused() {
         fake.0.registry.borrow_mut().clear();
         fake.0.sizes.borrow_mut().clear();
         fake.with_distro(GUID_A, name, 100);
-        let error = backup::plan(&fake, &destination).unwrap_err();
+        let error = backup::plan(&fake, &destination, &Cancel::default()).unwrap_err();
         assert_eq!(error.code, "bad-name", "{name:?}");
     }
     assert!(fs::metadata(&destination).is_err());
@@ -669,13 +726,13 @@ fn names_windows_cannot_use_or_case_collisions_are_refused() {
     fake.0.sizes.borrow_mut().clear();
     fake.with_distro(GUID_A, "Ubuntu", 100);
     fake.with_distro(GUID_B, "UBUNTU", 100);
-    let error = backup::plan(&fake, &destination).unwrap_err();
+    let error = backup::plan(&fake, &destination, &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "name-collision");
     // Ordinary names with dots and spaces inside are fine.
     fake.0.registry.borrow_mut().clear();
     fake.0.sizes.borrow_mut().clear();
     fake.with_distro(GUID_A, "ubuntu-26.04 lts", 100);
-    assert!(backup::plan(&fake, &destination).is_ok());
+    assert!(backup::plan(&fake, &destination, &Cancel::default()).is_ok());
 }
 
 // --- B5 -----------------------------------------------------------------------
@@ -688,7 +745,7 @@ fn run_exports_checks_renames_and_writes_the_manifest_last() {
     let tar_b = tar_bytes(&[&file_entry("etc/passwd", b"root\n")]);
     fake.behavior(ALPHA, Behavior::Tar(tar_a.clone()));
     fake.behavior(BETA, Behavior::Tar(tar_b.clone()));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let mut events = Vec::new();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |event| events.push(event.clone())).unwrap();
     assert_eq!(outcome.state, BackupState::Done);
@@ -759,7 +816,7 @@ fn an_empty_truncated_or_corrupted_tar_fails_without_a_partial() {
     for (index, (code, bytes)) in cases.into_iter().enumerate() {
         let destination = _temp.0.join("dests").join(index.to_string());
         fake.behavior(ALPHA, Behavior::Tar(bytes.clone()));
-        let plan = backup::plan(&fake, &destination).unwrap();
+        let plan = backup::plan(&fake, &destination, &Cancel::default()).unwrap();
         let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
         assert_eq!(outcome.state, BackupState::Failed, "{code}");
         let problem = outcome.problem.unwrap();
@@ -785,7 +842,7 @@ fn the_tar_check_reads_base256_pax_and_gnu_long_names() {
         &file_entry("etc/plain", content),
     ]);
     fake.behavior(ALPHA, Behavior::Tar(tar.clone()));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
     assert_eq!(fs::read(fake.destination().join("Alpha.tar")).unwrap(), tar);
@@ -801,7 +858,7 @@ fn a_failure_keeps_finished_copies_and_reports_the_missing() {
     let tar_a = tar_bytes(&[&file_entry("etc/a", b"a\n")]);
     fake.behavior(ALPHA, Behavior::Tar(tar_a.clone()));
     fake.behavior(BETA, Behavior::Exit(1));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     let problem = outcome.problem.unwrap();
@@ -824,7 +881,7 @@ fn a_failure_keeps_finished_copies_and_reports_the_missing() {
 fn cancelling_before_the_run_touches_nothing() {
     let (_temp, fake) = Fake::new("b6-cancel-before");
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let cancel = Cancel::default();
     cancel.cancel();
     let outcome = backup::run(&fake, &plan, &plan.id, &cancel, &mut |_| {}).unwrap();
@@ -843,7 +900,7 @@ fn cancelling_during_an_export_keeps_finished_copies_and_removes_the_partial() {
     let tar_a = tar_bytes(&[&file_entry("etc/a", b"a\n")]);
     fake.behavior(ALPHA, Behavior::Tar(tar_a.clone()));
     fake.behavior(BETA, Behavior::WaitCancel);
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let cancel = Cancel::default();
     let waiter = cancel.clone();
     thread::spawn(move || {
@@ -870,7 +927,7 @@ fn verified_requires_the_manifest_and_an_unchanged_copy() {
     fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")])));
     fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")])));
     let destination = fake.destination();
-    let plan = backup::plan(&fake, &destination).unwrap();
+    let plan = backup::plan(&fake, &destination, &Cancel::default()).unwrap();
     backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert!(backup::verified(&destination, GUID_A));
     assert!(backup::verified(&destination, GUID_B));
@@ -897,7 +954,7 @@ fn a_damaged_manifest_is_never_verified() {
     fake.with_distro(GUID_A, ALPHA, 1000);
     fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")])));
     let destination = fake.destination();
-    let plan = backup::plan(&fake, &destination).unwrap();
+    let plan = backup::plan(&fake, &destination, &Cancel::default()).unwrap();
     backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     let manifest = destination.join("manifest");
     let original = fs::read(&manifest).unwrap();
@@ -926,7 +983,7 @@ fn a_distro_that_changes_owner_midway_stops_before_its_export() {
     // After the first export the name Beta belongs to another distro.
     fake.behavior(ALPHA, Behavior::TarThenRename(tar_a.clone(), BETA.to_string(), "BetaRenamed".to_string()));
     fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")])));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     let problem = outcome.problem.unwrap();
@@ -947,7 +1004,7 @@ fn run_recomputes_the_id_from_the_plan_contents() {
     fake.two_distros();
     fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")]))); 
     fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")]))); 
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     // A destination swapped after the preview, keeping the old id.
     let mut moved = plan.clone();
     moved.destination = _temp.0.join("elsewhere");
@@ -971,7 +1028,7 @@ fn cancelling_during_a_check_stops_before_the_next_export() {
     let big = tar_bytes(&[&file_entry("etc/a", &vec![0x41u8; 32 * 1024 * 1024])]);
     fake.behavior(ALPHA, Behavior::Tar(big));
     fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b\n")]))); 
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let cancel = Cancel::default();
     let waiter = cancel.clone();
     let partial = fake.destination().join("Alpha.tar.partial");
@@ -1009,10 +1066,10 @@ fn destinations_inside_wsl_or_relative_are_refused() {
         "//?/UNC/wsl.localhost/y",
         r"\\?\UNC\wsl$\z",
     ] {
-        let error = backup::plan(&fake, Path::new(destination)).unwrap_err();
+        let error = backup::plan(&fake, Path::new(destination), &Cancel::default()).unwrap_err();
         assert_eq!(error.code, "destination-inside-wsl", "{destination}");
     }
-    let error = backup::plan(&fake, Path::new("relative-backup")).unwrap_err();
+    let error = backup::plan(&fake, Path::new("relative-backup"), &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "invalid-path");
     assert!(fake.exports().is_empty());
     assert!(fs::metadata(fake.destination()).is_err());
@@ -1048,7 +1105,7 @@ fn pax_size_overrides_a_broken_header_size() {
     tar.extend(pad512(content));
     tar.extend_from_slice(&[0u8; 1024]);
     fake.behavior(ALPHA, Behavior::Tar(tar.clone()));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
     assert!(backup::verified(&fake.destination(), GUID_A));
@@ -1066,7 +1123,7 @@ fn an_unparseable_pax_size_is_corrupt() {
     tar.extend(pad512(content));
     tar.extend_from_slice(&[0u8; 1024]);
     fake.behavior(ALPHA, Behavior::Tar(tar));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     assert_eq!(outcome.problem.unwrap().code, "tar-corrupt");
@@ -1079,7 +1136,7 @@ fn a_partial_that_cannot_be_removed_is_reported() {
     fake.two_distros();
     fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a\n")]))); 
     fake.behavior(BETA, Behavior::ExitAndLockDir(1));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     assert_eq!(outcome.cleanup_failed, vec![BETA.to_string()]);
@@ -1095,7 +1152,7 @@ fn a_failed_export_says_what_wsl_said() {
     let (_temp, fake) = Fake::new("export-says");
     fake.with_distro(GUID_A, ALPHA, 1000);
     fake.behavior(ALPHA, Behavior::Says(1, "There is not enough space on the disk.\r\n"));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     let problem = outcome.problem.unwrap();
@@ -1110,7 +1167,7 @@ fn an_export_error_also_reports_a_partial_it_cannot_remove() {
     let (_temp, fake) = Fake::new("error-cleanup");
     fake.with_distro(GUID_A, ALPHA, 1000);
     fake.behavior(ALPHA, Behavior::ErrorAndLockDir);
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
     fs::set_permissions(fake.destination(), mode).unwrap();
@@ -1124,7 +1181,7 @@ fn a_manifest_that_cannot_be_written_still_reports_the_copies() {
     let (_temp, fake) = Fake::new("manifest-blocked");
     fake.with_distro(GUID_A, ALPHA, 1000);
     fake.behavior(ALPHA, Behavior::TarAndBlockManifest(tar_bytes(&[&file_entry("etc/a", b"a\n")])));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     assert_eq!(outcome.copied, vec![ALPHA.to_string()]);
@@ -1146,7 +1203,7 @@ fn a_pax_size_is_not_used_for_a_metadata_header_in_between() {
     tar.extend(gnu_long_entry("etc/long", &content));
     tar.extend_from_slice(&[0u8; 1024]);
     fake.behavior(ALPHA, Behavior::Tar(tar));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
 }
@@ -1155,7 +1212,7 @@ fn a_pax_size_is_not_used_for_a_metadata_header_in_between() {
 fn expect_bad_tar(name: &str, tar: Vec<u8>, code: &str) {
     let (_temp, fake) = Fake::new(name);
     fake.with_distro(GUID_A, ALPHA, 1000).behavior(ALPHA, Behavior::Tar(tar));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     assert_eq!(outcome.problem.unwrap().code, code);
@@ -1189,7 +1246,7 @@ fn a_file_that_appears_where_a_copy_goes_is_never_overwritten() {
         fake.two_distros();
         fake.behavior(ALPHA, Behavior::TarAndOccupy(tar_bytes(&[&file_entry("etc/a", b"a")]), other));
         fake.behavior(BETA, Behavior::Tar(tar_bytes(&[&file_entry("etc/b", b"b")])));
-        let plan = backup::plan(&fake, &fake.destination()).unwrap();
+        let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
         let outcome = run_plan(&fake, &plan, &Cancel::default()).unwrap();
         assert_eq!(outcome.state, BackupState::Failed);
         assert_eq!(outcome.problem.unwrap().code, "target-exists");
@@ -1209,13 +1266,13 @@ fn a_destination_that_leads_inside_a_distro_is_refused() {
     let link = fake.0.base.join("drive");
     std::os::unix::fs::symlink(&share, &link).unwrap();
     for destination in [link.join("backup"), link.join("missing/backup")] {
-        let error = backup::plan(&fake, &destination).unwrap_err();
+        let error = backup::plan(&fake, &destination, &Cancel::default()).unwrap_err();
         assert_eq!(error.code, "destination-inside-wsl");
     }
     // The link may also appear after the preview.
     let folder = fake.0.base.join("later");
     fs::create_dir(&folder).unwrap();
-    let plan = backup::plan(&fake, &folder.join("backup")).unwrap();
+    let plan = backup::plan(&fake, &folder.join("backup"), &Cancel::default()).unwrap();
     fs::remove_dir(&folder).unwrap();
     std::os::unix::fs::symlink(&share, &folder).unwrap();
     assert_eq!(run_plan(&fake, &plan, &Cancel::default()).unwrap_err().code, "destination-inside-wsl");
@@ -1227,7 +1284,7 @@ fn a_destination_that_leads_inside_a_distro_is_refused() {
 fn a_disk_that_grew_since_the_preview_is_measured_again() {
     let (_temp, fake) = Fake::new("grown");
     fake.two_distros();
-    let mut plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let mut plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     // Sizes are outside the id: absurd ones in the plan must neither count nor overflow.
     plan.distros.iter_mut().for_each(|distro| distro.size = u64::MAX);
     for size in [2_000_000, u64::MAX] {
@@ -1246,7 +1303,7 @@ fn a_link_in_place_of_the_copy_is_not_a_verified_copy() {
     let (_temp, fake) = Fake::new("copy-link");
     fake.with_distro(GUID_A, ALPHA, 1000);
     fake.behavior(ALPHA, Behavior::Tar(tar_bytes(&[&file_entry("etc/a", b"a")])));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     run_plan(&fake, &plan, &Cancel::default()).unwrap();
     assert!(backup::verified(&fake.destination(), GUID_A));
     let copy = fake.destination().join("Alpha.tar");
@@ -1297,7 +1354,7 @@ fn real_gnu_tar_archives_pass_the_checks() {
         let bytes = fs::read(&tar_path).unwrap();
         fake.behavior(name, Behavior::Tar(bytes));
     }
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Done, "{:?}", outcome.problem);
     assert!(backup::verified(&fake.destination(), GUID_A), "pax");
@@ -1312,7 +1369,7 @@ fn plan_refuses_a_destination_whose_parent_is_missing() {
     let (temp, fake) = Fake::new("v1-parent");
     fake.two_distros();
     let destination = temp.0.join("no-such-folder").join("backup");
-    let error = backup::plan(&fake, &destination).unwrap_err();
+    let error = backup::plan(&fake, &destination, &Cancel::default()).unwrap_err();
     assert_eq!(error.code, "parent-missing");
     assert!(fake.exports().is_empty());
     assert!(fs::metadata(&destination).is_err());
@@ -1323,7 +1380,7 @@ fn plan_refuses_a_destination_whose_parent_is_missing() {
 fn a_cancel_while_measuring_creates_no_folder() {
     let (_temp, fake) = Fake::new("v1-cancel-measure");
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     use std::sync::atomic::{AtomicBool, Ordering};
     let gate = std::sync::Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
     fake.gate_measures(gate.clone());
@@ -1355,7 +1412,7 @@ fn an_empty_folder_left_by_a_run_is_removed() {
     let (_temp, fake) = Fake::new("v1-empty-failed");
     fake.two_distros();
     fake.behavior(ALPHA, Behavior::Exit(3));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Failed);
     assert!(outcome.copied.is_empty());
@@ -1366,7 +1423,7 @@ fn an_empty_folder_left_by_a_run_is_removed() {
     // before the folder is created.
     let (_temp, fake) = Fake::new("v1-empty-cancelled");
     fake.two_distros();
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     use std::sync::atomic::{AtomicBool, Ordering};
     let gate = std::sync::Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
     fake.gate_free_space(gate.clone());
@@ -1406,7 +1463,7 @@ fn an_old_gnu_magic_does_not_read_the_prefix() {
     bytes.extend(pad512(b"data"));
     bytes.extend_from_slice(&[0u8; 1024]);
     fake.behavior(ALPHA, Behavior::Tar(bytes));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Failed, "no etc/ entry was really present");
     assert_eq!(outcome.problem.map(|problem| problem.code), Some("tar-missing-etc".to_string()));
@@ -1422,7 +1479,7 @@ fn an_old_gnu_magic_does_not_read_the_prefix() {
     bytes.extend(pad512(b"data"));
     bytes.extend_from_slice(&[0u8; 1024]);
     fake.behavior(ALPHA, Behavior::Tar(bytes));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let outcome = backup::run(&fake, &plan, &plan.id, &Cancel::default(), &mut |_| {}).unwrap();
     assert_eq!(outcome.state, BackupState::Done, "etc/x is a real etc/ entry");
 }
@@ -1443,13 +1500,13 @@ fn the_plan_reports_the_acls_of_each_running_distro() {
     // 105 ACLs in all, 103 of them under the system logs: 2 are elsewhere.
     fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 105 103"));
     fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::Elsewhere(2));
     assert_eq!(plan.distros[1].acls, backup::Acl::None);
     assert_eq!(plan.distros[0].size, 1000, "the plan still carries everything else");
     // ACLs only under the system logs are reported on their own.
     fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 5 5"));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::InLogs(5));
 }
 
@@ -1460,7 +1517,7 @@ fn a_distro_that_is_not_running_is_never_started_for_the_search() {
     fake.running(&[ALPHA]);
     fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 0 0"));
     fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::None);
     assert_eq!(plan.distros[1].acls, backup::Acl::NotChecked);
     // Only the running distro was searched.
@@ -1480,7 +1537,7 @@ fn a_distro_that_stops_during_the_search_is_not_started_again() {
     fake.running(&[ALPHA, BETA]);
     fake.script(ALPHA, ScriptAnswer::AllStop("WWM-ACL 0 0"));
     fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
-    let plan = backup::plan(&fake, &fake.destination()).unwrap();
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::None);
     assert_eq!(plan.distros[1].acls, backup::Acl::NotChecked);
     assert!(!fake.read_only_calls().iter().any(|args| args.len() > 1 && args[1] == BETA), "it would have been started");
@@ -1491,7 +1548,7 @@ fn the_acl_search_is_one_constant_script_with_the_name_as_an_argument() {
     let (_temp, fake) = Fake::new("a2-command");
     fake.two_distros();
     fake.running(&[ALPHA, BETA]);
-    backup::plan(&fake, &fake.destination()).unwrap();
+    backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     let calls = fake.read_only_calls();
     // The running distros are asked by name only: their state word can be translated.
     assert!(calls.iter().any(|args| args[..] == ["--list", "--running", "--quiet"]));
@@ -1524,14 +1581,14 @@ fn an_acl_search_that_cannot_answer_is_never_shown_as_none() {
         ScriptAnswer::Fails("the command could not run"),
     ] {
         fake.script(ALPHA, answer);
-        let plan = backup::plan(&fake, &fake.destination()).unwrap();
+        let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
         assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked, "a search that cannot answer is not checked");
         assert_eq!(plan.distros[1].acls, backup::Acl::None, "a good answer still counts");
     }
     // A search that runs out of its own time is not checked, never "none".
     fake.script(ALPHA, ScriptAnswer::Slow(500, "WWM-ACL 0 0"));
     let limits = backup::AclLimits { per_distro: Duration::from_millis(50), total: Duration::from_secs(120) };
-    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
+    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits, &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked);
 }
 
@@ -1542,11 +1599,11 @@ fn the_acl_search_is_not_part_of_the_id_and_a_run_never_searches_again() {
     fake.running(&[ALPHA, BETA]);
     fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 9 0"));
     fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
-    let warned = backup::plan(&fake, &fake.destination()).unwrap();
+    let warned = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(warned.distros[0].acls, backup::Acl::Elsewhere(9));
     // The same distros with a different search result: the same id.
     fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 0 0"));
-    let quiet = backup::plan(&fake, &fake.destination()).unwrap();
+    let quiet = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
     assert_eq!(quiet.distros[0].acls, backup::Acl::None);
     assert_eq!(quiet.id, warned.id, "the ACL result is not part of the backupId");
     // A run recomputes the plan from what is already in it: it never searches again.
@@ -1580,7 +1637,7 @@ fn the_acl_search_stops_at_its_time_limits() {
     }
     fake.running(&["Distro-1", "Distro-2", "Distro-3", "Distro-4", "Distro-5", "Distro-6", "Distro-7"]);
     let limits = backup::AclLimits { per_distro: Duration::from_secs(1), total: Duration::from_millis(350) };
-    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
+    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits, &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::None);
     assert_eq!(plan.distros[6].acls, backup::Acl::NotChecked);
     assert!(
@@ -1594,8 +1651,57 @@ fn the_acl_search_stops_at_its_time_limits() {
     fake.running(&[ALPHA]);
     fake.script(ALPHA, ScriptAnswer::Slow(500, "WWM-ACL 0 0"));
     let limits = backup::AclLimits { per_distro: Duration::from_millis(100), total: Duration::from_secs(120) };
-    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
+    let plan = backup::plan_with_limits(&fake, &fake.destination(), limits, &Cancel::default()).unwrap();
     assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked);
+}
+
+/// Cancelling while WSL is asked which distros are running: no search starts after it.
+#[test]
+fn a_cancel_while_asking_what_is_running_starts_no_search() {
+    let (_temp, fake) = Fake::new("a5-cancel-list");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    fake.script(ALPHA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    fake.0.cancel_on_list.set(true);
+    let plan = backup::plan(&fake, &fake.destination(), &Cancel::default()).unwrap();
+    assert!(plan.distros.iter().all(|distro| distro.acls == backup::Acl::NotChecked));
+    assert_eq!(fake.read_only_calls(), [["--list", "--running", "--quiet"].map(String::from).to_vec()]);
+}
+
+/// Cancelling while the preview is computed stops the search (A5): the `wsl.exe` child being
+/// waited on is killed, no further distro is searched, and a cancelled answer is never read
+/// as "none". Killing a search starts and stops no distro: the search only lists.
+#[test]
+fn a_cancel_while_planning_stops_the_search_and_searches_no_further_distro() {
+    let (_temp, fake) = Fake::new("a5-cancel-planning");
+    fake.two_distros();
+    fake.running(&[ALPHA, BETA]);
+    // The first search only answers once cancelled, like a killed `wsl.exe` child.
+    fake.script(ALPHA, ScriptAnswer::UntilCancel("WWM-ACL 0 0"));
+    fake.script(BETA, ScriptAnswer::Says("WWM-ACL 0 0"));
+    let gate = std::sync::Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    fake.gate_search(gate.clone());
+    let cancel = Cancel::default();
+    let waiter = cancel.clone();
+    thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while !gate.0.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the search never started");
+            thread::sleep(Duration::from_millis(2));
+        }
+        waiter.cancel();
+    });
+    let plan = backup::plan(&fake, &fake.destination(), &cancel).unwrap();
+    assert_eq!(plan.distros[0].acls, backup::Acl::NotChecked, "a cancelled search is never 'none'");
+    assert_eq!(plan.distros[1].acls, backup::Acl::NotChecked, "no distro is searched after a cancel");
+    assert!(
+        !fake.read_only_calls().iter().any(|args| args.len() > 1 && args[1] == BETA),
+        "the distro after the cancelled one was searched anyway"
+    );
 }
 
 // The constant script itself, run on invented trees exactly as the engine runs it:
@@ -1832,6 +1938,55 @@ mod acl_script {
         assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 1 0", "an ACL seen is still told");
         fs::remove_file(bin.join("find")).unwrap();
         assert_eq!(run_script(&root, Some(&bin)).trim(), "", "no find program");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The little `awk` that reads the errors can die too: when it does and `find` also
+    /// erred, the search must still be marked bad, never read as "none" (A3).
+    #[test]
+    fn a_dead_error_reader_is_also_marked_bad() {
+        let base = std::env::temp_dir().join(format!("wwm-acl-awk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let root = base.join("distro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        isolate(&bin);
+        marking_ls(&bin, "ls", "ls (GNU coreutils) 9.4");
+        // A stand-in `awk` that kills itself when its input starts with the probe line, and
+        // otherwise passes everything on to the real awk: only the error reader dies.
+        let real = ["/usr/bin/awk", "/bin/awk"]
+            .iter()
+            .find(|path| Path::new(path).exists())
+            .expect("awk is needed for the stand-in")
+            .to_string();
+        let _ = fs::remove_file(bin.join("awk"));
+        let real_cat = ["/bin/cat", "/usr/bin/cat"]
+            .iter()
+            .find(|path| Path::new(path).exists())
+            .expect("cat is needed for the stand-in");
+        fs::write(
+            bin.join("awk"),
+            format!(
+                "#!/bin/sh\nfirst=\nif IFS= read -r first && [ -n \"$first\" ]; then\n  case \"$first\" in\n    *WWM-ERR-PROBE*) kill -9 $$ ;;\n  esac\nfi\n{{ [ -n \"$first\" ] && printf '%s\\n' \"$first\"; {real_cat}; }} | {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join("awk"), fs::Permissions::from_mode(0o755)).unwrap();
+        let find = |body: &str| {
+            let _ = fs::remove_file(bin.join("find"));
+            fs::write(bin.join("find"), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(bin.join("find"), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let line = "printf '%s\\n' 'drwxr-xr-x 2 0 0 5 Jan  1  2026 /'";
+        // One good line and then a real error, with the error reader dead: not checked,
+        // never "none".
+        find(&format!("{line}; echo WWM-ERR-PROBE >&2; exit 1"));
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "");
+        // The control: the same listing without the error still reads as "none".
+        find(&format!("{line}"));
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0");
         let _ = fs::remove_dir_all(&base);
     }
 

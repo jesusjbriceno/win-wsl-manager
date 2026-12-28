@@ -61,12 +61,13 @@ const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
 /// that has any extended attribute — not only ACLs — so its count would be wrong; a distro
 /// that ships it and offers no GNU `ls` as `gnuls` is not checked. Files that vanish during the
 /// search are normal and skipped. Any other error (no `find`, an unreadable folder, a killed
-/// search) or a search that listed nothing also prints nothing, unless an ACL outside the logs
-/// was already seen: that warning is still true. The error marker starts on a new line, so a
-/// line cut short by a killed `ls` cannot hide it. `-b` keeps every name on its own line, so a
-/// file name with a newline or a `+` cannot change the count: only lines whose first field is a full permission string of ten or eleven
-/// characters with numeric links, uid, gid and size after it are counted, and the mark must
-/// be that field's last character.
+/// search, or the `awk` that reads the errors dying) or a search that listed nothing also
+/// prints nothing, unless an ACL outside the logs was already seen: that warning is still
+/// true. The error marker starts on a new line, so a line cut short by a killed `ls` cannot
+/// hide it. `-b` keeps every name on its own line, so a file name with a newline or a `+`
+/// cannot change the count: only lines whose first field is a full permission string of ten or
+/// eleven characters with numeric links, uid, gid and size after it are counted, and the mark
+/// must be that field's last character.
 pub const ACL_SCRIPT: &str = r#"LS=
 if command -v gnuls >/dev/null 2>&1; then
 	case "$(gnuls --version 2>/dev/null | head -n 1)" in
@@ -85,7 +86,7 @@ export LC_ALL
 	{
 		find "$1" -xdev -exec "$LS" -ldnb -- {} +
 		[ $? -lt 128 ] || echo killed >&2
-	} 2>&1 >&3 | awk '!/No such file or directory$/ { bad = 1 } END { if (bad) print "\nWWM-BAD" }' >&3
+	} 2>&1 >&3 | awk '!/No such file or directory$/ { bad = 1 } END { if (bad) print "\nWWM-BAD" }' >&3 || printf '\nWWM-BAD\n' >&3
 } 3>&1 | awk -v root="${1%/}" '
 function ismode(m,   c, i) {
 	if (length(m) != 10 && length(m) != 11) return 0
@@ -224,13 +225,14 @@ struct ManifestEntry {
     time: u128,
 }
 
-/// The preview (B3): changes nothing, refuses what cannot be backed up honestly.
-pub fn plan(host: &dyn Host, destination: &Path) -> Result<BackupPlan> {
-    plan_with_limits(host, destination, AclLimits::default())
+/// The preview (B3): changes nothing, refuses what cannot be backed up honestly. Cancelling
+/// stops the ACL search; the result of the cancelled ones is "not checked", never "none".
+pub fn plan(host: &dyn Host, destination: &Path, cancel: &Cancel) -> Result<BackupPlan> {
+    plan_with_limits(host, destination, AclLimits::default(), cancel)
 }
 
 /// The same, with explicit ACL search limits (the tests use short ones).
-pub fn plan_with_limits(host: &dyn Host, destination: &Path, limits: AclLimits) -> Result<BackupPlan> {
+pub fn plan_with_limits(host: &dyn Host, destination: &Path, limits: AclLimits, cancel: &Cancel) -> Result<BackupPlan> {
     refuse_inside_wsl(host)?;
     check_destination(destination)?;
     if fs::symlink_metadata(destination).is_ok() {
@@ -273,8 +275,9 @@ pub fn plan_with_limits(host: &dyn Host, destination: &Path, limits: AclLimits) 
         return Err(StoreError::new("not-enough-space", format!("the copies need {needed} bytes, only {free} are free")));
     }
     // The search for ACLs never blocks or fails the preview, and its result is not part of
-    // the id (A4).
-    let acls = search_acls(host, &registered, limits);
+    // the id (A4). Cancelling stops it: the searched ones keep their answer, the rest are
+    // "not checked".
+    let acls = search_acls(host, &registered, limits, cancel);
     for (distro, acl) in distros.iter_mut().zip(acls) {
         distro.acls = acl;
     }
@@ -654,10 +657,10 @@ fn measure(host: &dyn Host, guid: &str, name: &str) -> Result<u64> {
 /// Whether a distro is running at this moment. WSL is asked for names only, because the state
 /// word of its verbose list can be translated. Anything unreadable is "no": the distro is not
 /// searched and its result stays not checked (A2, A3).
-fn is_running(host: &dyn Host, name: &str, timeout: Duration) -> bool {
+fn is_running(host: &dyn Host, name: &str, timeout: Duration, cancel: &Cancel) -> bool {
     let args = ["--list", "--running", "--quiet"].map(String::from);
-    match host.run_read_only(&args, timeout) {
-        Ok(output) if !output.timed_out && !output.truncated => {
+    match host.run_read_only_until_cancelled(&args, timeout, cancel) {
+        Ok(output) if !output.timed_out && !output.truncated && !cancel.is_cancelled() => {
             decode_windows_text(&output.stdout).lines().any(|line| line.trim_end_matches('\r') == name)
         }
         _ => false,
@@ -669,15 +672,20 @@ fn is_running(host: &dyn Host, name: &str, timeout: Duration) -> bool {
 /// and for all together. A stopped distro is never started for this; its result, and that of
 /// any distro the search could not answer within its limits, is "not checked". The search
 /// never blocks or fails the preview (A4).
-fn search_acls(host: &dyn Host, registered: &[Registered], limits: AclLimits) -> Vec<Acl> {
+fn search_acls(host: &dyn Host, registered: &[Registered], limits: AclLimits, cancel: &Cancel) -> Vec<Acl> {
     let started = Instant::now();
     registered
         .iter()
         .map(|entry| {
+            // A cancel stops the search: no further distro is asked, and none of the answers
+            // still on the way is read (a cancelled one must never read as "none", A3).
+            if cancel.is_cancelled() {
+                return Acl::NotChecked;
+            }
             // Asked again right before each search: `wsl.exe -d` would start a distro that
             // stopped while the previous ones were searched.
             let left = || limits.total.saturating_sub(started.elapsed());
-            if left().is_zero() || !is_running(host, &entry.name, RUNNING_TIMEOUT.min(left())) {
+            if left().is_zero() || !is_running(host, &entry.name, RUNNING_TIMEOUT.min(left()), cancel) {
                 return Acl::NotChecked;
             }
             let left = left();
@@ -688,8 +696,8 @@ fn search_acls(host: &dyn Host, registered: &[Registered], limits: AclLimits) ->
                 .iter()
                 .map(|part| part.to_string())
                 .collect();
-            match host.run_read_only(&argv, limits.per_distro.min(left)) {
-                Ok(output) if !output.timed_out && !output.truncated => parse_acls(&output.stdout),
+            match host.run_read_only_until_cancelled(&argv, limits.per_distro.min(left), cancel) {
+                Ok(output) if !output.timed_out && !output.truncated && !cancel.is_cancelled() => parse_acls(&output.stdout),
                 _ => Acl::NotChecked,
             }
         })

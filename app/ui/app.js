@@ -30,6 +30,7 @@ const TEXTS = {
     holdsDistros: 'Aquí están tus entornos',
     drivesUnknown: 'No se pudo leer en qué unidad están tus entornos, así que ninguna va marcada como recomendada. Elige la que prefieras.',
     planning: 'Preparando la copia… Puede tardar unos dos minutos.',
+    planningCancel: 'Cancelar la preparación',
     between: 'Preparando el siguiente paso…',
     previewTitle: 'Esto es lo que hará la copia:',
     folder: 'Carpeta nueva',
@@ -40,8 +41,14 @@ const TEXTS = {
     notImportedWarning: 'Cada copia se comprueba, pero eso no garantiza que se pueda restaurar.',
     privacyWarning: 'Quien pueda leer esa carpeta podrá leer todos los archivos de las copias, incluidas tus claves.',
     aclAlways: 'Las copias que hace Windows no guardan los «permisos extra» (ACL) que algunas carpetas tienen: permisos añadidos además de los normales. Los archivos, sus dueños y los permisos normales sí se conservan.',
-    aclLogs: (n) => `tiene ${n} ${n === 1 ? 'permiso' : 'permisos'} extra (ACL), solo en los registros del sistema; la copia no los guarda.`,
-    aclElsewhere: (n) => `tiene ${n} ${n === 1 ? 'permiso' : 'permisos'} extra (ACL) fuera de los registros del sistema, y la copia no los guarda.`,
+    aclLogs: (n) =>
+      n === 1
+        ? 'tiene 1 permiso extra (ACL), solo en los registros del sistema; la copia no lo guarda.'
+        : `tiene ${n} permisos extra (ACL), solo en los registros del sistema; la copia no los guarda.`,
+    aclElsewhere: (n) =>
+      n === 1
+        ? 'tiene 1 permiso extra (ACL) fuera de los registros del sistema, y la copia no lo guarda.'
+        : `tiene ${n} permisos extra (ACL) fuera de los registros del sistema, y la copia no los guarda.`,
     aclUnknown: () => 'no se pudo comprobar si tiene permisos extra (ACL).',
     confirmSave: 'He guardado mi trabajo',
     backupStart: 'Empezar la copia',
@@ -89,6 +96,7 @@ const TEXTS = {
     holdsDistros: 'Your environments live here',
     drivesUnknown: 'The drive of your environments could not be read, so none is marked as recommended. Choose the one you prefer.',
     planning: 'Preparing the backup… It can take about two minutes.',
+    planningCancel: 'Cancel the preparation',
     between: 'Preparing the next step…',
     previewTitle: 'This is what the backup will do:',
     folder: 'New folder',
@@ -99,8 +107,14 @@ const TEXTS = {
     notImportedWarning: 'Each copy is checked, but that does not prove it can be restored.',
     privacyWarning: 'Anyone who can read that folder can read every file in the copies, keys included.',
     aclAlways: 'The copies Windows makes do not keep the extra permissions (ACLs) some folders carry: permissions added on top of the normal ones. File contents, owners and normal permissions are kept.',
-    aclLogs: (n) => `has ${n} extra ${n === 1 ? 'permission' : 'permissions'} (ACLs), only in its system logs; the copy will not keep them.`,
-    aclElsewhere: (n) => `has ${n} extra ${n === 1 ? 'permission' : 'permissions'} (ACLs) outside the system logs, and the copy will not keep them.`,
+    aclLogs: (n) =>
+      n === 1
+        ? 'has 1 extra permission (ACL), only in its system logs; the copy will not keep it.'
+        : `has ${n} extra permissions (ACLs), only in its system logs; the copy will not keep them.`,
+    aclElsewhere: (n) =>
+      n === 1
+        ? 'has 1 extra permission (ACL) outside the system logs, and the copy will not keep it.'
+        : `has ${n} extra permissions (ACLs) outside the system logs, and the copy will not keep them.`,
     aclUnknown: () => 'it could not be checked whether it has extra permissions (ACLs).',
     confirmSave: 'I have saved my work',
     backupStart: 'Start the backup',
@@ -310,6 +324,7 @@ function renderBackup() {
   if (choosing) buildDrives();
   say($('drivesUnknown'), choosing && backup.drivesKnown === false ? t.drivesUnknown : '');
   $('planning').hidden = phase !== 'planning';
+  $('planningCancel').hidden = phase !== 'planning';
   $('preview').hidden = phase !== 'ready';
   $('run').hidden = phase !== 'running';
   $('result').hidden = phase !== 'finished';
@@ -498,6 +513,7 @@ $('backupStart').addEventListener('click', () => {
   act('/api/backup/start', { backupId: backup.preview.backupId, confirm: $('confirmSave').checked, lang });
 });
 $('backupBack').addEventListener('click', () => act('/api/backup/cancel', {}));
+$('planningCancel').addEventListener('click', () => act('/api/backup/cancel', {}));
 $('backupCancel').addEventListener('click', () => act('/api/backup/cancel', {}));
 /** One question at a time: a slow answer never piles up more of them. A drawing error must not
  * stop the polling; the next tick draws again. */

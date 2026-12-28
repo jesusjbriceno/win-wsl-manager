@@ -8,7 +8,9 @@
 //! unless it comes from the page's own origin with the per-process token (V8). The preview and
 //! its `backupId` stay in this program: the page only sends a drive letter and the id it was
 //! shown, so a page bug cannot start anything else (V3). A run lives on its own thread, one at
-//! a time; a panic ends as a failed result, never as a stuck "running" (V4).
+//! a time; a panic ends as a failed result, never as a stuck "running" (V4). While the preview
+//! is being computed the page can cancel it (A5): the cancel reaches the ACL search, whose
+//! `wsl.exe` child is killed, and the page returns to idle without a preview or an error.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -168,6 +170,9 @@ struct Shared {
     phase: Phase,
     /// Cancel was asked while the preview was being computed: whatever arrives is discarded.
     cancel_pending: bool,
+    /// The cancel of the preview being computed: cancelling stops the ACL search promptly
+    /// (A5), and the state goes back to idle without a preview or an error.
+    planning_cancel: Option<Arc<Cancel>>,
 }
 
 /// The state is replaced whole, so a thread that panicked while holding it left it valid; a
@@ -221,7 +226,7 @@ impl App {
             glue,
             inside_wsl,
             token: token_of(),
-            shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle, cancel_pending: false })),
+            shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle, cancel_pending: false, planning_cancel: None })),
             distro_drives: Mutex::new(DriveKnowledge { drives: Vec::new(), complete: false, last_attempt: None }),
         }
     }
@@ -293,21 +298,24 @@ impl App {
         let Some(letter) = self.chosen_drive(body) else {
             return json_code("no-drive");
         };
+        let display = format!("{letter}\\WinWslManager-backup-{}", (self.glue.stamp)());
+        let real = (self.glue.path_for)(&display);
+        let host = self.host.clone();
+        let shared = self.shared.clone();
+        let cancel = Arc::new(Cancel::default());
         {
             let mut shared = lock(&self.shared);
             match shared.phase {
                 Phase::Planning | Phase::Running(_) => return json_code("busy"),
                 _ => shared.phase = Phase::Planning,
             }
+            shared.planning_cancel = Some(cancel.clone());
         }
-        let display = format!("{letter}\\WinWslManager-backup-{}", (self.glue.stamp)());
-        let real = (self.glue.path_for)(&display);
-        let host = self.host.clone();
-        let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::plan(&*host, &real)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backup::plan(&*host, &real, &cancel)));
             // The next phase is decided whole, then a cancel asked during the planning replaces
-            // it: the preview is discarded, whatever it found (L40 R3-001).
+            // it: it stops the search and the preview is discarded, whatever it found
+            // (L40 R3-001). The page returns to idle, never to a preview or an error.
             let next = match result {
                 Ok(Ok(plan)) => Phase::Ready { plan: Box::new(plan), folder: display },
                 Ok(Err(error)) => Phase::PreviewError { code: error.code.to_string(), detail: error.detail },
@@ -318,6 +326,7 @@ impl App {
                 },
             };
             let mut state = lock(&shared);
+            state.planning_cancel = None;
             state.phase = if state.cancel_pending {
                 state.cancel_pending = false;
                 Phase::Idle
@@ -432,13 +441,21 @@ impl App {
     }
 
     /// Cancels the running backup (V4), whose export the engine kills (B8), discards the
-    /// preview on screen, or marks the planning so its result is discarded when it arrives.
+    /// preview on screen, or stops the planning and marks it so its result is discarded when
+    /// it arrives (A5): the `wsl.exe` child of the ACL search is killed and no further distro
+    /// is searched, and the page returns to idle without a preview or an error. Killing a
+    /// search starts and stops no distro: the search only lists.
     fn post_cancel(&self) -> Reply {
         let mut shared = lock(&self.shared);
         match &shared.phase {
             Phase::Running(state) => state.cancel.cancel(),
             Phase::Ready { .. } => shared.phase = Phase::Idle,
-            Phase::Planning => shared.cancel_pending = true,
+            Phase::Planning => {
+                shared.cancel_pending = true;
+                if let Some(cancel) = &shared.planning_cancel {
+                    cancel.cancel();
+                }
+            }
             _ => {}
         }
         ok_json()
