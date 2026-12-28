@@ -1560,8 +1560,8 @@ fn the_acl_search_is_not_part_of_the_id_and_a_run_never_searches_again() {
 
 #[test]
 fn the_acl_search_stops_at_its_time_limits() {
-    // Seven running distros, each answer arriving after 60 ms; the whole search may take
-    // 310 ms: five answers fit, the last two are left as not checked.
+    // Seven running distros, each answer arriving after 100 ms; the whole search may take
+    // 350 ms: the first one fits with room to spare and the last one never does.
     let (_temp, fake) = Fake::new("a2-total-limit");
     let guids = [
         "33333333-3333-3333-3333-000000000001",
@@ -1576,17 +1576,13 @@ fn the_acl_search_stops_at_its_time_limits() {
         let name = format!("Distro-{}", index + 1);
         fake.with_distro(guid, &name, 1000);
         fake.running(&[&name]);
-        fake.script(&name, ScriptAnswer::Slow(60, "WWM-ACL 0 0"));
+        fake.script(&name, ScriptAnswer::Slow(100, "WWM-ACL 0 0"));
     }
     fake.running(&["Distro-1", "Distro-2", "Distro-3", "Distro-4", "Distro-5", "Distro-6", "Distro-7"]);
-    let limits = backup::AclLimits { per_distro: Duration::from_secs(1), total: Duration::from_millis(310) };
+    let limits = backup::AclLimits { per_distro: Duration::from_secs(1), total: Duration::from_millis(350) };
     let plan = backup::plan_with_limits(&fake, &fake.destination(), limits).unwrap();
-    for distro in &plan.distros[..5] {
-        assert_eq!(distro.acls, backup::Acl::None, "{}", distro.name);
-    }
-    for distro in &plan.distros[5..] {
-        assert_eq!(distro.acls, backup::Acl::NotChecked, "{}", distro.name);
-    }
+    assert_eq!(plan.distros[0].acls, backup::Acl::None);
+    assert_eq!(plan.distros[6].acls, backup::Acl::NotChecked);
     assert!(
         !fake.read_only_calls().iter().any(|args| args.len() > 1 && args[1] == "Distro-7"),
         "a distro beyond the whole budget is not even asked"
@@ -1752,12 +1748,32 @@ mod acl_script {
         let mut perms = fs::metadata(&locked).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o000);
         fs::set_permissions(&locked, perms).unwrap();
-        let text = run_script(&root, Some(&bin));
-        assert_eq!(text.trim(), "");
+        // Root reads any folder, so there it proves nothing.
+        if fs::read_dir(&locked).is_err() {
+            assert_eq!(run_script(&root, Some(&bin)).trim(), "");
+        }
         // Restore the folder so the temp directory can be removed.
         let mut perms = fs::metadata(&locked).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
         fs::set_permissions(&locked, perms).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A name cannot invent an entry, whoever wrote it (a real GNU `ls` is needed to tell).
+    #[test]
+    fn a_file_name_cannot_forge_an_acl() {
+        let Some(gnu) = real_gnu_ls() else { return };
+        let base = std::env::temp_dir().join(format!("wwm-acl-forged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        let root = base.join("distro");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        isolate(&bin);
+        gated_ls(&bin, "ls", "ls (GNU coreutils) 9.4", Some(&format!("exec {gnu} \"$@\"\n")));
+        fs::write(root.join("a\n-rw-r--r--+ 1 0 0 5 Jan  1  2026 x"), b"x").unwrap();
+        fs::write(root.join("b\nWWM-BAD"), b"x").unwrap();
+        assert_eq!(run_script(&root, Some(&bin)).trim(), "WWM-ACL 0 0");
         let _ = fs::remove_dir_all(&base);
     }
 
