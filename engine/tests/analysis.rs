@@ -438,6 +438,12 @@ fn i1_the_program_the_shell_names_counts_even_if_its_path_entry_is_odd() {
     let result = analyse(&fake, &["opencode"], true).unwrap();
     assert_eq!(result.tools[0].state, ToolState::Ready);
     assert_eq!(result.tools[0].version.as_deref(), Some("1.2.3"));
+    // Nor does another copy, which can be searched for, take its place.
+    fake.tool("opencode", "1.0.0");
+    let shown = format!("~/tools/bin:{}", fake.bin().display());
+    fake.set_shell(&format!("#!/bin/sh\nprintf '\\037{shown}\\036\\n\\034\\nopencode\\t%s\\n\\035\\n' \"$HOME/tools/bin/opencode\"\n"));
+    let result = analyse(&fake, &["opencode"], true).unwrap();
+    assert_eq!(result.tools[0].version.as_deref(), Some("1.2.3"));
 }
 
 #[test]
@@ -538,6 +544,67 @@ fn h5_a_distro_that_could_not_be_entered_is_not_said_to_be_started() {
     let result = analyse(&fake, &["git"], true).unwrap();
     assert!(!result.started);
     assert_eq!(result.tools[0].state, ToolState::NotChecked);
+}
+
+#[test]
+fn a_cancel_or_no_answer_after_a_failed_start_is_not_hidden() {
+    for after in ["cancel", "unreadable"] {
+        let (_temp, fake) = Fake::new();
+        fake.set_running_list(vec![]);
+        fake.set_behavior(vec![ScriptAnswer::Fails(1)]);
+        fake.0.after.set(after);
+        match analyse(&fake, &["git"], true) {
+            Err(error) => assert_eq!((after, error.code), ("cancel", "cancelled")),
+            // Unknown: it may have been started, so it is not denied.
+            Ok(result) => assert!(after == "unreadable" && result.started, "{after}"),
+        }
+    }
+}
+
+#[test]
+fn an_alias_to_a_launcher_is_not_the_tool() {
+    let (_temp, fake) = Fake::new();
+    let bin = fake.home_dir("launchers");
+    fake.stand_in_at(&bin, "flatpak", "#!/bin/sh\nprintf '1.16.0\\n'\n");
+    fake.set_shell(&asking_shell("alias opencode='~/launchers/flatpak run opencode'"));
+    let result = analyse(&fake, &["opencode"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::NotChecked);
+    assert_eq!(result.tools[0].version, None);
+    // An AppImage of the tool is.
+    fake.stand_in_at(&bin, "nvim.appimage", "#!/bin/sh\nprintf 'NVIM v0.10.1\\n'\n");
+    fake.set_shell(&asking_shell("alias nvim=~/launchers/nvim.appimage"));
+    let result = analyse(&fake, &["neovim"], true).unwrap();
+    assert_eq!(result.tools[0].version.as_deref(), Some("0.10.1"));
+}
+
+#[test]
+fn a_git_that_does_not_answer_has_no_notes() {
+    let (_temp, fake) = Fake::new();
+    fake.stand_in("git", "#!/bin/sh\nexit 1\n");
+    let result = analyse(&fake, &["git"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::NotChecked);
+    assert!(result.tools[0].notes.is_empty());
+}
+
+#[test]
+fn a_system_program_outside_the_path_is_not_missing() {
+    let (_temp, fake) = Fake::new();
+    let system = fake.0.base.join("root/usr/bin");
+    fs::create_dir_all(&system).unwrap();
+    fake.stand_in_at(&system, "wget", "#!/bin/sh\nprintf 'GNU Wget 1.25.0\\n'\n");
+    let result = analyse(&fake, &["wget"], true).unwrap();
+    assert_eq!(result.tools[0].state, ToolState::NotFoundByTerminal);
+}
+
+#[test]
+fn a_program_of_the_user_called_timeout_is_not_used() {
+    let (_temp, fake) = Fake::new();
+    let bin = fake.home_dir("mine");
+    fake.stand_in_at(&bin, "timeout", "#!/bin/sh\nprintf '6.6.6\\n'\n");
+    fake.stand_in_at(&bin, "jq", "#!/bin/sh\nprintf 'jq-1.7\\n'\n");
+    fake.set_shell("#!/bin/sh\nPATH=$HOME/mine\neval \"$4\"\n");
+    let result = analyse(&fake, &["jq"], true).unwrap();
+    assert_eq!(result.tools[0].version.as_deref(), Some("1.7"));
 }
 
 #[test]
@@ -857,6 +924,8 @@ struct Inner {
     running_list: RefCell<Vec<String>>,
     behaviors: RefCell<VecDeque<ScriptAnswer>>,
     runs: RefCell<Vec<Vec<String>>>,
+    /// Asked which distros are running after having entered one: the user cancels, or no answer.
+    after: std::cell::Cell<&'static str>,
 }
 
 #[derive(Clone)]
@@ -881,6 +950,7 @@ impl Fake {
             running_list: RefCell::new(vec![NAME.to_string()]),
             behaviors: RefCell::new(VecDeque::from([ScriptAnswer::Real])),
             runs: RefCell::new(vec![]),
+            after: std::cell::Cell::new(""),
         }));
         fake.stand_in("sh-normal", SHELL_NORMAL);
         fake.stand_in(
@@ -1022,6 +1092,11 @@ impl Fake {
     fn run_until_cancelled(&self, args: &[String], cancel: &Cancel) -> Result<CommandOutput, String> {
         if args.first().map(|arg| arg == "--list").unwrap_or(false) {
             let text = if args.contains(&"--running".to_string()) {
+                if self.exec_runs() > 0 && self.0.after.get() == "cancel" {
+                    cancel.cancel();
+                } else if self.exec_runs() > 0 && self.0.after.get() == "unreadable" {
+                    return Err("unreadable list".into());
+                }
                 self.0.running_list.borrow().join("\n")
             } else {
                 match self.0.quiet_list.borrow().clone() {

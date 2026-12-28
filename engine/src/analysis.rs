@@ -293,6 +293,8 @@ budget=${1:-0}; shift
 t0=$(date +%s 2>/dev/null)
 nl='
 '
+## The script's own `timeout`, found before the user's PATH is used.
+limit=$(command -v timeout 2>/dev/null)
 time_left() {
   [ "$budget" -ge 1 ] || return 1
   now=$(date +%s 2>/dev/null)
@@ -345,8 +347,8 @@ shell=$(getent passwd "$user_name" 2>/dev/null | cut -d: -f7)
 ## shell is asked, by name, which commands it knows (F5); `|| true` survives a `set -e`.
 m1=$(printf '\037'); m2=$(printf '\036'); m3=$(printf '\034'); m4=$(printf '\035'); m5=$(printf '\027')
 answer=
-if [ -n "$shell" ] && time_left && command -v timeout >/dev/null 2>&1; then
-  answer=$({ timeout -k 2 10 "$shell" -l -i -c 'printf "\037%s\036\n" "$PATH"
+if [ -n "$shell" ] && time_left && [ -n "$limit" ]; then
+  answer=$({ "$limit" -k 2 10 "$shell" -l -i -c 'printf "\037%s\036\n" "$PATH"
 printf "\034\n"
 printf "\nbash\t"; command -v bash || true
 printf "\ngit\t"; command -v git || true
@@ -429,7 +431,17 @@ shell_file() {
   said "$1" | {
     while IFS= read -r a; do
       case $a in
-        "alias "*=*) a=${a#*=}; a=${a#[\'\"]}; a=${a%% *}; a=${a%[\'\"]} ;;
+        "alias "*=*)
+          a=${a#*=}; a=${a#[\'\"]}; a=${a%[\'\"]}
+          ## The first word, unless the whole text is a file: its folder may have spaces.
+          [ -f "$a" ] || a=${a%% *}
+          ## Another program, or a launcher that then runs the tool, is not the tool.
+          same=
+          for name in $(bin_names "$1"); do
+            case ${a##*/} in "$name"|"$name".*) same=y ;; esac
+          done
+          [ -n "$same" ] || continue
+          ;;
       esac
       case $a in "~/"*) a=$HOME/${a#"~/"} ;; esac
       case $a in /*) ;; *) continue ;; esac
@@ -470,7 +482,7 @@ known_place() {
       [ -f "$d/$1" ] && [ -x "$d/$1" ] && { printf '%s' "$d/$1"; return 0; }
     done
   fi
-  for d in /opt/*/bin /opt/*/ /usr/local/bin /usr/local/sbin /usr/local/go/bin /snap/bin; do
+  for d in /usr/bin /bin /opt/*/bin /opt/*/ /usr/local/bin /usr/local/sbin /usr/local/go/bin /snap/bin; do
     [ -f "$d/$1" ] && [ -x "$d/$1" ] && { printf '%s' "$d/$1"; return 0; }
   done
   return 1
@@ -524,9 +536,9 @@ origin_of() {
 ## the node next to it.
 ## A program it leaves behind cannot hold the answer. Without `timeout` nothing is run.
 ask() {
-  command -v timeout >/dev/null 2>&1 || return 0
+  [ -n "$limit" ] || return 0
   tool=$1; shift
-  { PATH="${tool%/*}:${lfiltered:+$lfiltered:}$PATH" timeout -k 2 10 "$tool" "$@" </dev/null 2>/dev/null
+  { PATH="${tool%/*}:${lfiltered:+$lfiltered:}$PATH" "$limit" -k 2 10 "$tool" "$@" </dev/null 2>/dev/null
     printf '\n%s\n' "$m5"; } | sed -n -e "/$m5/q" -e p
 }
 
@@ -615,8 +627,9 @@ for id in "$@"; do
       if [ "$c" -gt 0 ]; then out fonts nerd-font -; else out none nerd-font -; fi
       ;;
     *)
-      found=$(find_in path "$id"); k=
-      [ -n "$found" ] || found=$(shell_file "$id")
+      ## What the shell itself would run comes first: its version is the one shown.
+      found=$(shell_file "$id"); k=
+      [ -n "$found" ] || found=$(find_in path "$id")
       byshell=$(shellknows "$id")
       [ -n "$found" ] || { k=$(find_in place "$id"); found=$k; }
       if [ -n "$found" ]; then
@@ -640,13 +653,14 @@ for id in "$@"; do
       out apt "$id" "$(is_apt "$r" && printf y || printf n)"
       cseen=
       copies_of "$id" "$r"
+      v=
       if time_left; then
         v=$(version_of "$found" "$id")
         [ -n "$v" ] && out ver "$id" "$(esc "$v")"
       fi
       case $id in
         git)
-          time_left || continue
+          [ -n "$v" ] && time_left || continue
           gn=$(ask "$found" config --get user.name)
           ge=$(ask "$found" config --get user.email)
           out gitname git "$( [ -n "$gn" ] && printf y || printf n )"
@@ -848,7 +862,11 @@ pub fn analyse(
         // No answer: whether the distro was started at all is asked, not supposed.
         None if analysis.started => {
             let running = list_names(host, &["--list", "--running", "--quiet"], LIST_TIMEOUT, cancel);
-            analysis.started = running.is_some_and(|names| names.contains(&analysis.name));
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            // Without an answer it may have been started: that is not denied.
+            analysis.started = running.is_none_or(|names| names.contains(&analysis.name));
         }
         None => {}
     }
