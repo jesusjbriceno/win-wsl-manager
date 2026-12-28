@@ -39,6 +39,10 @@ const TEXTS = {
     stoppedWarning: 'Todos los entornos se detendrán y el trabajo sin guardar se perderá.',
     notImportedWarning: 'Cada copia se comprueba, pero eso no garantiza que se pueda restaurar.',
     privacyWarning: 'Quien pueda leer esa carpeta podrá leer todos los archivos de las copias, incluidas tus claves.',
+    aclAlways: 'Las copias que hace Windows no guardan los «permisos extra» (ACL) que algunas carpetas tienen: permisos añadidos además de los normales. Los archivos, sus dueños y los permisos normales sí se conservan.',
+    aclLogs: (n) => `tiene ${n} permisos extra (ACL) solo en los registros del sistema; Linux normalmente los vuelve a crear.`,
+    aclElsewhere: (n) => `tiene ${n} permisos extra (ACL) fuera de los registros del sistema, y la copia no los guarda.`,
+    aclUnknown: () => 'no se pudo comprobar si tiene permisos extra (ACL).',
     confirmSave: 'He guardado mi trabajo',
     backupStart: 'Empezar la copia',
     exporting: (name) => `Copiando ${name}…`,
@@ -94,6 +98,10 @@ const TEXTS = {
     stoppedWarning: 'Every environment will stop and unsaved work will be lost.',
     notImportedWarning: 'Each copy is checked, but that does not prove it can be restored.',
     privacyWarning: 'Anyone who can read that folder can read every file in the copies, keys included.',
+    aclAlways: 'The copies Windows makes do not keep the extra permissions (ACLs) some folders carry: permissions added on top of the normal ones. File contents, owners and normal permissions are kept.',
+    aclLogs: (n) => `has ${n} extra permissions (ACLs) only in its system logs; Linux normally sets those again.`,
+    aclElsewhere: (n) => `has ${n} extra permissions (ACLs) outside the system logs, and the copy will not keep them.`,
+    aclUnknown: () => 'it could not be checked whether it has extra permissions (ACLs).',
     confirmSave: 'I have saved my work',
     backupStart: 'Start the backup',
     exporting: (name) => `Copying ${name}…`,
@@ -327,7 +335,7 @@ function renderPreview(t) {
   $('previewFree').textContent = formatBytes(preview.free);
   const warnings = $('previewWarnings');
   warnings.replaceChildren();
-  for (const text of [t.stoppedWarning, t.notImportedWarning, t.privacyWarning]) {
+  for (const text of [t.stoppedWarning, t.notImportedWarning, t.privacyWarning, t.aclAlways]) {
     const item = document.createElement('li');
     item.textContent = text;
     warnings.append(item);
@@ -338,6 +346,17 @@ function renderPreview(t) {
     const item = document.createElement('li');
     item.textContent = `${distro.name} — ${t.distroSize(formatBytes(distro.size))}`;
     list.append(item);
+  }
+  // What the search found for each environment before the tick (A4): a warning only when
+  // there are ACLs outside the system logs, mild notes for the logs and the unknown ones.
+  const acls = $('previewAcls');
+  acls.replaceChildren();
+  for (const distro of preview.distros) {
+    const note = { logs: t.aclLogs, elsewhere: t.aclElsewhere, unknown: t.aclUnknown }[distro.acl];
+    if (!note) continue;
+    const item = document.createElement('li');
+    item.textContent = `${distro.name}: ${note(distro.aclCount || 0)}`;
+    acls.append(item);
   }
   $('backupStart').disabled = !$('confirmSave').checked;
 }

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use win_wsl_manager_engine::apply::Cancel;
-use win_wsl_manager_engine::backup::{self, BackupEvent, BackupOutcome, BackupPlan, BackupProblem, BackupState};
+use win_wsl_manager_engine::backup::{self, Acl, BackupEvent, BackupOutcome, BackupPlan, BackupProblem, BackupState};
 use win_wsl_manager_engine::host::Host;
 
 use crate::Reply;
@@ -542,9 +542,12 @@ impl App {
                     if index > 0 {
                         out.push(',');
                     }
+                    // The ACL search result of the distro (A3): a kind and a number, never a
+                    // path, and an unknown is never shown as "none".
+                    let (acl, acl_count) = acl_fields(&distro.acls);
                     out.push_str("{\"name\":");
                     write_json_string(&mut out, &distro.name);
-                    let _ = write!(out, ",\"size\":{}}}", distro.size);
+                    let _ = write!(out, ",\"size\":{},\"acl\":\"{acl}\",\"aclCount\":{acl_count}}}", distro.size);
                 }
                 out.push_str("]},\"progress\":null,\"result\":null,\"error\":null}");
             }
@@ -654,6 +657,17 @@ impl App {
 
 fn fs_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.len())
+}
+
+/// The ACL search result of one distro, as the page reads it (A3): a kind and a count, never
+/// a path.
+fn acl_fields(acl: &Acl) -> (&'static str, u64) {
+    match acl {
+        Acl::NotChecked => ("unknown", 0),
+        Acl::None => ("none", 0),
+        Acl::InLogs(count) => ("logs", *count),
+        Acl::Elsewhere(count) => ("elsewhere", *count),
+    }
 }
 
 /// The page's language, told once with the start request: only "es" is Spanish, anything else

@@ -58,7 +58,8 @@ DEFAULTS = {
                {"letter": "D:", "free": 98765432101, "recommended": True, "holdsDistros": False},
                {"letter": "E:", "free": 5000000000, "recommended": False, "holdsDistros": False}],
     "preview": None, "progress": None, "result": None, "error": None,
-    "planDistros": [{"name": "Example-1", "size": 75000000000}, {"name": "Example-2", "size": 12000000000}],
+    "planDistros": [{"name": "Example-1", "size": 75000000000, "acl": "elsewhere", "aclCount": 7},
+                    {"name": "Example-2", "size": 12000000000, "acl": "none", "aclCount": 0}],
     "planId": "backup-0000000000000000000000000000000000000000000000000000000000000000",
     "startedLang": None,
     # Test switches: one refusal for the next changing request, this many dropped
@@ -207,7 +208,9 @@ class Handler(BaseHTTPRequestHandler):
             if letter not in [d["letter"][:1] for d in S["drives"]]:
                 return refused("no-drive")
             S["phase"] = "planning"
-            timer = threading.Timer(0.15, lambda: S.update(phase="ready", preview=plan_preview()))
+            # The preview only arrives while the fake is still planning: a state that moved on
+            # (a reset, a finished run) is never overridden by a late timer.
+            timer = threading.Timer(0.15, lambda: S["phase"] == "planning" and S.update(phase="ready", preview=plan_preview()))
             timer.daemon = True
             timer.start()
             return json.dumps({"ok": True}).encode()
@@ -584,6 +587,37 @@ def c_elapsed_time(browser, lang):
           "the result did not keep the elapsed time")
 
 
+def c_acl_notes(browser, lang):
+    """The ACL search: the explanation is always there, the per-distro notes match the state,
+    and a distro without ACLs gets no note at all."""
+    control(browser, reset=True, planDistros=[
+        {"name": "Example-1", "size": 100, "acl": "elsewhere", "aclCount": 7},
+        {"name": "Example-2", "size": 200, "acl": "logs", "aclCount": 3},
+        {"name": "Example-3", "size": 300, "acl": "unknown", "aclCount": 0},
+    ])
+    clicked(browser, "#backupOpen")
+    check(browser.wait("!document.getElementById('preview').hidden && "
+                       "document.getElementById('previewAcls').children.length === 3"), "the preview never appeared")
+    warnings = browser.evaluate("document.getElementById('previewWarnings').textContent")
+    check(TEXTS(browser, "aclAlways") in warnings, "the ACL explanation did not show in the warnings")
+    lines = browser.evaluate("Array.from(document.getElementById('previewAcls').children).map(li => li.textContent)")
+    t = browser.evaluate("TEXTS[document.documentElement.lang].aclElsewhere(7)")
+    expected = [f"Example-1: {t}",
+                f"Example-2: {browser.evaluate('TEXTS[document.documentElement.lang].aclLogs(3)')}",
+                f"Example-3: {browser.evaluate('TEXTS[document.documentElement.lang].aclUnknown()')}"]
+    check(lines == expected, f"the per-distro notes are wrong: {lines}")
+    # A distro without ACLs gets no note; the explanation is still there.
+    control(browser, reset=True)
+    clicked(browser, "#backupOpen")
+    check(browser.wait("!document.getElementById('preview').hidden && "
+                       "document.getElementById('previewAcls').children.length === 1"), "the second preview never appeared")
+    lines = browser.evaluate("Array.from(document.getElementById('previewAcls').children).map(li => li.textContent)")
+    check(lines == [f"Example-1: {browser.evaluate('TEXTS[document.documentElement.lang].aclElsewhere(7)')}"],
+          f"a distro without ACLs got a note: {lines}")
+    check(TEXTS(browser, "aclAlways") in browser.evaluate("document.getElementById('previewWarnings').textContent"),
+          "the ACL explanation did not show in the second preview")
+
+
 def c_hostile_names_as_text(browser, lang):
     control(browser, reset=True, planDistros=[{"name": HOSTILE, "size": 1000000}])
     settle(browser)
@@ -624,6 +658,7 @@ CHECKS = [
     (c_recovery_after_a_drawing_error, "recovery after a drawing error"),
     (c_connection_error_text, "connection error text"),
     (c_elapsed_time, "elapsed time"),
+    (c_acl_notes, "ACL notes"),
     (c_hostile_names_as_text, "hostile names as text"),
     (c_no_horizontal_scroll_at_420, "no horizontal scroll at 420 px"),
 ]

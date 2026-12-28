@@ -56,6 +56,12 @@ struct Inner {
     registry_panics: bool,
     /// How many times the registry was read.
     registry_calls: u64,
+    /// Distro names that `--list --verbose` reports as running.
+    running: Vec<String>,
+    /// What the fake answers to one ACL search inside a distro.
+    scripts: BTreeMap<String, String>,
+    /// The arguments of every read-only run.
+    read_only_log: Vec<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -75,6 +81,9 @@ impl Default for Inner {
             registry_failures: 0,
             registry_panics: false,
             registry_calls: 0,
+            running: Vec::new(),
+            scripts: BTreeMap::new(),
+            read_only_log: Vec::new(),
         }
     }
 }
@@ -110,6 +119,18 @@ impl Fake {
 
     fn exports(&self) -> Vec<String> {
         self.0.lock().unwrap().log.clone()
+    }
+
+    /// The distros that `--list --verbose` reports as running.
+    fn running(&self, names: &[&str]) -> &Self {
+        self.0.lock().unwrap().running = names.iter().map(|name| name.to_string()).collect();
+        self
+    }
+
+    /// What the fake answers to one ACL search inside `name`.
+    fn script(&self, name: &str, answer: &str) -> &Self {
+        self.0.lock().unwrap().scripts.insert(name.to_string(), answer.to_string());
+        self
     }
 }
 
@@ -152,7 +173,35 @@ impl Host for Fake {
     fn run_attached(&self, _: &[String]) -> Result<CommandOutput, String> {
         Err("refused".into())
     }
-    fn run_read_only(&self, _: &[String], _: Duration) -> Result<CommandOutput, String> {
+    fn run_read_only(&self, args: &[String], _: Duration) -> Result<CommandOutput, String> {
+        let mut inner = self.0.lock().unwrap();
+        inner.read_only_log.push(args.to_vec());
+        // The list of running distros, in UTF-16 like the real wsl.exe writes it.
+        if args.len() == 2 && args[0] == "--list" && args[1] == "--verbose" {
+            let text = inner
+                .running
+                .iter()
+                .map(|name| format!("  {name}    Running    2"))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            let mut bytes = vec![0xFFu8, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            return Ok(CommandOutput { exit_code: Some(0), stdout: bytes, stderr: Vec::new(), timed_out: false, truncated: false });
+        }
+        // One ACL search inside a distro.
+        if args.first().map(String::as_str) == Some("-d") {
+            let name = args.get(1).cloned().unwrap_or_default();
+            return match inner.scripts.get(&name) {
+                Some(text) => Ok(CommandOutput {
+                    exit_code: Some(0),
+                    stdout: text.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    truncated: false,
+                }),
+                None => Err("refused".into()),
+            };
+        }
         Err("refused".into())
     }
     fn run_stdin(&self, _: &[String], _: &[u8], _: Duration) -> Result<CommandOutput, String> {
@@ -1121,4 +1170,52 @@ fn previews_and_refusals_never_notify() {
 fn token(app: &App) -> String {
     let (_, json) = get(app);
     field(&json, "token").expect("the state carries the token")
+}
+
+// --- A1-A5: the ACL search of the preview --------------------------------------
+
+#[test]
+fn the_preview_carries_the_acl_result_of_each_distro() {
+    let f = fixture("a2-preview");
+    f.fake.two_distros();
+    f.fake.with_distro("33333333-3333-3333-3333-333333333333", "Gamma", 100, Some("C:"));
+    f.fake.running(&[ALPHA, BETA]);
+    f.fake.script(ALPHA, "WWM-ACL 9 2");
+    f.fake.script(BETA, "WWM-ACL 4 4");
+    // Gamma is stopped: an answer is prepared, but a stopped distro is never searched.
+    f.fake.script("Gamma", "WWM-ACL 0 0");
+    post(&f.app, "/api/backup/preview", "{\"drive\":\"D\"}", Some(&token(&f.app)), Some("http://wwm.localhost"));
+    let json = poll(&f.app, "planning", &["ready"], 5);
+    let preview = &json[json.find("\"preview\":").unwrap()..];
+    // The kinds, with a number and never a path: elsewhere warns, the logs are mild, and a
+    // distro that was not searched is unknown, never "none".
+    assert!(preview.contains("\"name\":\"Alpha\",\"size\":1000,\"acl\":\"elsewhere\",\"aclCount\":7"), "{preview}");
+    assert!(preview.contains("\"name\":\"Beta\",\"size\":2000,\"acl\":\"logs\",\"aclCount\":4"), "{preview}");
+    assert!(preview.contains("\"name\":\"Gamma\",\"size\":100,\"acl\":\"unknown\",\"aclCount\":0"), "{preview}");
+    assert!(!preview.contains("\"acl\":\"none\""), "{preview}");
+    // Only the running distros were searched.
+    let searched: Vec<Vec<String>> = f
+        .fake
+        .0
+        .lock()
+        .unwrap()
+        .read_only_log
+        .iter()
+        .filter(|args| args.first().map(String::as_str) == Some("-d"))
+        .cloned()
+        .collect();
+    assert_eq!(searched.iter().map(|args| args[1].clone()).collect::<Vec<_>>(), vec![ALPHA.to_string(), BETA.to_string()]);
+}
+
+#[test]
+fn a_fake_that_refuses_the_acl_commands_answers_not_checked() {
+    // The default fake refuses every read-only command: the preview still comes, and every
+    // distro is "unknown", never "none".
+    let f = fixture("a2-refused");
+    f.fake.two_distros();
+    post(&f.app, "/api/backup/preview", "{\"drive\":\"D\"}", Some(&token(&f.app)), Some("http://wwm.localhost"));
+    let json = poll(&f.app, "planning", &["ready"], 5);
+    let preview = &json[json.find("\"preview\":").unwrap()..];
+    assert!(preview.contains("\"acl\":\"unknown\""), "{preview}");
+    assert!(!preview.contains("\"acl\":\"none\"") && !preview.contains("\"acl\":\"elsewhere\""), "{preview}");
 }
