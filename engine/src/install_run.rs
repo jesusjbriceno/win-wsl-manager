@@ -213,8 +213,8 @@ pub const INSTALL_BODY: &str = wwm_install_body_text!();
 /// so apt shows its list and asks in it. Exit codes (the small fixed set `run` maps):
 /// 0 done; 10 no privileges, wrong password or sudo refused; 11 update failed;
 /// 12 install failed, answered no or no packages; 13 planned install changed; 14 the
-/// privileged shell could not finish after sudo validation (fail closed, never a
-/// fallback install; sudo refusing to launch it stays 10). Observed on
+/// privileged shell was interrupted, so how far it got is not known (never a fallback
+/// install; sudo refusing to launch it stays 10). Observed on
 /// this machine (apt 3.2, man apt-get): apt exits 0 or 100; a lock it cannot open was
 /// seen as exit 100; a declined prompt prints `Abort.` and, per the man page's `100 on
 /// error`, leaves the non-zero range — whatever non-zero comes back lands in 12, and the
@@ -315,9 +315,9 @@ case $rc in
   0|10|11|12|13) exit "$rc" ;;
 esac
 if [ "$lang" = es ]; then
-  printf '\nLa shell con privilegios no pudo terminar (código %s); no se instaló nada.\n' "$rc"
+  printf '\nLa instalación se interrumpió (código %s). No se sabe si se llegó a instalar algo: la aplicación lo comprobará ahora.\n' "$rc"
 else
-  printf '\nThe privileged shell could not finish (code %s); nothing was installed.\n' "$rc"
+  printf '\nThe installation was interrupted (code %s). It is not known whether anything was installed: the application will check it now.\n' "$rc"
 fi
 wait_enter
 exit 14

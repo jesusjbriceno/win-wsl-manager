@@ -1,101 +1,101 @@
-# Installing missing tools (T5b, engine part)
+# Installing the missing tools (T5b, engine part)
 
 *[Español](#instalar-las-herramientas-que-faltan-t5b-parte-del-motor)*
 
-`engine/src/install.rs` builds the read-only preview (J1-J3, J5, J7, J8, J12) and
-`engine/src/install_run.rs` opens the visible console and reports its result (J4-J11).
-Only tools a fresh analysis calls `missing`, ticked by the user, and offered by the
-distro's own official archive are candidates; the page sends tool ids, never package
-names (J1, J2). The window and the real trial in a disposable distro are later slices.
+After the [analysis](analysis.md), the engine can install the tools an **existing distro** lacks: first a preview that changes nothing, then the installation in a terminal window the user sees. **Nothing here has been run against a real distro or a real Windows yet**, and the application window does not offer it yet.
 
-## Source check: scope and limits
+## What is offered
 
-The preview and the post-update check of the install script share ONE fail-closed
-classifier. Each `Inst` package and version that apt actually plans to install —
-selected tools, dependencies and upgrades — is classified from ALL its source lines in
-`apt-cache policy` for that exact version, using `apt-get indextargets` index records
-(Origin exactly `Ubuntu` or `Debian`, with the matching list file downloaded). A version
-is accepted only when it has at least one official source and no downloadable
-non-official source; a vendor source rejects it even when an official source also offers
-the same version. `/var/lib/dpkg/status` is the local installed state, never a
-downloadable source and never official by itself. Unmatched sources, failed commands and
-incomplete answers fail closed: preview shows `unknown`, and the post-update check exits
-13 before the real `apt-get install`.
+Only tools that a fresh analysis calls `missing` and that the **official Ubuntu or Debian archive** offers. The rest are shown with the reason.
 
-The outer visible-console wrapper prints the translated password notice and validates
-sudo once. The actual body then runs in ONE privileged context — the same shell when the
-default user is root, or one `sudo /bin/sh` when sudo is needed — so `apt-get update`,
-the post-update simulation/source checks and the installation share the same UID and
-effective APT configuration/environment; only parseable reads use `LC_ALL=C`, while
-`apt-get install` keeps the user's language. The fixed body is passed as code and the
-validated arguments as argv; no page or user string is evaluated as code. If sudo
-refuses to start the privileged shell after validation, the wrapper fails closed with
-exit 10; if the privileged shell cannot finish after starting, it fails closed with exit
-14. It never falls back to installing as the default user.
+| Answer | Meaning |
+|---|---|
+| `offered` | The official archive has it; the exact version is shown |
+| `not-offered` | No package (`no-package`), not in the archive (`not-in-archive`), or only from another program's repository (`third-party`) |
+| `unknown` | apt gave no reliable answer. It is never read as "not available" |
 
-The classifier accepts an index target whose Origin is exactly `Ubuntu` or `Debian`
-independently of which guest distro it is: this is a pre-existing advisory, not proof of
-guest identity or authenticity.
+A source is official by its **origin** (`Ubuntu` or `Debian`), not by its label, which any repository can choose. If another repository offers the same version too, the tool is not offered: apt could take either.
 
-This check reads apt's metadata; it does **not** prove the bytes downloaded, their
-integrity or signature, nor the absence of concurrent external changes (for example
-repositories, pins, proxy or trust configuration changed after the check or between the
-check and the install). It never filters or rewrites the user's APT preferences,
-repositories, trust configuration or sources; a vendor source makes the tool not offered
-or refuses the install instead of being hidden. The install body runs `apt-get update`
-and then `apt-get install --no-remove` **without** `-y`, so the user sees apt's final list
-and answers in their own language; no source is added and no `apt-get upgrade`,
-autoremove or purge is run (apt may update a shared-library dependency a package needs,
-J7).
+The preview also says how many packages would be added, updated, downgraded or removed.
 
-## Español
+## What happens when installing
 
-`engine/src/install.rs` construye la vista previa de solo lectura (J1-J3, J5, J7, J8, J12)
-y `engine/src/install_run.rs` abre la consola visible e informa del resultado (J4-J11).
-Solo son candidatas las herramientas que un análisis nuevo llama `missing`, marcadas por
-el usuario y ofrecidas por el archivo oficial de la propia distro; la página envía ids de
-herramienta, nunca nombres de paquete (J1, J2). La ventana y la prueba real en una distro
-desechable son cortes posteriores.
+1. The preview is made again. If anything changed, it stops and the user has to look at the new one.
+2. It refuses if apt would remove or downgrade something, or bring packages from other repositories.
+3. A terminal window opens. **Linux asks for the password there; the application never sees it.** A root default user needs none.
+4. With the same permissions and settings: `apt-get update`, a new simulation with the same checks, and `apt-get install --no-remove` with the exact versions of the preview. apt may ask before going on.
+5. When the window closes, a new analysis says which tools are really installed. The exit code only explains why it ended.
 
-### Comprobación de origen: alcance y límites
+It never adds repositories, upgrades the whole system, cleans up packages or uninstalls anything, and the application never ends an installation that has started.
 
-La vista previa y la comprobación posterior a `apt-get update` del script de instalación
-comparten UN único clasificador que falla cerrado. Cada paquete y versión `Inst` que apt
-planea instalar de verdad —herramientas elegidas, dependencias y actualizaciones— se
-clasifica desde TODAS sus líneas de origen en `apt-cache policy` para esa versión exacta,
-usando los registros de índice de `apt-get indextargets` (Origin exactamente `Ubuntu` o
-`Debian`, con el archivo de listas correspondiente descargado). Una versión solo se acepta
-si tiene al menos un origen oficial y ningún origen descargable no oficial; un origen de
-terceros la rechaza aunque otro origen oficial ofrezca la misma versión.
-`/var/lib/dpkg/status` es el estado local instalado, nunca un origen descargable ni
-oficial por sí mismo. Los orígenes no reconocidos, los comandos fallidos y las respuestas
-incompletas fallan cerrado: la vista previa muestra `unknown` y la comprobación posterior
-sale con 13 antes del `apt-get install` real.
+| Code | Reason |
+|---|---|
+| 0 | Finished |
+| 10 | Wrong password or no permission; nothing was installed |
+| 11 | The package lists could not be updated, or there is no `apt-get`; nothing was installed |
+| 12 | The user answered no, or apt failed |
+| 13 | After updating the lists the plan changed; nothing was installed |
+| 14 | Interrupted: it is not known how far it got |
 
-El envoltorio exterior de la consola visible muestra el aviso traducido de contraseña y
-valida sudo una vez. El cuerpo real se ejecuta después en UN único contexto con
-privilegios —la misma shell cuando el usuario por defecto es root, o un único
-`sudo /bin/sh` cuando hace falta sudo— para que `apt-get update`, la simulación y las
-comprobaciones de origen posteriores y la instalación compartan el mismo UID y la misma
-configuración/entorno efectivos de APT; solo las lecturas que se parsean usan
-`LC_ALL=C`, mientras que `apt-get install` conserva el idioma del usuario. El cuerpo fijo
-viaja como código y los argumentos validados como argv; ninguna cadena de la página o del
-usuario se evalúa como código. Si sudo se niega a iniciar la shell con privilegios después
-de la validación, el envoltorio falla cerrado con salida 10; si la shell con privilegios
-no puede terminar después de arrancar, falla cerrado con salida 14. Nunca recurre a
-instalar como el usuario por defecto.
+## Limits
 
-El clasificador acepta un objetivo de índice cuyo Origin sea exactamente `Ubuntu` o
-`Debian` independientemente de qué distro sea el invitado: es un aviso preexistente, no
-una prueba de identidad del invitado ni de autenticidad.
+- One repository of another program that no longer answers can make `apt-get update` fail, and then nothing is installed.
+- The checks read what apt says about each source. They do not replace apt's own signature check, nor see changes made by someone else during the installation.
+- If the default user is root, reading the preview may refresh apt's own cache.
+- The preview takes about 10 seconds on the development machine.
 
-Esta comprobación lee metadatos de apt; **no** demuestra qué bytes se descargaron, su
-integridad o firma, ni la ausencia de cambios externos concurrentes (por ejemplo,
-repositorios, fijaciones, proxy o configuración de confianza cambiados después de la
-comprobación o entre la comprobación y la instalación). Nunca filtra ni reescribe las
-preferencias, repositorios, configuración de confianza o fuentes APT del usuario; un
-origen de terceros hace que la herramienta no se ofrezca o que la instalación se rechace,
-en lugar de ocultarse. El cuerpo ejecuta `apt-get update` y después `apt-get install
---no-remove` **sin** `-y`, para que el usuario vea la lista final de apt y responda en su
-idioma; no añade orígenes y no ejecuta `apt-get upgrade`, autoremove ni purge (apt puede
-actualizar una biblioteca compartida que un paquete necesita, J7).
+## What is not proven
+
+Checked with imitations of `sudo`, `apt-get` and `wsl.exe`, and with the real apt only in simulation mode. A trial in a disposable distro must still prove the terminal window (that it opens, asks for the password and receives the script intact), a real installation, and Debian and older versions of apt.
+
+---
+
+# Instalar las herramientas que faltan (T5b, parte del motor)
+
+*[English](#installing-the-missing-tools-t5b-engine-part)*
+
+Tras el [análisis](analysis.md#análisis-de-una-distro-existente-t5a), el motor puede instalar las herramientas que le faltan a una **distro existente**: primero una vista previa que no cambia nada y después la instalación en una ventana de terminal que el usuario ve. **Todavía no se ha ejecutado nada de esto en una distro real ni en un Windows real**, y la ventana de la aplicación aún no lo ofrece.
+
+## Qué se ofrece
+
+Solo las herramientas que un análisis nuevo marca como `missing` y que están en el **archivo oficial de Ubuntu o Debian**. Las demás se muestran con el motivo.
+
+| Respuesta | Significado |
+|---|---|
+| `offered` | El archivo oficial la tiene; se muestra la versión exacta |
+| `not-offered` | No tiene paquete (`no-package`), no está en el archivo (`not-in-archive`) o solo la ofrece el repositorio de otro programa (`third-party`) |
+| `unknown` | apt no dio una respuesta fiable. Nunca se interpreta como «no disponible» |
+
+Una fuente es oficial por su **origen** (`Ubuntu` o `Debian`), no por su etiqueta, que cualquier repositorio puede elegir. Si otro repositorio ofrece también la misma versión, la herramienta no se ofrece: apt podría usar cualquiera de los dos.
+
+La vista previa dice además cuántos paquetes se añadirían, se actualizarían, bajarían de versión o se quitarían.
+
+## Qué ocurre al instalar
+
+1. Se repite la vista previa. Si algo ha cambiado, se detiene y el usuario tiene que revisar la nueva.
+2. Se niega si apt fuera a quitar algo, a bajar de versión o a traer paquetes de otros repositorios.
+3. Se abre una ventana de terminal. **Linux pide ahí la contraseña; la aplicación nunca la ve.** Si el usuario por defecto es root, no hace falta.
+4. Con los mismos permisos y ajustes: `apt-get update`, una nueva simulación con las mismas comprobaciones y `apt-get install --no-remove` con las versiones exactas de la vista previa. apt puede preguntar antes de seguir.
+5. Al cerrarse la ventana, un análisis nuevo dice qué herramientas están instaladas de verdad. El código de salida solo explica por qué terminó.
+
+Nunca añade repositorios, actualiza todo el sistema, limpia paquetes ni desinstala nada, y la aplicación nunca interrumpe una instalación empezada.
+
+| Código | Motivo |
+|---|---|
+| 0 | Terminó |
+| 10 | Contraseña incorrecta o sin permiso; no se instaló nada |
+| 11 | No se pudieron actualizar las listas de paquetes, o no hay `apt-get`; no se instaló nada |
+| 12 | El usuario respondió que no, o apt falló |
+| 13 | Al actualizar las listas cambió lo previsto; no se instaló nada |
+| 14 | Se interrumpió: no se sabe hasta dónde llegó |
+
+## Límites
+
+- Un repositorio de otro programa que ya no responda puede hacer fallar `apt-get update`, y entonces no se instala nada.
+- Las comprobaciones leen lo que apt dice de cada fuente. No sustituyen la comprobación de firmas de apt ni ven los cambios que haga otra persona durante la instalación.
+- Si el usuario por defecto es root, leer la vista previa puede refrescar la caché del propio apt.
+- La vista previa tarda unos 10 segundos en el equipo de desarrollo.
+
+## Qué no está demostrado
+
+Se ha comprobado con imitaciones de `sudo`, `apt-get` y `wsl.exe`, y con el apt real solo en modo simulación. Una prueba en una distro desechable debe demostrar todavía la ventana de terminal (que se abre, pide la contraseña y recibe el guion intacto), una instalación real, y Debian y versiones anteriores de apt.

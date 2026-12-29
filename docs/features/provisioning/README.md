@@ -51,6 +51,7 @@ status: draft
 | [`durable-core.md`](durable-core.md) | Implemented G2 library: flow, guarantees and limits |
 | [`wsl-provisioning.md`](wsl-provisioning.md) | G3 preview: steps for WSL2 and a new distro, and how Windows steps will be recorded |
 | [`analysis.md`](analysis.md) | Implemented engine part T5a: read-only analysis of one existing distro (groups, states, versions, origins, notes) |
+| [`install.md`](install.md) | Implemented engine part T5b: preview and installation of the missing tools from the official archive |
 | [`verification.md`](verification.md) | Reproducible checks, read ranges, limitations, S1–S3 coverage |
 
 ## Español
@@ -88,4 +89,5 @@ status: draft
 | [`durable-core.md`](durable-core.md#núcleo-durable-g2) | Biblioteca G2 implementada: flujo, garantías y límites |
 | [`wsl-provisioning.md`](wsl-provisioning.md#wsl2-y-distro-g3) | Vista previa de G3: pasos para WSL2 y una distro nueva, y cómo se registrarán los pasos de Windows |
 | [`analysis.md`](analysis.md#análisis-de-una-distro-existente-t5a) | Parte del motor T5a implementada: análisis de solo lectura de una distro existente (grupos, estados, versiones, orígenes, notas) |
+| [`install.md`](install.md#instalar-las-herramientas-que-faltan-t5b-parte-del-motor) | Parte del motor T5b implementada: vista previa e instalación de las herramientas que faltan desde el archivo oficial |
 | [`verification.md`](verification.md) | Comprobaciones reproducibles, rangos leídos, limitaciones, cobertura de S1–S3 |

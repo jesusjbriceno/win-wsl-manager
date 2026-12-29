@@ -1025,14 +1025,16 @@ fn script_as_root_uses_the_privileged_context_without_sudo() {
 fn script_privileged_shell_failures_are_distinct_and_fail_closed() {
     for (mode, expected_code, message, code) in [
         ("no-shell", 10, "No privileges: sudo could not start the privileged shell", "1"),
-        ("shell-broken", 14, "The privileged shell could not finish", "2"),
+        ("shell-broken", 14, "The installation was interrupted", "2"),
     ] {
         let box_ = ScriptBox::new();
         let out = box_.run(LANG, &["jq=1.0-1"], "1000", mode, "ok", false);
         assert_eq!(out.code, Some(expected_code), "mode {mode} stdout:\n{}\nstderr:\n{}", out.stdout, out.stderr);
         assert!(out.stdout.contains(message), "mode {mode}: {}", out.stdout);
         assert!(out.stdout.contains(&format!("code {code}")), "mode {mode} keeps the launch code: {}", out.stdout);
-        assert!(out.stdout.contains("nothing was installed"), "mode {mode}: {}", out.stdout);
+        // Once the shell started nobody knows how far it got: never promise "nothing".
+        assert_eq!(out.stdout.contains("nothing was installed"), expected_code == 10, "mode {mode}: {}", out.stdout);
+        assert_eq!(out.stdout.contains("not known whether anything was installed"), expected_code == 14, "mode {mode}: {}", out.stdout);
         assert!(out.stdout.contains("Press Enter to close this window"), "mode {mode}: {}", out.stdout);
         assert!(box_.apt_calls().is_empty(), "mode {mode}: no fallback apt as default user");
         assert!(box_.apt_contexts().is_empty(), "mode {mode}");
