@@ -679,6 +679,123 @@ fn a_third_party_candidate_is_not_offered_even_when_the_archive_also_has_it() {
     assert_eq!(tool.version, None, "the third party's version is never shown");
 }
 
+/// A version with ANY eligible vendor source is not offered, even when an official
+/// source also offers that exact version (verifier my8trxhc-2-qomc blocker A). Order of
+/// the source lines must not matter.
+#[test]
+fn a_version_with_any_vendor_source_is_not_offered() {
+    let vendor = "        500 https://download.docker.com/linux/ubuntu resolute/stable amd64 Packages\n";
+    let official = "        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n";
+    for (index, sources) in [format!("{vendor}{official}"), format!("{official}{vendor}")].iter().enumerate() {
+        let (_temp, fake) = Fake::new();
+        fs::write(
+            fake.bin().join("policy.txt"),
+            format!(
+                "git:\n  Installed: (none)\n  Candidate: 1:2.53.0-1ubuntu1.2\n  Version table:\n     1:2.53.0-1ubuntu1.2 500\n{sources}"
+            ),
+        )
+        .unwrap();
+        let result = run_preview(&fake, &["git"]).unwrap();
+        let tool = &result.tools[0];
+        assert_eq!(tool.state, OfferState::NotOffered, "order {index}");
+        assert_eq!(tool.reason, Some("third-party"), "order {index}");
+        assert_eq!(tool.version, None, "a version with a vendor source is never shown");
+        let runs = fake.script_runs();
+        assert_eq!(runs.len(), 2, "the analysis script and one preview script");
+        assert_eq!(
+            runs[1],
+            [
+                "-d",
+                NAME,
+                "--cd",
+                "/",
+                "--exec",
+                "/bin/sh",
+                "-c",
+                install::PREVIEW_SCRIPT,
+                "sh",
+                "git"
+            ]
+            .map(String::from)
+            .to_vec()
+        );
+    }
+}
+
+/// `/var/lib/dpkg/status` is the local installed state, not a downloadable source: it
+/// may accompany an official source, but it never makes a version official by itself.
+#[test]
+fn dpkg_status_is_not_a_downloadable_source() {
+    let (_temp, fake) = Fake::new();
+    fs::write(
+        fake.bin().join("policy.txt"),
+        "git:\n  Installed: 1:2.53.0-1ubuntu1.2\n  Candidate: 1:2.53.0-1ubuntu1.2\n  Version table:\n *** 1:2.53.0-1ubuntu1.2 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n        100 /var/lib/dpkg/status\n",
+    )
+    .unwrap();
+    let result = run_preview(&fake, &["git"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Offered, "official plus local status");
+
+    let (_temp2, fake2) = Fake::new();
+    fs::write(
+        fake2.bin().join("policy.txt"),
+        "git:\n  Installed: (none)\n  Candidate: 1:2.53.0-1ubuntu1.2\n  Version table:\n     1:2.53.0-1ubuntu1.2 100\n        100 /var/lib/dpkg/status\n",
+    )
+    .unwrap();
+    let result2 = run_preview(&fake2, &["git"]).unwrap();
+    assert_eq!(result2.tools[0].state, OfferState::Unknown, "status alone proves no download source");
+    assert_eq!(result2.tools[0].reason, Some("no-answer"));
+}
+
+/// Only the sources of THAT exact version count: a vendor source under another
+/// version never rejects an official one, and an official source under another version
+/// never makes a vendor version official.
+#[test]
+fn sources_of_another_version_do_not_count() {
+    let (_temp, fake) = Fake::new();
+    fake.set_probe(
+        "git",
+        "Inst git (1.0 Ubuntu:26.04/resolute [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
+        0,
+    );
+    fs::write(
+        fake.bin().join("policy.txt"),
+        "git:\n  Installed: (none)\n  Candidate: 1.0\n  Version table:\n     1.0 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n     0.9 500\n        500 https://download.docker.com/linux/ubuntu resolute/stable amd64 Packages\n",
+    )
+    .unwrap();
+    let result = run_preview(&fake, &["git"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Offered, "the target version is official");
+
+    let (_temp2, fake2) = Fake::new();
+    fake2.set_probe(
+        "fd-find",
+        "Inst fd-find (10.3.0-2ubuntu1 Ubuntu:26.04/resolute [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
+        0,
+    );
+    fs::write(
+        fake2.bin().join("policy.txt"),
+        "fd-find:\n  Installed: (none)\n  Candidate: 10.3.0-2ubuntu1\n  Version table:\n     10.3.0-2ubuntu1 500\n        500 https://download.docker.com/linux/ubuntu resolute/stable amd64 Packages\n     10.2.0-1 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n",
+    )
+    .unwrap();
+    let result2 = run_preview(&fake2, &["fd"]).unwrap();
+    assert_eq!(result2.tools[0].state, OfferState::NotOffered);
+    assert_eq!(result2.tools[0].reason, Some("third-party"));
+}
+
+/// An unrecognized source line is not official and not a downloadable vendor proof:
+/// fail closed as unknown, never offered (and never silently ignored).
+#[test]
+fn an_unmatched_source_is_unknown_not_offered() {
+    let (_temp, fake) = Fake::new();
+    fs::write(
+        fake.bin().join("policy.txt"),
+        "git:\n  Installed: (none)\n  Candidate: 1:2.53.0-1ubuntu1.2\n  Version table:\n     1:2.53.0-1ubuntu1.2 500\n        500 some-unrecognized-source\n",
+    )
+    .unwrap();
+    let result = run_preview(&fake, &["git"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Unknown);
+    assert_eq!(result.tools[0].reason, Some("no-answer"));
+}
+
 /// M1: official means the ORIGIN of the version's source lines in `apt-cache policy`,
 /// never the Label printed in `Inst`.
 #[test]
@@ -720,6 +837,7 @@ fn official_means_the_origin_of_the_source_lines_not_the_label() {
     // offered. The label proves nothing either way.
     let (_temp4, fake4) = Fake::new();
     fs::write(fake4.bin().join("targets.txt"), "MetaKey: bookworm-security/binary-amd64/Packages\nShortDesc: Packages\nDescription: http://deb.debian.org/debian-security bookworm-security/main amd64 Packages\nFilename: /var/lib/apt/lists/deb.debian.org_debian-security_dists_bookworm-security_main_binary-amd64_Packages\nOrigin: Debian\nLabel: Debian-Security:bookworm-security\n\n").unwrap();
+    fs::write(fake4.0.base.join("lists/deb.debian.org_debian-security_dists_bookworm-security_main_binary-amd64_Packages"), "").unwrap();
     fake4.set_probe("git", "Inst git (1.0 Debian-Security:bookworm-security [amd64])\n", 0);
     // REG-001: a phased update prints more than a bare priority after the version.
     fake4.set_policy("git", "1.0", "500 (phased 50%)", "http://deb.debian.org/debian-security bookworm-security/main amd64 Packages");

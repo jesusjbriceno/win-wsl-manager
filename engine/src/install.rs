@@ -13,8 +13,11 @@
 //! apt-get exists (J1), whether the default user is root and whether sudo exists (J5), and
 //! counts apt's own simulation of what would be added, updated, downgraded and REMOVED — a
 //! simulation that fails or wants to remove something is said, never hidden. Official means
-//! the ORIGIN of the version's source lines in `apt-cache policy` (M1), decided from the
-//! origin data apt itself gives, so mirrors work and PPAs and vendors' repositories do not count.
+//! the ORIGIN of every policy source line for that exact version, decided from apt's own
+//! index records (M1) with one shared fail-closed classifier used by both the preview and
+//! the post-update install check: any vendor source rejects the version even beside an
+//! official one, `/var/lib/dpkg/status` is local state and not a download source, and
+//! unmatched, failed or incomplete answers are never treated as official.
 //! `previewId` covers GUID, name, ids, packages, versions, counts and notes (J3, M3).
 
 use crate::analysis::{self, other_program, Limits, ToolState};
@@ -67,6 +70,177 @@ pub fn packages() -> &'static [(&'static str, Package)] {
     &PACKAGES
 }
 
+#[macro_export]
+macro_rules! wwm_source_classifier {
+    () => {
+        r##"
+## Shared fail-closed archive-source classifier (T5b; M1). Used by the read-only
+## preview and by the post-update check of the install script, so both decide alike.
+## `apt-get indextargets` gives the DESCRIPTION of every index target whose Origin is
+## exactly Ubuntu or Debian and whose list file was downloaded. For one `<package>\t<version>`
+## pair on stdin, `wwm_classify_sources` answers `<state>\t<package>\t<version>`:
+##   official  - that exact version has at least one official source line and no
+##               downloadable non-official source line for that version;
+##   vendor    - a downloadable non-official source line (even beside an official one);
+##   status    - only `/var/lib/dpkg/status` (local installed state), no download source;
+##   unmatched - no source line, unknown version/package, or an unrecognized source;
+##   failed    - apt-cache policy failed, or index/lists data was not available.
+## Fail closed: only `official` may be treated as coming from the official archive.
+wwm_offdesc=
+wwm_offlist=0
+wwm_index_ok=0
+
+wwm_load_index() {
+  wwm_offdesc=
+  wwm_offlist=0
+  wwm_index_ok=0
+  lists_dir=/var/lib/apt/lists
+  its=$(LC_ALL=C apt-get indextargets 2>/dev/null)
+  [ $? -eq 0 ] || return 0
+  wwm_index_ok=1
+  pending=
+  desc=
+  nl='
+'
+  oldifs=$IFS
+  IFS=$nl
+  set -f
+  for line in $its; do
+    case $line in
+      'MetaKey: '*) pending=; desc= ;;
+      'Filename: '*) pending=${line#Filename: } ;;
+      'Description: '*) desc=${line#Description: } ;;
+      'Origin: '*)
+        origin=${line#Origin: }
+        if { [ "$origin" = Ubuntu ] || [ "$origin" = Debian ]; } && [ -n "$pending" ] && [ -n "$desc" ]; then
+          f=${pending##*/}
+          set +f
+          for g in "$lists_dir/$f"*; do
+            if [ -e "$g" ]; then
+              wwm_offlist=1
+              case "$nl$wwm_offdesc" in
+                *"$nl$desc$nl"*) ;;
+                *) wwm_offdesc="$wwm_offdesc$desc$nl" ;;
+              esac
+              break
+            fi
+          done
+          set -f
+        fi ;;
+    esac
+  done
+  set +f
+  IFS=$oldifs
+}
+
+wwm_classify_sources() (
+  tab=$(printf '\t')
+  nl='
+'
+  pairs=
+  while IFS= read -r pair || [ -n "$pair" ]; do
+    [ -n "$pair" ] && pairs="$pairs$pair$nl"
+  done
+  [ -n "$pairs" ] || return 0
+  oldifs=$IFS
+  IFS=$nl
+  set -f
+  set --
+  for pair in $pairs; do
+    pkg=${pair%%"$tab"*}
+    ver=${pair#*"$tab"}
+    [ -n "$pkg" ] && [ "$ver" != "$pair" ] && set -- "$@" "$pkg"
+  done
+  set +f
+  IFS=$oldifs
+  if [ "$wwm_index_ok" != 1 ] || [ "$wwm_offlist" != 1 ]; then
+    oldifs=$IFS
+    IFS=$nl
+    set -f
+    for pair in $pairs; do
+      pkg=${pair%%"$tab"*}
+      ver=${pair#*"$tab"}
+      printf 'failed\t%s\t%s\n' "$pkg" "$ver"
+    done
+    set +f
+    IFS=$oldifs
+    return 0
+  fi
+  pol=$(LC_ALL=C apt-cache policy -- "$@" 2>/dev/null)
+  polrc=$?
+  oldifs=$IFS
+  IFS=$nl
+  set -f
+  for pair in $pairs; do
+    pkg=${pair%%"$tab"*}
+    ver=${pair#*"$tab"}
+    if [ "$polrc" != 0 ] || [ -z "$pkg" ] || [ "$ver" = "$pair" ] || [ -z "$ver" ]; then
+      printf 'failed\t%s\t%s\n' "$pkg" "$ver"
+      continue
+    fi
+    curpkg=
+    curver=
+    official=0
+    vendor=0
+    status=0
+    unmatched=0
+    found=0
+    for line in $pol; do
+      t=${line#"${line%%[! ]*}"}
+      case $t in
+        '*** '*) t=${t#'*** '} ;;
+      esac
+      case $t in
+        *' '*) ;;
+        *:*) curpkg=${t%:}; curver=; continue ;;
+      esac
+      f1=${t%% *}
+      rest=${t#* }
+      [ "$rest" = "$t" ] && rest=
+      case $rest in
+        [0-9]*|-[0-9]*)
+          curver=$f1
+          if [ "$curpkg" = "$pkg" ] && [ "$curver" = "$ver" ]; then
+            found=1
+          fi ;;
+        *)
+          if [ "$curpkg" = "$pkg" ] && [ "$curver" = "$ver" ]; then
+            if [ -z "$rest" ]; then
+              unmatched=$((unmatched + 1))
+            elif [ "$rest" = /var/lib/dpkg/status ]; then
+              status=$((status + 1))
+            else
+              case "$nl$wwm_offdesc" in
+                *"$nl$rest$nl"*) official=$((official + 1)) ;;
+                *)
+                  case $rest in
+                    *://*|file:*|copy:*) vendor=$((vendor + 1)) ;;
+                    *) unmatched=$((unmatched + 1)) ;;
+                  esac ;;
+              esac
+            fi
+          fi ;;
+      esac
+    done
+    if [ "$vendor" -gt 0 ]; then
+      printf 'vendor\t%s\t%s\n' "$pkg" "$ver"
+    elif [ "$unmatched" -gt 0 ] || [ "$found" = 0 ]; then
+      printf 'unmatched\t%s\t%s\n' "$pkg" "$ver"
+    elif [ "$official" -gt 0 ]; then
+      printf 'official\t%s\t%s\n' "$pkg" "$ver"
+    elif [ "$status" -gt 0 ]; then
+      printf 'status\t%s\t%s\n' "$pkg" "$ver"
+    else
+      printf 'unmatched\t%s\t%s\n' "$pkg" "$ver"
+    fi
+  done
+  set +f
+  IFS=$oldifs
+)
+"##
+    };
+}
+
 /// The constant read-only preview script. It installs, updates and removes nothing, asks
 /// for no password and writes nothing; the host bounds it in time and output. It answers
 /// `fact<TAB>value...` lines and one final `WWM-END<TAB><count>`.
@@ -74,7 +248,8 @@ pub fn packages() -> &'static [(&'static str, Package)] {
 /// argv: the packages to ask about, run as the distro's default user through
 /// `wsl.exe -d NAME --cd / --exec /bin/sh -c <this> sh <packages...>` with LC_ALL=C. The id
 /// `dotnet` resolves to the newest `dotnet-sdk-<number>.0` from apt's own package list (J2, K3).
-pub const PREVIEW_SCRIPT: &str = r##"## Win WSL Manager: read-only install preview (T5b; J1-J3, J5, J7, J8, J12).
+pub const PREVIEW_SCRIPT: &str = concat!(
+    r##"## Win WSL Manager: read-only install preview (T5b; J1-J3, J5, J7, J8, J12).
 LC_ALL=C
 export LC_ALL
 
@@ -89,99 +264,18 @@ if have apt-cache; then out aptcache 1; else out aptcache 0; fi
 if [ "$(id -u 2>/dev/null)" = 0 ]; then out root 1; else out root 0; fi
 if have sudo; then out sudo 1; else out sudo 0; fi
 
-## Proof that an OFFICIAL list was downloaded (K4): the origin of every index target comes
-## from apt itself and must be exactly Ubuntu or Debian (K6), and its list file must exist
-## under the lists folder, with any compression suffix. Vendors' and PPAs' lists prove
-## nothing.
-lists_dir=/var/lib/apt/lists
-offlist=0
-## M1: each indextargets block pairs its DESCRIPTION — exactly the source line
-## `apt-cache policy` prints under a version, after its priority — with its ORIGIN. The
-## official descriptions are collected here; every block (MetaKey) resets its own fields,
-## so a stale `Filename:` from another block proves nothing.
-if have apt-get; then
-  origin=
-  pending=
-  desc=
-  offdesc=
-  its=$(apt-get indextargets 2>/dev/null)
-  nl='
-'
-  oldifs=$IFS
-  IFS=$nl
-  set -f
-  for line in $its; do
-    case $line in
-      'MetaKey: '*) pending=; desc= ;;
-      'Filename: '*) pending=${line#Filename: } ;;
-      'Description: '*) desc=${line#Description: } ;;
-      'Origin: '*)
-        origin=${line#Origin: }
-        if [ "$origin" = Ubuntu ] || [ "$origin" = Debian ]; then
-          f=${pending##*/}
-          set +f
-          for g in "$lists_dir/$f"*; do
-            if [ -e "$g" ]; then
-              offlist=1
-            fi
-          done
-          set -f
-          [ -n "$desc" ] && offdesc="$offdesc$desc$nl"
-        fi ;;
-    esac
-  done
-  set +f
-  IFS=$oldifs
-fi
-if [ "$offlist" = 1 ]; then out offlist 1; else out offlist 0; fi
-
-## Official (M1): a source is official when its Origin field is exactly Ubuntu or Debian —
-## the Label apt prints in `Inst` proves nothing. Reads one pkg<TAB>version pair per line
-## on stdin (the packages come as $1), asks `apt-cache policy` ONCE, and prints
-## `official<TAB>pkg` for a source line that is an official description and
-## `seen<TAB>pkg` for any other source. No line at all means apt did not say.
-pol_official() (
-  pairs=$(cat)
-  [ -n "$pairs" ] || return 0
-  oldifs=$IFS
-  IFS=$nl
-  set -f
-  pol=$(apt-cache policy -- $1 2>/dev/null) || return 0
-  curpkg=
-  curver=
-  for line in $pol; do
-    t=${line#"${line%%[! ]*}"}
-    case $t in
-      '*** '*) t=${t#'*** '} ;;
-      *' '*) ;;
-      *:*) curpkg=${t%:}; curver=; continue ;;
-    esac
-    f1=${t%% *}
-    rest=${t#* }
-    [ "$rest" = "$t" ] && rest=
-    case "$nl$pairs$nl" in
-      *"$nl$curpkg$tab$curver$nl"*)
-        case "$nl$offdesc" in
-          *"$nl$rest$nl"*) printf 'official\t%s\n' "$curpkg" ;;
-          *) case $rest in
-               *://*|file:*|copy:*) printf 'seen\t%s\n' "$curpkg" ;;
-             esac ;;
-        esac ;;
-    esac
-    ## A version row: its priority follows, alone or with `(phased 50%)` after it.
-    case $rest in
-      [0-9]*|-[0-9]*) curver=$f1 ;;
-    esac
-  done
-  set +f
-  IFS=$oldifs
-)
+"##,
+    crate::wwm_source_classifier!(),
+    r##"
+## Load apt's own official index records (Origin exactly Ubuntu or Debian, list file
+## downloaded) for the shared fail-closed source classifier.
+if have apt-get; then wwm_load_index; fi
+if [ "$wwm_offlist" = 1 ]; then out offlist 1; else out offlist 0; fi
 
 ## One package's answer from what apt itself would install: the package's own `Inst` line
 ## of a simulation carries exactly the version apt would use (K2). `offer` with the version
-## when the version's source lines are official (M1, via pol_official), `third` when the
-## candidate comes from another
-## source, `absent` when an official archive was read and lacks it, `present` when it is
+## when the version's source lines are official (M1, via wwm_classify_sources),
+## `third` when any eligible source is a vendor, `absent` when an official archive was read and lacks it, `present` when it is
 ## installed already, or `unknown` when apt cannot answer honestly (K7).
 ask() (
   if dpkg -s "$1" >/dev/null 2>&1; then
@@ -213,17 +307,17 @@ ask() (
     inner=${inner%\)*}
     inner=${inner% \[*}
     version=${inner%% *}
-    origin=$(printf '%s\t%s\n' "$1" "$version" | pol_official "$1")
-    case $origin in
-      *"official$tab"*) printf 'offer\t%s\t%s\n' "$1" "$version" ;;
-      *"seen$tab"*) printf 'third\t%s\n' "$1" ;;
+    source_state=$(printf '%s\t%s\n' "$1" "$version" | wwm_classify_sources)
+    case ${source_state%%"$tab"*} in
+      official) printf 'offer\t%s\t%s\n' "$1" "$version" ;;
+      vendor) printf 'third\t%s\n' "$1" ;;
       *) printf 'unknown\t%s\n' "$1" ;;
     esac
     exit 0
   fi
   case $simout in
     *"Unable to locate package"*|*"has no installation candidate"*)
-      if [ "$offlist" = 1 ]; then
+      if [ "$wwm_offlist" = 1 ]; then
         ## A package apt knows but will not choose (a pin) is not absent, nor is a failure.
         pol=$(apt-cache policy -- "$1" 2>/dev/null) || pol=failed
         if [ -n "$pol" ]; then printf 'unknown\t%s\n' "$1"; else printf 'absent\t%s\n' "$1"; fi
@@ -236,10 +330,12 @@ ask() (
 )
 
 tab=$(printf '\t')
+nl='
+'
 offered=
 offers=
 simall=
-if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
+if [ "$wwm_offlist" = 1 ] && have apt-cache && have dpkg; then
   ## One joint simulation of the packages apt can choose and that are not installed, so
   ## that each one does not need its own. If it fails, `ask` asks one by one.
   known=
@@ -344,7 +440,6 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
     thirdextra=
     sumline=
     pairs=
-    pkgs=
     oldifs=$IFS
     IFS=$nl
     set -f
@@ -354,7 +449,6 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
           inner=${line#Inst }
           pkg=${inner%% *}
           pairs="$pairs$pkg$tab"
-          pkgs="$pkgs$pkg$nl"
           inner=${inner#*"("}
           inner=${inner%\)*}
           inner=${inner% \[*}
@@ -364,13 +458,15 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
       esac
     done
     extras=
-    [ -n "$pairs" ] && extras=$(printf '%s\n' "$pairs" | pol_official "$pkgs")
+    [ -n "$pairs" ] && extras=$(printf '%s\n' "$pairs" | wwm_classify_sources)
     for line in $pairs; do
       pkg=${line%%$tab*}
+      ver=${line#*$tab}
       case "$nl$extras$nl" in
-        *"${nl}official$tab$pkg$nl"*) ;;
-        *"${nl}seen$tab$pkg$nl"*) thirdextra=1 ;;
-        ## apt did not say where it comes from: the simulation proves nothing.
+        *"${nl}official$tab$pkg$tab$ver$nl"*) ;;
+        *"${nl}vendor$tab$pkg$tab$ver$nl"*) thirdextra=1 ;;
+        ## apt did not say where it comes from, or the answer was incomplete:
+        ## the simulation proves nothing (fail closed).
         *) st=1 ;;
       esac
     done
@@ -392,7 +488,8 @@ fi
 
 printf 'WWM-END\t%s\n' "$n"
 exit 0
-"##;
+"##
+);
 
 fn package_of(id: &str) -> Option<&'static Package> {
     PACKAGES.iter().find(|(known, _)| *known == id).map(|(_, pkg)| pkg)
