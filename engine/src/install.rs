@@ -11,10 +11,11 @@
 //! only comes from a third-party source), or `unknown` (lists never downloaded, no whole
 //! answer, time out, error) — never read as `not-offered`. The result also says whether
 //! apt-get exists (J1), whether the default user is root and whether sudo exists (J5), and
-//! counts apt's own simulation of what would be added, updated and REMOVED — a simulation
-//! that fails or wants to remove something is said, never hidden. Official is the
-//! ORIGIN of the version's source, never its Label, so mirrors work and PPAs and vendors'
-//! repositories do not count. `previewId` covers GUID, name, ids, packages and versions (J3).
+//! counts apt's own simulation of what would be added, updated, downgraded and REMOVED — a
+//! simulation that fails or wants to remove something is said, never hidden. Official means
+//! the ORIGIN of the version's source lines in `apt-cache policy` (M1), decided from the
+//! origin data apt itself gives, so mirrors work and PPAs and vendors' repositories do not count.
+//! `previewId` covers GUID, name, ids, packages, versions, counts and notes (J3, M3).
 
 use crate::analysis::{self, other_program, Limits, ToolState};
 use crate::apply::Cancel;
@@ -136,15 +137,16 @@ if [ "$offlist" = 1 ]; then out offlist 1; else out offlist 0; fi
 
 ## Official (M1): a source is official when its Origin field is exactly Ubuntu or Debian —
 ## the Label apt prints in `Inst` proves nothing. Reads one pkg<TAB>version pair per line
-## on stdin (the packages come as $1), asks `apt-cache policy` ONCE, and prints the pairs
-## whose version has a source line that is an official description.
+## on stdin (the packages come as $1), asks `apt-cache policy` ONCE, and prints
+## `official<TAB>pkg` for a source line that is an official description and
+## `seen<TAB>pkg` for any other source. No line at all means apt did not say.
 pol_official() (
   pairs=$(cat)
   [ -n "$pairs" ] || return 0
   oldifs=$IFS
   IFS=$nl
   set -f
-  pol=$(apt-cache policy -- $1 2>/dev/null)
+  pol=$(apt-cache policy -- $1 2>/dev/null) || return 0
   curpkg=
   curver=
   for line in $pol; do
@@ -160,12 +162,15 @@ pol_official() (
     case "$nl$pairs$nl" in
       *"$nl$curpkg$tab$curver$nl"*)
         case "$nl$offdesc" in
-          *"$nl$rest$nl"*) printf '%s\n' "$curpkg" ;;
+          *"$nl$rest$nl"*) printf 'official\t%s\n' "$curpkg" ;;
+          *) case $rest in
+               *://*|file:*|copy:*) printf 'seen\t%s\n' "$curpkg" ;;
+             esac ;;
         esac ;;
     esac
+    ## A version row: its priority follows, alone or with `(phased 50%)` after it.
     case $rest in
-      *[!0-9-]*) ;;
-      *) curver=$f1 ;;
+      [0-9]*|-[0-9]*) curver=$f1 ;;
     esac
   done
   set +f
@@ -179,8 +184,15 @@ pol_official() (
 ## source, `absent` when an official archive was read and lacks it, `present` when it is
 ## installed already, or `unknown` when apt cannot answer honestly (K7).
 ask() (
-  simout=$(apt-get -s install -- "$1" 2>&1)
-  st=$?
+  if dpkg -s "$1" >/dev/null 2>&1; then
+    printf 'present\t%s\n' "$1"
+    exit 0
+  fi
+  ## The joint simulation answers when it went well and names this package.
+  case "$nl$simall" in
+    *"${nl}Inst $1 "*) simout=$simall; st=0 ;;
+    *) simout=$(apt-get -s install -- "$1" 2>&1); st=$? ;;
+  esac
   iline=
   nl='
 '
@@ -196,27 +208,25 @@ ask() (
   done
   set +f
   IFS=$oldifs
-  if [ -n "$iline" ]; then
+  if [ -n "$iline" ] && [ "$st" = 0 ]; then
     inner=${iline#*"("}
     inner=${inner%\)*}
     inner=${inner% \[*}
     version=${inner%% *}
-    official=$(printf '%s\t%s\n' "$1" "$version" | pol_official "$1")
-    if [ -n "$official" ]; then
-      printf 'offer\t%s\t%s\n' "$1" "$version"
-    else
-      printf 'third\t%s\n' "$1"
-    fi
-    exit 0
-  fi
-  if dpkg -s "$1" >/dev/null 2>&1; then
-    printf 'present\t%s\n' "$1"
+    origin=$(printf '%s\t%s\n' "$1" "$version" | pol_official "$1")
+    case $origin in
+      *"official$tab"*) printf 'offer\t%s\t%s\n' "$1" "$version" ;;
+      *"seen$tab"*) printf 'third\t%s\n' "$1" ;;
+      *) printf 'unknown\t%s\n' "$1" ;;
+    esac
     exit 0
   fi
   case $simout in
     *"Unable to locate package"*|*"has no installation candidate"*)
       if [ "$offlist" = 1 ]; then
-        printf 'absent\t%s\n' "$1"
+        ## A package apt knows but will not choose (a pin) is not absent, nor is a failure.
+        pol=$(apt-cache policy -- "$1" 2>/dev/null) || pol=failed
+        if [ -n "$pol" ]; then printf 'unknown\t%s\n' "$1"; else printf 'absent\t%s\n' "$1"; fi
       else
         printf 'unknown\t%s\n' "$1"
       fi ;;
@@ -228,7 +238,29 @@ ask() (
 tab=$(printf '\t')
 offered=
 offers=
+simall=
 if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
+  ## One joint simulation of the packages apt can choose and that are not installed, so
+  ## that each one does not need its own. If it fails, `ask` asks one by one.
+  known=
+  pol=$(apt-cache policy -- "$@" 2>/dev/null) || pol=
+  cur=
+  oldifs=$IFS
+  IFS=$nl
+  set -f
+  for line in $pol; do
+    case $line in
+      '  Candidate: (none)') ;;
+      '  Candidate: '*) dpkg -s "$cur" >/dev/null 2>&1 || known="$known$cur$nl" ;;
+      ' '*) ;;
+      *) cur=${line%:} ;;
+    esac
+  done
+  if [ -n "$known" ]; then
+    simall=$(apt-get -s install -- $known 2>&1) || simall=
+  fi
+  set +f
+  IFS=$oldifs
   for arg in "$@"; do
     case $arg in
       dotnet)
@@ -241,12 +273,12 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
           out unknown dotnet
           continue
         fi
-        if [ -n "$cands" ]; then
-          cands=$(printf '%s\n' "$cands" | grep -E '^dotnet-sdk-[0-9]+\.0$' || true)
+        ## Without these tools the filter would answer nothing, which proves nothing.
+        if ! have sed || ! have sort; then
+          out unknown dotnet
+          continue
         fi
-        if [ -n "$cands" ]; then
-          cands=$(printf '%s\n' "$cands" | sed -e 's/^dotnet-sdk-//' -e 's/\.0$//' | sort -rn | sed -e 's/^/dotnet-sdk-/' -e 's/$/\.0/')
-        fi
+        cands=$(printf '%s\n' "$cands" | sed -n 's/^dotnet-sdk-\([0-9][0-9]*\)\.0$/\1/p' | sort -rn | sed -e 's/^/dotnet-sdk-/' -e 's/$/.0/')
         best=
         ver=
         third=
@@ -298,8 +330,8 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
   done
 
   ## apt's own simulation of ALL offered packages (K5: without --no-remove, so a removal
-  ## apt would need shows up instead of failing the whole simulation). A simulation that
-  ## fails, a removal, and extra packages from sources that are not official are all said.
+  ## or a downgrade shows up instead of failing the whole simulation). A simulation that
+  ## fails, a removal or a downgrade, and extra packages from unofficial sources are said.
   if [ -n "$offers" ]; then
     oldifs=$IFS
     IFS=$nl
@@ -336,8 +368,10 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
     for line in $pairs; do
       pkg=${line%%$tab*}
       case "$nl$extras$nl" in
-        *"$nl$pkg$nl"*) ;;
-        *) thirdextra=1 ;;
+        *"${nl}official$tab$pkg$nl"*) ;;
+        *"${nl}seen$tab$pkg$nl"*) thirdextra=1 ;;
+        ## apt did not say where it comes from: the simulation proves nothing.
+        *) st=1 ;;
       esac
     done
     set +f
@@ -345,9 +379,11 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
     up=$(printf '%s\n' "$sumline" | sed -e 's/^\([0-9][0-9]*\) upgraded.*/\1/')
     new=$(printf '%s\n' "$sumline" | sed -e 's/^.*, \([0-9][0-9]*\) newly installed.*/\1/')
     rem=$(printf '%s\n' "$sumline" | sed -e 's/^.*, \([0-9][0-9]*\) to remove.*/\1/')
+    dg=$(printf '%s\n' "$sumline" | sed -e 's/^.*, \([0-9][0-9]*\) downgraded.*/\1/' -e t -e d)
+    [ -n "$dg" ] || dg=0
     [ -n "$thirdextra" ] && out extrathird
     if [ "$st" = 0 ] && [ -n "$up" ] && [ -n "$new" ] && [ -n "$rem" ]; then
-      out sim "$new" "$up" "$rem"
+      out sim "$new" "$up" "$dg" "$rem"
     else
       out simfail
     fi
@@ -420,12 +456,15 @@ pub struct Preview {
     pub extra_packages: Option<u32>,
     /// Packages that would be updated (upgraded); `None` = unknown.
     pub updated_packages: Option<u32>,
+    /// Packages that would be DOWNGRADED; `None` = unknown.
+    pub downgraded_packages: Option<u32>,
     /// Packages that would be REMOVED — never hidden; `None` = unknown.
     pub remove_packages: Option<u32>,
     pub notes: Vec<&'static str>,
     /// Only the tools a fresh analysis calls `missing` (J1).
     pub tools: Vec<PreviewTool>,
-    /// The id installing needs (J3): over GUID, name, ids, packages and versions.
+    /// The id installing needs (J3): over GUID, name, ids, packages, versions, counts and
+    /// notes (M3).
     pub id: String,
 }
 
@@ -448,9 +487,10 @@ impl Preview {
             bool_json(self.lists)
         ));
         json.push_str(&format!(
-            "\"extraPackages\":{},\"updatedPackages\":{},\"removePackages\":{},\"notes\":[",
+            "\"extraPackages\":{},\"updatedPackages\":{},\"downgradedPackages\":{},\"removePackages\":{},\"notes\":[",
             number_json(self.extra_packages),
             number_json(self.updated_packages),
+            number_json(self.downgraded_packages),
             number_json(self.remove_packages)
         ));
         for (index, note) in self.notes.iter().enumerate() {
@@ -559,8 +599,8 @@ struct RawAnswer {
     absent: Vec<String>,
     present: Vec<String>,
     unknown: Vec<String>,
-    /// (newly installed, upgraded, removed) from apt's own simulation.
-    sim: Option<(u32, u32, u32)>,
+    /// (newly installed, upgraded, downgraded, removed) from apt's own simulation.
+    sim: Option<(u32, u32, u32, u32)>,
     simfail: bool,
     /// Some package of the simulation comes from a source that is not official.
     extra_third: bool,
@@ -653,12 +693,16 @@ fn parse_answer(stdout: &[u8], args: &[&str]) -> Result<RawAnswer, ()> {
                     _ => raw.unknown.push((*asked).to_string()),
                 }
             }
-            ("sim", [added, updated, removed]) => {
-                let (added, updated, removed) =
-                    (added.parse::<u32>(), updated.parse::<u32>(), removed.parse::<u32>());
-                match (added, updated, removed) {
-                    (Ok(added), Ok(updated), Ok(removed)) => {
-                        raw.sim = Some((added, updated, removed))
+            ("sim", [added, updated, downgraded, removed]) => {
+                let parsed = (
+                    added.parse::<u32>(),
+                    updated.parse::<u32>(),
+                    downgraded.parse::<u32>(),
+                    removed.parse::<u32>(),
+                );
+                match parsed {
+                    (Ok(added), Ok(updated), Ok(downgraded), Ok(removed)) => {
+                        raw.sim = Some((added, updated, downgraded, removed))
                     }
                     _ => return Err(()),
                 }
@@ -787,10 +831,11 @@ pub fn preview(
         lists: None,
         extra_packages: None,
         updated_packages: None,
+        downgraded_packages: None,
         remove_packages: None,
         notes: vec![],
         tools: vec![],
-        id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &[]),
+        id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &[], (None, None, None, None), &[]),
     };
     if analysis.needs_start() {
         return Ok(base);
@@ -800,7 +845,9 @@ pub fn preview(
         return Ok(Preview {
             extra_packages: Some(0),
             updated_packages: Some(0),
+            downgraded_packages: Some(0),
             remove_packages: Some(0),
+            id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &[], (Some(0), Some(0), Some(0), Some(0)), &[]),
             ..base
         });
     }
@@ -827,8 +874,9 @@ pub fn preview(
         return Ok(Preview {
             extra_packages: Some(0),
             updated_packages: Some(0),
+            downgraded_packages: Some(0),
             remove_packages: Some(0),
-            id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &tools),
+            id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &tools, (Some(0), Some(0), Some(0), Some(0)), &[]),
             tools,
             ..base
         });
@@ -864,6 +912,7 @@ pub fn preview(
     let mut tools: Vec<PreviewTool> = vec![];
     let mut extra = None;
     let mut updated = None;
+    let mut downgraded = None;
     let mut removed = None;
     let mut notes: Vec<&'static str> = vec![];
     match &answer {
@@ -898,12 +947,16 @@ pub fn preview(
                 notes.push("extra-third-party");
             }
             match raw.sim {
-                Some((added, upgraded, remove)) => {
+                Some((added, upgraded, downgraded_n, remove)) => {
                     extra = Some(added);
                     updated = Some(upgraded);
+                    downgraded = Some(downgraded_n);
                     removed = Some(remove);
                     if remove > 0 {
                         notes.push("would-remove");
+                    }
+                    if downgraded_n > 0 {
+                        notes.push("would-downgrade");
                     }
                 }
                 // No simulation fact: a failure is said (K7); nothing to install is
@@ -914,11 +967,23 @@ pub fn preview(
                 None if raw.apt_get && raw.apt_cache && raw.official_lists => {
                     extra = Some(0);
                     updated = Some(0);
+                    downgraded = Some(0);
                     removed = Some(0);
                 }
                 None => {}
             }
         }
+    }
+    // M6: the counts are null, not 0, when any asked tool is unknown for lack of an
+    // answer — the simulation only covers the offered packages, so they would overstate.
+    if tools
+        .iter()
+        .any(|tool| tool.state == OfferState::Unknown && tool.reason != Some("already-installed"))
+    {
+        extra = None;
+        updated = None;
+        downgraded = None;
+        removed = None;
     }
     let apt_get = match &answer {
         Answer::Whole(raw) => Some(raw.apt_get),
@@ -943,18 +1008,22 @@ pub fn preview(
         lists,
         extra_packages: extra,
         updated_packages: updated,
+        downgraded_packages: downgraded,
         remove_packages: removed,
+        id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &tools, (extra, updated, downgraded, removed), &notes),
         notes,
-        id: preview_id_of(&analysis.guid, &analysis.name, &ticked, &tools),
         tools,
         ..base
     })
 }
 
-/// The id installing needs (J3): over GUID, name, the ticked ids, and every candidate's
-/// package, state and version.
-fn preview_id_of(guid: &str, name: &str, ids: &[&str], tools: &[PreviewTool]) -> String {
-    let mut payload = String::from("install-preview-1");
+/// The id installing needs (J3): over GUID, name, the ticked ids, every candidate's
+/// package, state and version, the counts and the notes (M3).
+fn preview_id_of(
+    guid: &str, name: &str, ids: &[&str], tools: &[PreviewTool],
+    counts: (Option<u32>, Option<u32>, Option<u32>, Option<u32>), notes: &[&str],
+) -> String {
+    let mut payload = String::from("install-preview-2");
     payload.push_str(&format!("\u{1f}{}\u{1f}{}", guid, name));
     payload.push('\u{1e}');
     payload.push_str(&ids.join("\u{1f}"));
@@ -967,6 +1036,17 @@ fn preview_id_of(guid: &str, name: &str, ids: &[&str], tools: &[PreviewTool]) ->
             tool.state.as_str(),
             tool.version.as_deref().unwrap_or("-")
         ));
+    }
+    payload.push_str(&format!(
+        "\u{1e}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        counts.0.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+        counts.1.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+        counts.2.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+        counts.3.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+    ));
+    for note in notes {
+        payload.push('\u{1e}');
+        payload.push_str(note);
     }
     format!("install-preview-{}", &sha256_hex(payload.as_bytes())[..16])
 }

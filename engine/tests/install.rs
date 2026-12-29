@@ -187,6 +187,13 @@ impl Fake {
         self.0.probe_rc.set(rc);
     }
 
+    /// The whole answer of `apt-cache policy` for one package with one version and source,
+    /// as the real apt 3.2 prints it; `priority` may carry `(phased 50%)`.
+    fn set_policy(&self, package: &str, version: &str, priority: &str, source: &str) {
+        let text = format!("{package}:\n  Installed: (none)\n  Candidate: {version}\n  Version table:\n     {version} {priority}\n        500 {source}\n");
+        fs::write(self.bin().join("policy.txt"), text).unwrap();
+    }
+
     /// Overrides the stand-in's whole-simulation answer (the counts, K5) and its exit code.
     fn set_sim(&self, text: &str, rc: i32) {
         fs::write(self.bin().join("sim.txt"), text).unwrap();
@@ -462,7 +469,7 @@ if [ "$cmd" = policy ]; then
       dotnet-sdk-10.0) v='10.0.116-0ubuntu1~26.04.1' ;;
       *) continue ;;
     esac
-    printf '%s:\n  Version table:\n     %s 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n     1:2.44.0-1 100\n        100 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n' "$p" "$v"
+    printf '%s:\n  Installed: (none)\n  Candidate: %s\n  Version table:\n     %s 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n     1:2.44.0-1 100\n        100 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n' "$p" "$v" "$v"
   done
 fi
 exit 0
@@ -664,6 +671,7 @@ fn a_third_party_candidate_is_not_offered_even_when_the_archive_also_has_it() {
         "Inst git (1:2.60.0-1~ppa1 LP-PPA-git-ppa:resolute [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
         0,
     );
+    fake.set_policy("git", "1:2.60.0-1~ppa1", "500", "https://ppa.example/ubuntu resolute/main amd64 Packages");
     let result = run_preview(&fake, &["git"]).unwrap();
     let tool = &result.tools[0];
     assert_eq!(tool.state, OfferState::NotOffered);
@@ -683,6 +691,7 @@ fn official_means_the_origin_of_the_source_lines_not_the_label() {
         "Inst git (1.0 UbuntuExtra:resolute [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
         0,
     );
+    fake.set_policy("git", "1.0", "500", "https://ppa.example/ubuntu resolute/main amd64 Packages");
     let result = run_preview(&fake, &["git"]).unwrap();
     assert_eq!(result.tools[0].reason, Some("third-party"));
     // M1: the Inst labels say Ubuntu, but the version's source line is a PPA's: not
@@ -693,7 +702,7 @@ fn official_means_the_origin_of_the_source_lines_not_the_label() {
         "Inst git (1.0 Ubuntu:26.04/resolute, UbuntuExtra:x [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
         0,
     );
-    fs::write(fake2.bin().join("policy.txt"), "git:\n  Version table:\n     1.0 500\n        500 https://ppa.example/ubuntu resolute/main amd64 Packages\n").unwrap();
+    fake2.set_policy("git", "1.0", "500", "https://ppa.example/ubuntu resolute/main amd64 Packages");
     let result2 = run_preview(&fake2, &["git"]).unwrap();
     assert_eq!(result2.tools[0].reason, Some("third-party"));
     // Same for a vendor's source line: third-party.
@@ -703,6 +712,7 @@ fn official_means_the_origin_of_the_source_lines_not_the_label() {
         "Inst git (1.0 Docker CE:resolute [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
         0,
     );
+    fake3.set_policy("git", "1.0", "500", "https://ppa.example/ubuntu resolute/main amd64 Packages");
     let result3 = run_preview(&fake3, &["git"]).unwrap();
     assert_eq!(result3.tools[0].reason, Some("third-party"));
 
@@ -711,10 +721,63 @@ fn official_means_the_origin_of_the_source_lines_not_the_label() {
     let (_temp4, fake4) = Fake::new();
     fs::write(fake4.bin().join("targets.txt"), "MetaKey: bookworm-security/binary-amd64/Packages\nShortDesc: Packages\nDescription: http://deb.debian.org/debian-security bookworm-security/main amd64 Packages\nFilename: /var/lib/apt/lists/deb.debian.org_debian-security_dists_bookworm-security_main_binary-amd64_Packages\nOrigin: Debian\nLabel: Debian-Security:bookworm-security\n\n").unwrap();
     fake4.set_probe("git", "Inst git (1.0 Debian-Security:bookworm-security [amd64])\n", 0);
-    fs::write(fake4.bin().join("policy.txt"), "git:\n  Version table:\n     1.0 500\n        500 http://deb.debian.org/debian-security bookworm-security/main amd64 Packages\n").unwrap();
+    // REG-001: a phased update prints more than a bare priority after the version.
+    fake4.set_policy("git", "1.0", "500 (phased 50%)", "http://deb.debian.org/debian-security bookworm-security/main amd64 Packages");
     let result4 = run_preview(&fake4, &["git"]).unwrap();
     assert_eq!(result4.tools[0].state, OfferState::Offered);
     assert_eq!(result4.tools[0].version.as_deref(), Some("1.0"));
+}
+
+/// REG-002: when `apt-cache policy` fails or does not name the version, the source is not
+/// known: `unknown`, never `third-party` nor `absent`.
+#[test]
+fn a_policy_that_does_not_answer_is_unknown() {
+    for body in ["#!/bin/sh\nexit 100\n", "#!/bin/sh\nexit 0\n"] {
+        let (_temp, fake) = Fake::new();
+        fs::write(fake.bin().join("apt-cache"), body).unwrap();
+        let result = run_preview(&fake, &["git"]).unwrap();
+        assert_eq!((result.tools[0].state, result.tools[0].reason), (OfferState::Unknown, Some("no-answer")));
+        assert_eq!(result.extra_packages, None);
+    }
+    let (_temp, fake) = Fake::new();
+    fs::write(fake.bin().join("apt-cache"), "#!/bin/sh\nexit 100\n").unwrap();
+    let result = run_preview(&fake, &["jq"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Unknown, "a failure is not absence");
+}
+
+/// R4-001: an `Inst` line of a simulation that then fails proves nothing.
+#[test]
+fn an_inst_line_of_a_failed_simulation_is_unknown() {
+    let (_temp, fake) = Fake::new();
+    fake.set_probe("git", "Inst git (1:2.53.0-1ubuntu1.2 Ubuntu:26.04/resolute-updates [amd64])\nE: broken\n", 100);
+    let result = run_preview(&fake, &["git"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Unknown);
+}
+
+/// R4-003: one joint simulation answers for every tool that apt can choose, so a long list
+/// does not need one per tool: joint, then the counts.
+#[test]
+fn one_joint_simulation_answers_for_the_whole_list() {
+    let (_temp, fake) = Fake::new();
+    let path = fake.bin().join("apt-get");
+    let body = fs::read_to_string(&path).unwrap();
+    fs::write(&path, body.replacen("cmd=$1; shift\n", "echo \"$*\" >> \"${0%/*}/calls\"\ncmd=$1; shift\n", 1)).unwrap();
+    let result = run_preview(&fake, &["git", "fd"]).unwrap();
+    assert!(result.tools.iter().all(|tool| tool.state == OfferState::Offered));
+    let calls = fs::read_to_string(fake.bin().join("calls")).unwrap();
+    assert_eq!(calls, "indextargets\n-s install -- git fd-find\n-s install -- git fd-find\n");
+}
+
+/// M2: a package apt cannot choose (`Candidate: (none)`, e.g. negatively pinned) is
+/// `unknown`, never `absent`.
+#[test]
+fn an_unselectable_package_is_unknown_not_absent() {
+    let (_temp, fake) = Fake::new();
+    fake.set_probe("git", "E: Package 'git' has no installation candidate\n", 100);
+    fs::write(fake.bin().join("policy.txt"), "git:\n  Candidate: (none)\n  Version table:\n     1.0 -1\n        -1 https://ppa.example/ubuntu resolute/main amd64 Packages\n").unwrap();
+    let result = run_preview(&fake, &["git"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Unknown);
+    assert_eq!(result.tools[0].reason, Some("no-answer"));
 }
 
 /// K3: the candidates come from `apt-cache pkgnames dotnet-sdk-`, filtered to exactly
@@ -1009,6 +1072,7 @@ fn the_counts_come_from_apt_simulation() {
     let result = run_preview(&fake, &["git", "fd"]).unwrap();
     assert_eq!(result.extra_packages, Some(2), "newly installed");
     assert_eq!(result.updated_packages, Some(0), "upgraded");
+    assert_eq!(result.downgraded_packages, Some(0), "downgraded");
     assert_eq!(result.remove_packages, Some(0), "to remove");
     assert!(result.notes.is_empty());
 }
@@ -1079,10 +1143,49 @@ fn an_extra_package_from_another_source_is_said() {
         "Inst git (1:2.53.0-1ubuntu1.2 Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security [amd64])\nInst somepkg (1.0 LP-PPA-other-ppa:resolute [amd64])\n0 upgraded, 2 newly installed, 0 to remove and 5 not upgraded.\n",
         0,
     );
+    fs::write(
+        fake.bin().join("policy.txt"),
+        "git:\n  Candidate: 1:2.53.0-1ubuntu1.2\n     1:2.53.0-1ubuntu1.2 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\nfd-find:\n  Candidate: 10.3.0-2ubuntu1\n     10.3.0-2ubuntu1 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\nsomepkg:\n  Candidate: 1.0\n     1.0 500\n        500 https://ppa.example/ubuntu resolute/main amd64 Packages\n",
+    )
+    .unwrap();
     let result = run_preview(&fake, &["git", "fd"]).unwrap();
     assert_eq!(result.extra_packages, Some(2));
     assert!(result.notes.contains(&"extra-third-party"));
     assert!(!result.notes.contains(&"simulation-failed"));
+}
+
+/// M3/M4: the preview id covers the counts and the notes, and a downgrade is counted and
+/// said (`would-downgrade`) — answers that differ only there get different ids.
+#[test]
+fn the_id_covers_the_counts_and_a_downgrade_is_counted_and_said() {
+    let (_temp, fake) = Fake::new();
+    fake.set_sim("Inst git (1:2.53.0-1ubuntu1.2 Ubuntu:26.04/resolute-updates [amd64])\nInst fd-find (10.3.0-2ubuntu1 Ubuntu:26.04/resolute [amd64])\n0 upgraded, 3 newly installed, 2 to remove and 5 not upgraded.\n", 0);
+    let removals = run_preview(&fake, &["git", "fd"]).unwrap();
+    assert_eq!(removals.extra_packages, Some(3));
+    assert_eq!(removals.remove_packages, Some(2));
+    assert!(removals.notes.contains(&"would-remove"));
+    let (_temp2, fake2) = Fake::new();
+    fake2.set_sim("Inst git (1:2.53.0-1ubuntu1.2 Ubuntu:26.04/resolute-updates [amd64])\nInst fd-find (10.3.0-2ubuntu1 Ubuntu:26.04/resolute [amd64])\n0 upgraded, 3 newly installed, 1 downgraded, 0 to remove and 5 not upgraded.\n", 0);
+    let downgrade = run_preview(&fake2, &["git", "fd"]).unwrap();
+    assert_eq!(downgrade.downgraded_packages, Some(1));
+    assert!(downgrade.notes.contains(&"would-downgrade"));
+    assert_ne!(removals.id, downgrade.id, "different counts or notes change the id");
+}
+
+/// M6: the counts are null, not 0, when any asked tool is unknown for lack of an answer —
+/// the simulation only covers the offered packages.
+#[test]
+fn counts_are_null_when_a_tool_is_unknown() {
+    let (_temp, fake) = Fake::new();
+    fake.set_probe("jq", "Something apt did not say.\n", 0);
+    let result = run_preview(&fake, &["git", "jq"]).unwrap();
+    let jq = result.tools.iter().find(|tool| tool.id == "jq").unwrap();
+    assert_eq!(jq.state, OfferState::Unknown);
+    assert_eq!(jq.reason, Some("no-answer"));
+    assert_eq!(result.extra_packages, None, "null, not 0 (M6)");
+    assert_eq!(result.updated_packages, None);
+    assert_eq!(result.remove_packages, None);
+    assert_eq!(result.downgraded_packages, None);
 }
 
 /// The preview id covers GUID, name, ids, packages and versions (J3): it changes when a
@@ -1151,7 +1254,7 @@ fn real_probe_the_constant_script_with_the_real_apt_of_this_system() {
             "third" | "absent" | "present" | "unknown" => {
                 state_of.insert(fields[1].to_string(), fields[0]);
             }
-            "sim" => sim = Some((fields[1].to_string(), fields[2].to_string(), fields[3].to_string())),
+            "sim" => sim = Some((fields[1].to_string(), fields[2].to_string(), fields[3].to_string(), fields[4].to_string())),
             "simfail" => panic!("the real simulation must not fail"),
             "offlist" => assert_eq!(fields[1], "1", "this system has official lists"),
             _ => {}
