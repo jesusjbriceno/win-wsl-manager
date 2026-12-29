@@ -89,11 +89,28 @@ macro_rules! wwm_source_classifier {
 wwm_offdesc=
 wwm_offlist=0
 wwm_index_ok=0
+wwm_incomplete=0
+
+## One package index without its file, official or of unknown origin (a list that was never
+## downloaded has no Origin), means that not finding a package proves nothing.
+wwm_check_target() {
+  case $key in */Packages) ;; *) return 0 ;; esac
+  case $origin in ''|Ubuntu|Debian) ;; *) return 0 ;; esac
+  set +f
+  for g in "$lists_dir/${pending##*/}"*; do
+    if [ -z "$pending" ] || [ ! -e "$g" ]; then wwm_incomplete=1; fi
+    break
+  done
+  set -f
+}
 
 wwm_load_index() {
   wwm_offdesc=
   wwm_offlist=0
   wwm_index_ok=0
+  wwm_incomplete=0
+  key=
+  origin=
   lists_dir=/var/lib/apt/lists
   its=$(LC_ALL=C apt-get indextargets 2>/dev/null)
   [ $? -eq 0 ] || return 0
@@ -107,7 +124,7 @@ wwm_load_index() {
   set -f
   for line in $its; do
     case $line in
-      'MetaKey: '*) pending=; desc= ;;
+      'MetaKey: '*) wwm_check_target; key=${line#MetaKey: }; pending=; desc=; origin= ;;
       'Filename: '*) pending=${line#Filename: } ;;
       'Description: '*) desc=${line#Description: } ;;
       'Origin: '*)
@@ -129,6 +146,7 @@ wwm_load_index() {
         fi ;;
     esac
   done
+  wwm_check_target
   set +f
   IFS=$oldifs
 }
@@ -277,8 +295,15 @@ if [ "$wwm_offlist" = 1 ]; then out offlist 1; else out offlist 0; fi
 ## when the version's source lines are official (M1, via wwm_classify_sources),
 ## `third` when any eligible source is a vendor, `absent` when an official archive was read and lacks it, `present` when it is
 ## installed already, or `unknown` when apt cannot answer honestly (K7).
+## `dpkg -s` also exits 0 for a removed package that left its configuration behind.
+installed() {
+  case $(dpkg -s "$1" 2>/dev/null) in
+    *"${nl}Status: "*" ok installed$nl"*) return 0 ;;
+  esac
+  return 1
+}
 ask() (
-  if dpkg -s "$1" >/dev/null 2>&1; then
+  if installed "$1"; then
     printf 'present\t%s\n' "$1"
     exit 0
   fi
@@ -320,7 +345,7 @@ ask() (
       if [ "$wwm_offlist" = 1 ]; then
         ## A package apt knows but will not choose (a pin) is not absent, nor is a failure.
         pol=$(apt-cache policy -- "$1" 2>/dev/null) || pol=failed
-        if [ -n "$pol" ]; then printf 'unknown\t%s\n' "$1"; else printf 'absent\t%s\n' "$1"; fi
+        if [ -n "$pol" ] || [ "$wwm_incomplete" = 1 ]; then printf 'unknown\t%s\n' "$1"; else printf 'absent\t%s\n' "$1"; fi
       else
         printf 'unknown\t%s\n' "$1"
       fi ;;
@@ -347,7 +372,7 @@ if [ "$wwm_offlist" = 1 ] && have apt-cache && have dpkg; then
   for line in $pol; do
     case $line in
       '  Candidate: (none)') ;;
-      '  Candidate: '*) dpkg -s "$cur" >/dev/null 2>&1 || known="$known$cur$nl" ;;
+      '  Candidate: '*) installed "$cur" || known="$known$cur$nl" ;;
       ' '*) ;;
       *) cur=${line%:} ;;
     esac
@@ -378,6 +403,7 @@ if [ "$wwm_offlist" = 1 ] && have apt-cache && have dpkg; then
         best=
         ver=
         third=
+        unsure=
         if [ -n "$cands" ]; then
           oldifs=$IFS
           IFS=$nl
@@ -391,6 +417,7 @@ if [ "$wwm_offlist" = 1 ] && have apt-cache && have dpkg; then
                 ver=${res##*$tab}
                 break ;;
               third*) third=1 ;;
+              *) unsure=1 ;;
             esac
           done
           set +f
@@ -400,9 +427,9 @@ if [ "$wwm_offlist" = 1 ] && have apt-cache && have dpkg; then
           out offer dotnet "$best" "$ver"
           offered="$offered$best$nl"
           offers=1
-        elif [ -n "$third" ]; then
+        elif [ -n "$third" ] && [ -z "$unsure" ]; then
           out third dotnet
-        elif [ -n "$cands" ]; then
+        elif [ -n "$cands" ] || [ "$wwm_incomplete" = 1 ]; then
           out unknown dotnet
         else
           out absent dotnet

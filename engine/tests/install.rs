@@ -123,7 +123,7 @@ impl Fake {
         // `dpkg -s <package>`: installed only when the test says so.
         fake.stand_in(
             "dpkg",
-            "#!/bin/sh\nhere=${0%/*}\nif [ -f \"$here/installed-$2\" ]; then exit 0; fi\nexit 1\n",
+            "#!/bin/sh\nhere=${0%/*}\nif [ -f \"$here/installed-$2\" ]; then cat \"$here/installed-$2\"; exit 0; fi\nexit 1\n",
         );
         fake.stand_in("apt-cache", APT_CACHE_STANDIN);
         fake.stand_in("apt-get", APT_GET_STANDIN);
@@ -246,7 +246,13 @@ impl Fake {
 
     /// `dpkg -s <package>` says the package is installed.
     fn set_installed(&self, package: &str) {
-        fs::write(self.bin().join(format!("installed-{package}")), "").unwrap();
+        self.set_dpkg_status(package, "install ok installed");
+    }
+
+    /// What `dpkg -s` prints; it also exits 0 for a package that is not installed any more.
+    fn set_dpkg_status(&self, package: &str, status: &str) {
+        let text = format!("Package: {package}\nStatus: {status}\nPriority: optional\n");
+        fs::write(self.bin().join(format!("installed-{package}")), text).unwrap();
     }
 
     fn set_running_list(&self, names: Vec<&str>) {
@@ -931,6 +937,56 @@ fn a_package_absent_from_a_read_official_archive_is_not_offered() {
     assert_eq!(tool.state, OfferState::NotOffered);
     assert_eq!(tool.reason, Some("not-in-archive"));
     assert_eq!(tool.package.as_deref(), Some("fastfetch"));
+}
+
+/// R4-001: one official list of several is missing, so not finding a package proves nothing.
+/// A list that was never downloaded has no `Origin:` line at all. A vendor's missing list
+/// does not matter (the stand-in always has two).
+#[test]
+fn an_incomplete_official_archive_never_proves_absence() {
+    for origin in ["Origin: Ubuntu\n", ""] {
+        let (_temp, fake) = Fake::new();
+        fs::write(fake.bin().join("targets.txt"), format!("MetaKey: universe/binary-amd64/Packages\nShortDesc: Packages\nDescription: http://archive.ubuntu.com/ubuntu resolute/universe amd64 Packages\nFilename: /var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_resolute_universe_binary-amd64_Packages\n{origin}\n")).unwrap();
+        fake.set_pkgnames("", 0);
+        let result = run_preview(&fake, &["fastfetch", "dotnet", "git"]).unwrap();
+        let state = |id: &str| result.tools.iter().find(|tool| tool.id == id).unwrap().state;
+        assert_eq!(state("fastfetch"), OfferState::Unknown);
+        assert_eq!(state("dotnet"), OfferState::Unknown);
+        assert_eq!(state("git"), OfferState::Offered, "what was read still counts");
+    }
+}
+
+/// R3-002: a removed package that left its configuration, or a half-installed one, is not
+/// installed, although `dpkg -s` exits 0.
+#[test]
+fn a_removed_package_that_left_its_configuration_is_offered() {
+    for status in ["deinstall ok config-files", "install reinstreq half-installed"] {
+        let (_temp, fake) = Fake::new();
+        fake.set_dpkg_status("git", status);
+        let result = run_preview(&fake, &["git"]).unwrap();
+        assert_eq!(result.tools[0].state, OfferState::Offered, "{status}");
+    }
+    let (_temp, fake) = Fake::new();
+    fake.set_dpkg_status("git", "hold ok installed");
+    let result = run_preview(&fake, &["git"]).unwrap();
+    assert_eq!(result.tools[0].reason, Some("already-installed"));
+}
+
+/// R3-001, R4-002: a third-party SDK proves nothing while another one got no answer.
+#[test]
+fn dotnet_is_unknown_when_any_candidate_got_no_answer() {
+    let (_temp, fake) = Fake::new();
+    fake.set_pkgnames("dotnet-sdk-11.0\ndotnet-sdk-12.0\n", 0);
+    fake.set_policy("dotnet-sdk-12.0", "12.0.1", "500", "https://ppa.example/ubuntu resolute/main amd64 Packages");
+    fake.set_probe("dotnet-sdk-12.0", "Inst dotnet-sdk-12.0 (12.0.1 Vendor:x [amd64])\n", 0);
+    fake.set_probe("dotnet-sdk-11.0", "Something apt did not say.\n", 0);
+    let result = run_preview(&fake, &["dotnet"]).unwrap();
+    assert_eq!(result.tools[0].state, OfferState::Unknown);
+    // Alone, the third-party one is still said.
+    fake.set_pkgnames("dotnet-sdk-12.0\n", 0);
+    fake.set_behavior(vec![Behavior::Real, Behavior::Real]);
+    let result = run_preview(&fake, &["dotnet"]).unwrap();
+    assert_eq!(result.tools[0].reason, Some("third-party"));
 }
 
 /// An installed package stays unknown and is said as such, never offered again (J1, K7).
