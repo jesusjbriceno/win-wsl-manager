@@ -367,7 +367,7 @@ impl App {
             // Whatever the end of the planning, the busy place is free again (W6).
             if state.busy_claimed {
                 state.busy_claimed = false;
-                busy.release();
+                busy.release(BUSY_OWNER);
             }
         });
         ok_json()
@@ -478,7 +478,7 @@ impl App {
             // must never deadlock the page's polls (V9b).
             if state.busy_claimed {
                 state.busy_claimed = false;
-                busy.release();
+                busy.release(BUSY_OWNER);
             }
             drop(state);
             // A panic in the callback must not change the result, which the state already

@@ -91,7 +91,7 @@ const TEXTS = {
     analysisStart: 'Analizar el entorno',
     analysisChecking: 'Analizando el entorno… Puede tardar hasta dos minutos.',
     analysisCancel: 'Cancelar el análisis',
-    needsStartExplain: 'El entorno está detenido. Para revisarlo hay que arrancarlo: se abre con su propio usuario. Después puede quedarse en marcha, y este programa no lo detiene.',
+    needsStartExplain: (name) => `El entorno ${name} está detenido. Para revisarlo hay que arrancarlo: se abre con su propio usuario. Después puede quedarse en marcha, y este programa no lo detiene.`,
     needsStartAsk: '¿Continuar?',
     analysisStartStopped: 'Arrancarlo y revisar',
     analysisBack: 'Volver',
@@ -110,17 +110,18 @@ const TEXTS = {
       missing: 'Faltan',
       'not-checked': 'No se pudo comprobar',
     },
+    namedSummary: (name, counts) => `${name}: ${counts}`,
     version: (v) => `Versión ${v}`,
     origin: (o) => `Viene de ${o}`.replace('de el ', 'del '),
     copies: (list) => `Otras copias: ${list}`,
     startedNote: 'Se arrancó este entorno para revisarlo; puede quedarse en marcha después, y este programa no lo detiene.',
     rootNote: 'Su usuario predeterminado es root, el administrador de Linux.',
-    shellFailedNote: 'No se pudo usar su terminal de inicio, así que solo se buscaron las carpetas estándar: lo que falta puede que sí esté.',
+    shellFailedNote: 'No se pudo preguntar a su terminal, así que solo se miraron las carpetas habituales. Lo que no apareció ahí figura como «No se pudo comprobar».',
     shellUnknownNote: 'No se pudo leer la respuesta del entorno, así que nada se marcó como que falta.',
     notCheckedNote: '«No se pudo comprobar» no significa que falte: hubo un error o no hubo tiempo.',
     gitNoName: 'A Git le falta tu nombre.',
     gitNoEmail: 'A Git le falta tu correo.',
-    loadedByShell: 'La terminal lo carga al usarlo por primera vez.',
+    loadedByShell: 'Tu terminal lo abre a su manera (una función o un alias); lo que aquí se muestra puede no ser lo que la terminal usa.',
     dotnetNoSdk: '.NET está instalado, pero no la parte para programar (SDK).',
     nvimConfigs: (list) => (list ? `Configuraciones de Neovim encontradas: ${list}. Ninguna está elegida.` : 'No se encontró ninguna configuración de Neovim.'),
     notesLabel: 'Notas',
@@ -216,7 +217,7 @@ const TEXTS = {
     analysisStart: 'Analyse the environment',
     analysisChecking: 'Analysing the environment… It can take up to two minutes.',
     analysisCancel: 'Cancel the analysis',
-    needsStartExplain: 'The environment is stopped. To review it, it has to start: it opens with its own user. It may stay running afterwards, and this program does not stop it.',
+    needsStartExplain: (name) => `The environment ${name} is stopped. To review it, it has to start: it opens with its own user. It may stay running afterwards, and this program does not stop it.`,
     needsStartAsk: 'Continue?',
     analysisStartStopped: 'Start it and review',
     analysisBack: 'Go back',
@@ -235,17 +236,18 @@ const TEXTS = {
       missing: 'Missing',
       'not-checked': 'Could not be checked',
     },
+    namedSummary: (name, counts) => `${name}: ${counts}`,
     version: (v) => `Version ${v}`,
     origin: (o) => `Comes from ${o}`,
     copies: (list) => `Other copies: ${list}`,
     startedNote: 'This environment was started to review it; it may stay running afterwards, and this program does not stop it.',
     rootNote: 'Its default user is root, the administrator of Linux.',
-    shellFailedNote: 'Its login terminal could not be used, so only the standard folders were searched: what is missing may still be there.',
+    shellFailedNote: 'Its terminal could not be asked, so only the usual folders were looked at. What did not appear there is shown as "Could not be checked".',
     shellUnknownNote: 'The environment\'s answer could not be read, so nothing was marked as missing.',
     notCheckedNote: '"Could not be checked" does not mean it is missing: there was an error or no time.',
     gitNoName: 'Git is missing your name.',
     gitNoEmail: 'Git is missing your email.',
-    loadedByShell: 'The terminal loads it on first use.',
+    loadedByShell: 'Your terminal opens it in its own way (a function or an alias); what is shown here may not be what the terminal uses.',
     dotnetNoSdk: '.NET is installed, but not the programming part (the SDK).',
     nvimConfigs: (list) => (list ? `Neovim configurations found: ${list}. None is chosen.` : 'No Neovim configuration was found.'),
     notesLabel: 'Notes',
@@ -331,6 +333,12 @@ let backup = null;
 let refusal = null;
 /** The phase the page last saw, so a stale refusal dies with its step. */
 let phaseSeen = null;
+/** Fresh evidence of both parts: a busy refusal clears only after polls that started after
+ * it report nothing busy (W6). */
+let pollSeq = 0;
+let backupFresh = 0;
+let analysisFresh = 0;
+let busyRefusedAt = 0;
 /** What the backup part shows, so an unchanged state is not drawn again every second. */
 let drawn = '';
 
@@ -605,10 +613,12 @@ async function postBackup(path, body) {
 }
 
 async function pollBackup() {
+  const asked = ++pollSeq;
   try {
     const response = await fetch('/api/backup/state', { cache: 'no-store' });
     if (!response.ok) return;
     const next = await response.json();
+    backupFresh = asked;
     // A refusal belongs to the step it answered: when the phase moves on, a stale "busy" must
     // not hide what the program says now (L40 R4-003).
     if (next.phase !== phaseSeen) {
@@ -679,6 +689,9 @@ let environments = null;
 /** Keys of the last drawn chooser and groups, so an unchanged state is not rebuilt. */
 let envKey = '';
 let compKey = '';
+/** The ticked components, kept across rebuilds; null until the first build applies the
+ * groups' own defaults. An empty set is a real choice ("none") and survives (W2). */
+let compTicks = null;
 /** The code of the last refused analysis request; it stays until the user tries again. */
 let analysisRefusal = null;
 /** The phase the page last saw, so a stale refusal dies with its step. */
@@ -706,13 +719,20 @@ async function postAnalysis(path, body) {
 }
 
 async function pollAnalysis() {
+  const asked = ++pollSeq;
   try {
     const response = await fetch('/api/analysis/state', { cache: 'no-store' });
     if (!response.ok) return;
     const next = await response.json();
+    analysisFresh = asked;
     if (next.phase !== analysisPhaseSeen) {
       analysisRefusal = null;
       analysisPhaseSeen = next.phase;
+      // After unknown-distro or distro-changed the environments may have changed: read them
+      // again, once, and keep the message visible (W7).
+      if (next.phase === 'error' && next.error && (next.error.code === 'unknown-distro' || next.error.code === 'distro-changed')) {
+        fetchEnvironments();
+      }
     }
     analysis = next;
   } catch {
@@ -721,17 +741,35 @@ async function pollAnalysis() {
   renderAnalysis();
 }
 
+/** True while a start request is on its way: a second start in that window is ignored, not
+ * queued (W6). The control the keyboard is on is never disabled. */
+let analysisStarting = false;
+
 /** Sends one analysis action and shows why it was refused, if it was. */
 async function actAnalysis(path, body) {
   analysisRefusal = null;
   try {
     const answer = await postAnalysis(path, body);
-    if (!answer.ok) analysisRefusal = answer.code;
+    if (!answer.ok) {
+      analysisRefusal = answer.code;
+      if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
+      // After unknown-distro or distro-changed the environments may have changed: read them
+      // again, and keep the message visible (W7).
+      if (answer.code === 'unknown-distro' || answer.code === 'distro-changed') fetchEnvironments();
+    }
   } catch {
     // The page could not talk to the program at all; that is its own message.
     analysisRefusal = 'no-connection';
   }
   await pollAnalysis();
+  analysisStarting = false;
+}
+
+/** The busy refusal is only true while this analysis or a backup is really going; anywhere
+ * else it clears by itself, and it never sits next to a running or finished analysis (W6). */
+function busyRefusalStillTrue() {
+  const backupBusy = backup && (backup.phase === 'planning' || backup.phase === 'running');
+  return Boolean((analysis && analysis.phase === 'checking') || backupBusy);
 }
 
 /** The environments the page may offer, read again on every check of the page. The GUIDs travel here, and the page sends only a GUID back
@@ -815,12 +853,17 @@ function buildEnvironments() {
 function buildComponents() {
   const t = TEXTS[lang];
   const groups = (analysis && analysis.groups) || [];
+  if (!groups.length) return;
   const key = `${lang}|${JSON.stringify(groups)}`;
   if (key === compKey && $('compGroups').children.length) return;
   compKey = key;
   const box = $('compGroups');
-  // The ticks and the focus survive the rebuild; without any tick yet, the group defaults.
-  const keptTicks = new Set(Array.from(box.querySelectorAll('input:checked')).map((input) => input.dataset.id));
+  // The ticks and the focus survive the rebuild; the very first build applies the groups'
+  // own defaults, and an empty set stays empty ("none" is a choice too).
+  if (compTicks === null) {
+    compTicks = new Set();
+    for (const group of groups) for (const tool of group.tools) if (group.default) compTicks.add(tool);
+  }
   const focusedId = box.contains(document.activeElement) ? document.activeElement.dataset.id : null;
   box.replaceChildren();
   for (const group of groups) {
@@ -848,7 +891,7 @@ function buildComponents() {
       input.type = 'checkbox';
       input.dataset.id = tool;
       input.dataset.group = group.id;
-      input.checked = keptTicks.size ? keptTicks.has(tool) : Boolean(group.default);
+      input.checked = compTicks.has(tool);
       label.append(input, document.createTextNode(` ${t.tools[tool] || tool}`));
       field.append(label);
     }
@@ -864,7 +907,13 @@ $('compGroups').addEventListener('click', (event) => {
   const checked = button.dataset.action === 'all';
   document.querySelectorAll(`#compGroups input[data-group="${button.dataset.group}"]`).forEach((input) => {
     input.checked = checked;
+    if (checked) compTicks.add(input.dataset.id); else compTicks.delete(input.dataset.id);
   });
+});
+$('compGroups').addEventListener('change', (event) => {
+  const input = event.target.closest('input[data-id]');
+  if (!input) return;
+  if (input.checked) compTicks.add(input.dataset.id); else compTicks.delete(input.dataset.id);
 });
 
 function renderAnalysis() {
@@ -872,15 +921,19 @@ function renderAnalysis() {
   const distros = inventoryDistros();
   // W1: the analysis is offered where there are environments to review, and never on an
   // unreadable or empty state; what is not built yet is text, never a dead button.
-  const visible = Boolean(distros && distros.length);
+  const phase = analysis ? analysis.phase : 'idle';
+  const hasDistros = Boolean(distros && distros.length);
+  // W1 offers the analysis only where there are environments; a running analysis, a result
+  // and an analysis error stay visible even when the inventory has none or cannot be read
+  // (W6, W5, W7), without offering a stale chooser.
+  const visible = Boolean(hasDistros || phase === 'checking' || phase === 'done' || phase === 'error');
   $('analysis').hidden = !visible;
   if (!visible) return;
   const focused = $('analysis').contains(document.activeElement) ? document.activeElement : null;
   $('analysisNotYet').textContent = `${t.createNotYet} ${t.installNotYet}`;
   $('analysisNotYet').hidden = false;
   say($('analysisPromise'), `${t.promiseNoChange} ${t.promiseOwnUser} ${t.promiseTime}`);
-  const phase = analysis ? analysis.phase : 'idle';
-  const choosing = phase === 'idle' || phase === 'error';
+  const choosing = (phase === 'idle' || phase === 'error') && hasDistros;
   $('analysisChoose').hidden = !choosing;
   $('analysisChecking').hidden = phase !== 'checking';
   const result = analysis ? analysis.result : null;
@@ -892,7 +945,11 @@ function renderAnalysis() {
     buildComponents();
   }
   if (phase === 'done' && !needsStart) renderAnalysisResult(t, result);
-  if (needsStart) say($('needsStartText'), `${t.needsStartExplain} ${t.needsStartAsk}`);
+  if (needsStart) say($('needsStartText'), `${t.needsStartExplain(result.name)} ${t.needsStartAsk}`);
+  // A busy refusal stays until fresh polls of both parts, started after the refusal, report
+  // that nothing is busy any more; unrelated refusals are never cleared here (W6).
+  if (analysisRefusal === 'busy' && !busyRefusalStillTrue() &&
+      backupFresh > busyRefusedAt && analysisFresh > busyRefusedAt) analysisRefusal = null;
   const code = analysisRefusal || (phase === 'error' && analysis.error && analysis.error.code);
   say($('analysisError'), code ? analysisWords(code) || code : '');
   // The control in use may have just disappeared: the keyboard stays inside the section.
@@ -918,7 +975,7 @@ function renderAnalysisResult(t, result) {
   const counts = {};
   for (const tool of result.tools) counts[tool.state] = (counts[tool.state] || 0) + 1;
   const order = ['ready', 'old', 'not-found-by-terminal', 'missing', 'not-checked'];
-  say($('analysisSummary'), order.filter((state) => counts[state]).map((state) => `${t.summaryLabels[state]}: ${counts[state]}`).join(' · '));
+  say($('analysisSummary'), t.namedSummary(result.name, order.filter((state) => counts[state]).map((state) => `${t.summaryLabels[state]}: ${counts[state]}`).join(' · ')));
   const notes = $('analysisNotes');
   notes.replaceChildren();
   const addNote = (text) => {
@@ -967,7 +1024,9 @@ function renderAnalysisResult(t, result) {
 
 $('analysisStart').addEventListener('click', async () => {
   // The page sends only the GUID, known ids and, when the program asks for it, the consent of
-  // this one request (W4, W7).
+  // this one request (W4, W7). A second start while one is in flight is ignored (W6).
+  if (analysisStarting || (analysis && analysis.phase === 'checking')) return;
+  analysisStarting = true;
   const chosen = document.querySelector('input[name="analysisEnv"]:checked');
   const ids = Array.from(document.querySelectorAll('#compGroups input:checked')).map((input) => input.dataset.id);
   lastAnalysisChoice = chosen ? { guid: chosen.value, ids } : null;
@@ -975,6 +1034,8 @@ $('analysisStart').addEventListener('click', async () => {
   if (analysis && analysis.phase === 'checking') $('analysisStatus').focus();
 });
 $('analysisStartStopped').addEventListener('click', async () => {
+  if (analysisStarting || (analysis && analysis.phase === 'checking')) return;
+  analysisStarting = true;
   const result = analysis && analysis.result;
   if (!result) return;
   // The consent travels with this one request, for this one environment (W4). The ids are

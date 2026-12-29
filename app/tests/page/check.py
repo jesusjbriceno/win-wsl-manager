@@ -64,7 +64,7 @@ DEFAULTS = {
     "startedLang": None,
     # Test switches: one refusal for the next changing request, this many dropped
     # connections, this many poisoned state answers, and a drive-list redraw every poll.
-    "refuseNext": None, "failPosts": 0, "poison": 0, "freeDrift": False,
+    "refuseNext": None, "failPosts": 0, "failBackupGets": 0, "poison": 0, "freeDrift": False,
     # The analysis part (W1-W8): its phase, the result or error shown, the environments the
     # page may offer, and one refusal for the next analysis request.
     "analysisPhase": "idle", "analysisResult": None, "analysisError": None,
@@ -164,7 +164,7 @@ def apply_control(**kw):
     if kw.get("reset"):
         reset()
     for key in ("phase", "preview", "progress", "result", "error", "blocked", "drives",
-                "drivesKnown", "closeRequested", "refuseNext", "failPosts", "poison",
+                "drivesKnown", "closeRequested", "refuseNext", "failPosts", "failBackupGets", "poison",
                 "freeDrift", "elapsed", "planDistros", "planId", "analysisPhase",
                 "analysisResult", "analysisError", "envs", "envUnreadable",
                 "analysisRefuseNext", "noDistros", "wslAbsent", "wslUnknown", "distroState"):
@@ -217,6 +217,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/inventory":
             return self.reply(200, "application/json; charset=utf-8", json.dumps(inventory()).encode())
         if path == "/api/backup/state":
+            if S["failBackupGets"]:
+                S["failBackupGets"] -= 1
+                return self.reply(500, "application/json; charset=utf-8", b"{}")
             return self.reply(200, "application/json; charset=utf-8", state_json())
         if path == "/api/analysis/state":
             return self.reply(200, "application/json; charset=utf-8", analysis_state_json())
@@ -251,6 +254,16 @@ class Handler(BaseHTTPRequestHandler):
             if S["analysisRefuseNext"]:
                 code, S["analysisRefuseNext"] = S["analysisRefuseNext"], None
                 return refused(code)
+            # The program refuses these before any thread starts (E1); the fake says the same.
+            asked = json.loads(body or "{}")
+            if not (asked.get("guid") or "").strip():
+                return refused("unknown-distro")
+            known = [tool for group in GROUPS for tool in group["tools"]]
+            ids = asked.get("ids") or []
+            if not ids:
+                return refused("nothing-chosen")
+            if any(one not in known for one in ids):
+                return refused("unknown-id")
             # The page may send only the GUID, known ids and the consent (W7): whatever else
             # travels is recorded, and the checks read it.
             S["analysisStarts"].append(json.loads(body or "{}"))
@@ -497,6 +510,13 @@ def settle(browser):
 
 def body(browser):
     return browser.evaluate("document.body.innerText")
+
+
+def wait_analysis_idle(browser):
+    """The page's own view of the analysis must be idle before a start can be clicked: a poll
+    may still carry the previous check's state."""
+    check(browser.wait("typeof analysis !== 'undefined' && analysis && analysis.phase === 'idle'"),
+          "the page still saw the previous analysis")
 
 
 def set_language(browser, lang):
@@ -887,7 +907,7 @@ def c_analysis_promise_start_cancel_and_busy(browser, lang):
           "cancelling did not go back to the chooser")
     check(browser.evaluate("document.getElementById('analysisError').textContent === ''"), "a cancel showed an error")
     # One analysis at a time, and never together with a backup: the refusal has words (W6).
-    control(browser, analysisRefuseNext="busy")
+    control(browser, analysisRefuseNext="busy", phase="planning")
     settle(browser)
     clicked(browser, "#analysisStart")
     check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'busy')!r}"),
@@ -902,6 +922,7 @@ def c_analysis_needs_start_consent(browser, lang):
     clicked(browser, "#again")
     check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
           "the chooser never filled")
+    wait_analysis_idle(browser)
     # The user ticks one component beyond the defaults before starting.
     browser.evaluate("document.querySelector('#compGroups input[data-id=neovim]').click()")
     try:
@@ -913,7 +934,7 @@ def c_analysis_needs_start_consent(browser, lang):
         control(browser, analysisPhase="done", analysisResult=needs_start_result(chosen))
         check(browser.wait("!document.getElementById('needsStart').hidden"), "the needs-start explanation never showed")
         text = browser.evaluate("document.getElementById('needsStartText').textContent")
-        check(TEXTS(browser, "needsStartExplain") in text and TEXTS(browser, "needsStartAsk") in text, f"the explanation was incomplete: {text}")
+        check(tc(browser, "needsStartExplain('Example-1')") in text and TEXTS(browser, "needsStartAsk") in text, f"the explanation was incomplete: {text}")
         check(browser.evaluate("document.getElementById('analysisResult').hidden"), "an empty needs-start result was drawn")
         # A language change must not lose or swap what the user chose.
         clicked(browser, f'[data-lang="{"en" if lang == "es" else "es"}"]')
@@ -987,9 +1008,18 @@ def c_analysis_result_words_signs_and_summary(browser, lang):
     for tool in analysis_result()["tools"]:
         counts[tool["state"]] = counts.get(tool["state"], 0) + 1
     order = ["ready", "old", "not-found-by-terminal", "missing", "not-checked"]
-    expected = " \u00b7 ".join(f"{TEXTS(browser, 'summaryLabels')[state]}: {counts[state]}" for state in order if state in counts)
+    expected = f"Example-1: " + " \u00b7 ".join(f"{TEXTS(browser, 'summaryLabels')[state]}: {counts[state]}" for state in order if state in counts)
     summary = browser.evaluate("document.getElementById('analysisSummary').textContent")
     check(summary == expected, f"the summary is wrong: {summary!r} != {expected!r}")
+    check("Example-1" in summary, f"the result did not name the environment: {summary}")
+    # The name stays after a language change, and it comes from the program's result, so it
+    # also survives a reload.
+    clicked(browser, f'[data-lang="{"en" if lang == "es" else "es"}"]')
+    check(browser.wait("document.getElementById('analysisSummary').textContent.indexOf('Example-1') !== -1"),
+          "the name was lost by the language change")
+    set_language(browser, lang)
+    check(browser.wait("document.getElementById('analysisSummary').textContent.indexOf('Example-1') !== -1"),
+          "the name was lost by going back to the first language")
 
 
 def c_analysis_codes_and_notes_have_words(browser, lang):
@@ -1020,6 +1050,7 @@ def c_analysis_start_sends_only_what_is_allowed(browser, lang):
     clicked(browser, "#again")
     check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
           "the environment chooser never filled")
+    wait_analysis_idle(browser)
     clicked(browser, "#analysisStart")
     check(browser.wait("document.getElementById('analysisChecking').hidden === false"), "the analysis did not start")
     starts = control_state(browser)["analysisStarts"]
@@ -1126,8 +1157,8 @@ def c_analysis_busy_words_are_true_in_both_directions(browser, lang):
     else:
         low = busy.lower()
         check("backup" in low and "analysis" in low, f"the busy words are not true for both parts: {busy}")
-    # Backup direction: the analysis is refused while a backup is on.
-    control(browser, reset=True, analysisRefuseNext="busy")
+    # Backup direction: the analysis is refused while a backup is preparing.
+    control(browser, reset=True, analysisRefuseNext="busy", phase="planning")
     settle(browser)
     clicked(browser, "#analysisStart")
     check(browser.wait(f"document.getElementById('analysisError').textContent === {busy!r}"),
@@ -1138,6 +1169,148 @@ def c_analysis_busy_words_are_true_in_both_directions(browser, lang):
     clicked(browser, "#backupOpen")
     check(browser.wait(f"document.getElementById('backupError').textContent === {busy!r}"),
           "the busy refusal did not show for the backup")
+
+
+def c_analysis_none_stays_none_across_language(browser, lang):
+    """Q1/W2: "none" is a real choice: it survives a language change, and starting without
+    any component is refused with its words."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    for group in ["basic", "terminal", "development", "editor"]:
+        browser.evaluate(f"document.querySelector('#compGroups button[data-action=none][data-group={group}]').click()")
+    check(browser.evaluate("Array.from(document.querySelectorAll('#compGroups input:checked')).length") == 0,
+          "none did not clear its groups")
+    clicked(browser, f'[data-lang="{"en" if lang == "es" else "es"}"]')
+    check(browser.wait("Array.from(document.querySelectorAll('#compGroups input:checked')).length === 0"),
+          "the ticks came back after the language change")
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'nothing-chosen')!r}"),
+          "starting with nothing ticked was not refused with its words")
+    # Leave the defaults for the checks that follow.
+    browser.evaluate("document.querySelector('#compGroups button[data-action=all][data-group=basic]').click()")
+    set_language(browser, lang)
+
+
+def c_analysis_busy_refusal_is_true_and_starts_are_ignored(browser, lang):
+    """Q5/W6: a busy refusal is true while the backup is preparing and clears when that ends,
+    never sits next to a running analysis, and a second start while one is in flight is
+    ignored, not queued."""
+    control(browser, reset=True, analysisRefuseNext="busy", phase="planning")
+    settle(browser)
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'busy')!r}"),
+          "the true busy refusal did not show")
+    # The other work ends: the refusal is no longer true and clears by itself.
+    control(browser, phase="idle")
+    check(browser.wait("document.getElementById('analysisError').textContent === ''"),
+          "the busy refusal stayed after the other work ended")
+    # A second start while one is in flight is ignored, not sent.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    browser.evaluate("document.getElementById('analysisStart').click(); document.getElementById('analysisStart').click()")
+    time.sleep(1.6)
+    check(len(control_state(browser)["analysisStarts"]) == 1, "a second start was sent while one was in flight")
+    check(browser.evaluate("!document.getElementById('analysisChecking').hidden && document.getElementById('analysisError').textContent === ''"),
+          "a refusal sits next to the running analysis")
+    # R4-001: a true backend busy refusal shows even when the cached backup phase is idle;
+    # stale polls do not clear it, fresh evidence that it is no longer busy does, and an
+    # unrelated refusal is not cleared.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    control(browser, analysisRefuseNext="busy", phase="planning", failBackupGets=99)
+    check(browser.evaluate("backup && backup.phase === 'idle'"), "the cached backup phase was not idle")
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'busy')!r}"),
+          "the busy refusal cleared on the same render while the cached backup phase was idle")
+    time.sleep(1.4)
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "busy"),
+          "a stale poll cleared the busy refusal")
+    control(browser, failBackupGets=0)
+    time.sleep(1.4)
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "busy"),
+          "a fresh busy poll cleared the refusal")
+    control(browser, phase="idle")
+    check(browser.wait("document.getElementById('analysisError').textContent === ''"),
+          "the busy refusal did not clear on fresh evidence that it is no longer busy")
+    control(browser, analysisRefuseNext="nothing-chosen")
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'nothing-chosen')!r}"),
+          "the unrelated refusal did not show")
+    time.sleep(1.4)
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "nothing-chosen"),
+          "fresh polling cleared an unrelated refusal")
+    check(browser.evaluate("!document.getElementById('analysisStart').disabled && document.activeElement && document.activeElement.id === 'analysisStart'"),
+          "the keyboard was lost after the refusal")
+
+
+def c_analysis_environments_are_reread_after_environment_errors(browser, lang):
+    """Q6/W7: after unknown-distro or distro-changed the page reads the environments again,
+    and the message stays visible."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    # The next start is refused as unknown-distro; the list the page would re-read is new.
+    wait_analysis_idle(browser)
+    control(browser, analysisRefuseNext="unknown-distro",
+            envs=[{"guid": "guid-example-9", "name": "Example-9", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'unknown-distro')!r}"),
+          "the unknown-distro refusal did not show")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-9') !== -1"),
+          "the environments were not read again after unknown-distro")
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "unknown-distro"),
+          "the message did not stay while the list was read again")
+    # The same for distro-changed.
+    control(browser, analysisRefuseNext="distro-changed",
+            envs=[{"guid": "guid-example-8", "name": "Example-8", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'distro-changed')!r}"),
+          "the distro-changed refusal did not show")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-8') !== -1"),
+          "the environments were not read again after distro-changed")
+
+
+def c_analysis_progress_and_result_without_inventory(browser, lang):
+    """Q8/W1: while an analysis runs or a result is shown, they stay visible even when the
+    inventory has no environments or cannot be read; the offer returns only with environments."""
+    control(browser, reset=True, noDistros=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered without environments")
+    control(browser, analysisPhase="checking")
+    check(browser.wait("!document.getElementById('analysisChecking').hidden && !document.getElementById('analysisCancel').hidden"),
+          "the running analysis hid without an inventory")
+    control(browser, analysisPhase="done", analysisResult=analysis_result())
+    check(browser.wait("!document.getElementById('analysisResult').hidden"), "the result hid without an inventory")
+    control(browser, analysisPhase="idle")
+    check(browser.wait("document.getElementById('analysis').hidden"), "an empty chooser showed without environments")
+    # R2-001: an analysis error stays visible when the inventory becomes empty or unreadable,
+    # without offering a stale chooser.
+    control(browser, reset=True, analysisPhase="error", analysisError={"code": "unknown-distro"})
+    clicked(browser, "#again")
+    check(browser.wait(f"!document.getElementById('analysis').hidden && document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'unknown-distro')!r}"),
+          "the analysis error did not show with environments")
+    for flags in ({"noDistros": True}, {"wslUnknown": True}):
+        control(browser, reset=True, analysisPhase="error",
+                analysisError={"code": "unknown-distro"}, **flags)
+        clicked(browser, "#again")
+        check(browser.wait(f"!document.getElementById('analysis').hidden && document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'unknown-distro')!r}"),
+              f"the analysis error hid without an inventory: {flags}")
+        check(browser.evaluate("document.getElementById('analysisChoose').getClientRects().length === 0"),
+              f"a stale chooser was offered without an inventory: {flags}")
+    # Back to the default state for the checks that follow.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("!document.getElementById('analysis').hidden"), "the page did not go back to the environments")
 
 
 CHECKS = [
@@ -1164,6 +1337,10 @@ CHECKS = [
     (c_analysis_environments_are_reread_and_the_choice_is_kept, "analysis environments reread and choice kept"),
     (c_analysis_ticks_and_choice_survive_language_and_back, "analysis ticks survive language and back"),
     (c_analysis_busy_words_are_true_in_both_directions, "analysis busy words true in both directions"),
+    (c_analysis_none_stays_none_across_language, "analysis none stays none across language"),
+    (c_analysis_busy_refusal_is_true_and_starts_are_ignored, "analysis busy refusal true and starts ignored"),
+    (c_analysis_environments_are_reread_after_environment_errors, "analysis environments reread after errors"),
+    (c_analysis_progress_and_result_without_inventory, "analysis progress and result without inventory"),
     (c_analysis_result_words_signs_and_summary, "analysis result words, signs and summary"),
     (c_analysis_codes_and_notes_have_words, "analysis codes and notes have words"),
     (c_analysis_start_sends_only_what_is_allowed, "analysis sends only GUID, ids and consent"),

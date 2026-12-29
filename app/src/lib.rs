@@ -38,10 +38,13 @@ impl Busy {
         true
     }
 
-    /// Releases the busy place. Called by the thread that leaves the planning, the run or the
-    /// analysis, whatever the end.
-    pub fn release(&self) {
-        *self.lock() = None;
+    /// Releases the busy place, but only when `owner` holds it: a stray release from another
+    /// part must never free someone else's place (W6).
+    pub fn release(&self, owner: &'static str) {
+        let mut slot = self.lock();
+        if *slot == Some(owner) {
+            *slot = None;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<&'static str>> {

@@ -371,9 +371,9 @@ pub fn open() -> Result<(), String> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // Signing out or shutting Windows down is not refused, only closing the window.
                 // During a run the window refuses to close and the page says to cancel first (V5).
-                // An analysis never blocks closing: it simply stops with the program, and the
-                // read-only script inside the environment ends by its own time budget (the
-                // engine's script stops asking before its limit) and writes nothing.
+                // An analysis never blocks closing: the page's program ends with the window,
+                // and whether the Linux side stops at once is not proven; the script the
+                // program runs writes nothing itself, but the user's start-up files may.
                 if app_for_close.request_close() {
                     remove_tray(&handle_for_loop, &tray_for_loop, true);
                     *flow = ControlFlow::Exit;

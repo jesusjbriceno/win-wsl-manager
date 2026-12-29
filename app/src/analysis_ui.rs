@@ -173,7 +173,7 @@ impl App {
             // Whatever the end of the analysis, the busy place is free again (W6).
             if state.busy_claimed {
                 state.busy_claimed = false;
-                busy.release();
+                busy.release(BUSY_OWNER);
             }
         });
         ok_json()

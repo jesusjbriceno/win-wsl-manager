@@ -750,6 +750,20 @@ fn the_state_answer_carries_no_paths_and_no_wsl_words() {
     }
 }
 
+// --- W6: the shared busy place frees only for its owner -------------------------------------
+
+#[test]
+fn the_busy_place_frees_only_for_its_owner() {
+    let busy = Busy::shared();
+    assert!(busy.claim("analysis"), "a free place claims");
+    assert!(!busy.claim("backup"), "a held place refuses another owner");
+    // A release from someone else changes nothing (Q9).
+    busy.release("backup");
+    assert!(!busy.claim("backup"), "the place is still held");
+    busy.release("analysis");
+    assert!(busy.claim("backup"), "the owner's release frees it");
+}
+
 // --- W4: the stopped answer carries the components the user chose (engine), so the page can
 // resend them with the consent of one request (W4) ------------------------------------------
 
