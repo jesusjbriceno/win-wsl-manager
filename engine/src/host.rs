@@ -86,6 +86,15 @@ pub trait Host: SystemProbe {
     fn run_stdin(&self, args: &[String], stdin: &[u8], timeout: Duration)
         -> std::result::Result<CommandOutput, String>;
 
+    /// Runs `wsl.exe` in a visible console window of its own and waits for its exit code
+    /// (J4): the console has its own input and output, nothing is captured, and sudo asks
+    /// its password there. There is no timeout. The default refuses, so no backend can run
+    /// an install by accident, and every existing implementor keeps its behaviour.
+    fn run_console(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
+        let _ = args;
+        Err("this backend has no visible console".to_string())
+    }
+
     /// Size in bytes of the distro's virtual disk, an estimate of its export's size — never an
     /// upper bound, since a tar can expand sparse files. Unknown is an error, never zero (B3).
     fn disk_size(&self, guid: &str) -> std::result::Result<u64, String> {
@@ -253,6 +262,36 @@ impl Host for RealHost {
         timeout: Duration,
     ) -> std::result::Result<CommandOutput, String> {
         run_captured(&self.wsl, args, Some(stdin), Some(timeout), self.dir.as_deref(), MAX_COMMAND_BYTES, None)
+    }
+
+    /// The visible console (J4): `wsl.exe` in a new console window (CREATE_NEW_CONSOLE,
+    /// value 0x10 compared with the mingw `winbase.h` of the toolchain), with the console's
+    /// own input and output — nothing is captured, no timeout (D1). Only Windows. NOT
+    /// PROVEN on Windows: that a program without a console of its own gives the new
+    /// window working input and output — that needs the real Windows trial.
+    #[cfg(windows)]
+    fn run_console(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
+        use std::os::windows::process::CommandExt;
+        /// `winbase.h`: `#define CREATE_NEW_CONSOLE 0x10`.
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let status = self
+            .command(&self.wsl, args)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .status()
+            .map_err(|err| format!("spawn {}: {err}", self.wsl.display()))?;
+        Ok(CommandOutput {
+            exit_code: status.code(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            truncated: false,
+        })
+    }
+
+    /// Outside Windows nothing can run by accident (J4).
+    #[cfg(not(windows))]
+    fn run_console(&self, _args: &[String]) -> std::result::Result<CommandOutput, String> {
+        Err("the visible console needs Windows".to_string())
     }
 
     /// The virtual disk behind the GUID, read from its `Lxss` key's `BasePath` (B3). The value
