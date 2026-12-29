@@ -89,28 +89,11 @@ macro_rules! wwm_source_classifier {
 wwm_offdesc=
 wwm_offlist=0
 wwm_index_ok=0
-wwm_incomplete=0
-
-## One package index without its file, official or of unknown origin (a list that was never
-## downloaded has no Origin), means that not finding a package proves nothing.
-wwm_check_target() {
-  case $key in */Packages) ;; *) return 0 ;; esac
-  case $origin in ''|Ubuntu|Debian) ;; *) return 0 ;; esac
-  set +f
-  for g in "$lists_dir/${pending##*/}"*; do
-    if [ -z "$pending" ] || [ ! -e "$g" ]; then wwm_incomplete=1; fi
-    break
-  done
-  set -f
-}
 
 wwm_load_index() {
   wwm_offdesc=
   wwm_offlist=0
   wwm_index_ok=0
-  wwm_incomplete=0
-  key=
-  origin=
   lists_dir=/var/lib/apt/lists
   its=$(LC_ALL=C apt-get indextargets 2>/dev/null)
   [ $? -eq 0 ] || return 0
@@ -124,7 +107,7 @@ wwm_load_index() {
   set -f
   for line in $its; do
     case $line in
-      'MetaKey: '*) wwm_check_target; key=${line#MetaKey: }; pending=; desc=; origin= ;;
+      'MetaKey: '*) pending=; desc= ;;
       'Filename: '*) pending=${line#Filename: } ;;
       'Description: '*) desc=${line#Description: } ;;
       'Origin: '*)
@@ -146,7 +129,6 @@ wwm_load_index() {
         fi ;;
     esac
   done
-  wwm_check_target
   set +f
   IFS=$oldifs
 }
@@ -290,6 +272,38 @@ if have sudo; then out sudo 1; else out sudo 0; fi
 if have apt-get; then wwm_load_index; fi
 if [ "$wwm_offlist" = 1 ]; then out offlist 1; else out offlist 0; fi
 
+## Were ALL the configured package lists downloaded? Otherwise not finding a package proves
+## nothing. apt only names a list that is not on disk with --no-release-info, and a normal
+## system lacks some: the signed index (InRelease) says which ones exist and are not empty.
+lists_complete() (
+  targets=$(apt-get indextargets --no-release-info --format '$(METAKEY)|$(FILENAME)' 'Created-By: Packages' 2>/dev/null) || return 1
+  [ -n "$targets" ] || return 1
+  nl='
+'
+  IFS=$nl
+  set -f
+  for target in $targets; do
+    key=${target%%|*}
+    file=${target#*|}
+    file=$lists_dir/${file##*/}
+    set +f
+    for found in "$file"*; do break; done
+    set -f
+    [ -e "$found" ] && continue
+    flat=$(printf '%s\n' "$key" | sed 's,/,_,g')
+    index=${file%"$flat"}
+    if [ -f "${index}InRelease" ]; then index=${index}InRelease; else index=${index}Release; fi
+    [ -r "$index" ] || return 1
+    sizes=$(sed -n "s,^ [0-9a-f][0-9a-f]*  *\([0-9][0-9]*\) $key\$,\1,p" "$index") || return 1
+    for size in $sizes; do
+      [ "$size" = 0 ] || return 1
+    done
+  done
+  return 0
+)
+incomplete=1
+if [ "$wwm_offlist" = 1 ] && lists_complete; then incomplete=0; fi
+
 ## One package's answer from what apt itself would install: the package's own `Inst` line
 ## of a simulation carries exactly the version apt would use (K2). `offer` with the version
 ## when the version's source lines are official (M1, via wwm_classify_sources),
@@ -345,7 +359,7 @@ ask() (
       if [ "$wwm_offlist" = 1 ]; then
         ## A package apt knows but will not choose (a pin) is not absent, nor is a failure.
         pol=$(apt-cache policy -- "$1" 2>/dev/null) || pol=failed
-        if [ -n "$pol" ] || [ "$wwm_incomplete" = 1 ]; then printf 'unknown\t%s\n' "$1"; else printf 'absent\t%s\n' "$1"; fi
+        if [ -n "$pol" ] || [ "$incomplete" = 1 ]; then printf 'unknown\t%s\n' "$1"; else printf 'absent\t%s\n' "$1"; fi
       else
         printf 'unknown\t%s\n' "$1"
       fi ;;
@@ -429,7 +443,7 @@ if [ "$wwm_offlist" = 1 ] && have apt-cache && have dpkg; then
           offers=1
         elif [ -n "$third" ] && [ -z "$unsure" ]; then
           out third dotnet
-        elif [ -n "$cands" ] || [ "$wwm_incomplete" = 1 ]; then
+        elif [ -n "$cands" ] || [ "$incomplete" = 1 ]; then
           out unknown dotnet
         else
           out absent dotnet

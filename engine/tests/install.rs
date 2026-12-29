@@ -141,6 +141,23 @@ impl Fake {
             "",
         )
         .unwrap();
+        // The signed index names the lists that exist and their size, as the real one does:
+        // `universe` has content, `restricted` is empty, and there is no `binary-all`.
+        fs::write(
+            lists.join("archive.ubuntu.com_ubuntu_dists_resolute_InRelease"),
+            "Origin: Ubuntu\nSHA256:\n aa  1234 main/binary-amd64/Packages\n aa   100 main/binary-amd64/Packages.gz\n bb  5678 universe/binary-amd64/Packages\n cc     0 restricted/binary-amd64/Packages\n",
+        )
+        .unwrap();
+    }
+
+    /// The lists apt is configured to download, `component/architecture` of one suite. apt
+    /// only names a list that is not on disk when asked with `--no-release-info`.
+    fn set_configured(&self, lists: &[(&str, &str)]) {
+        let text: String = lists
+            .iter()
+            .map(|(suite, list)| format!("{list}/Packages|/var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_{suite}_{}_Packages\n", list.replace('/', "_")))
+            .collect();
+        fs::write(self.bin().join("configured.txt"), text).unwrap();
     }
 
     fn guid(&self) -> &str {
@@ -494,6 +511,11 @@ cmd=$1; shift
 here=${0%/*}
 case $cmd in
   indextargets)
+    if [ "$1" = --no-release-info ]; then
+      if [ -f "$here/configured.txt" ]; then cat "$here/configured.txt"; exit ${WWMCONFIGURED_RC:-0}; fi
+      printf '%s\n' 'main/binary-amd64/Packages|/var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_resolute_main_binary-amd64_Packages'
+      exit 0
+    fi
     if [ -f "$here/targets.txt" ]; then cat "$here/targets.txt"; fi
     printf 'MetaKey: main/binary-amd64/Packages\nShortDesc: Packages\n'
     printf 'Description: http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n'
@@ -889,7 +911,7 @@ fn one_joint_simulation_answers_for_the_whole_list() {
     let result = run_preview(&fake, &["git", "fd"]).unwrap();
     assert!(result.tools.iter().all(|tool| tool.state == OfferState::Offered));
     let calls = fs::read_to_string(fake.bin().join("calls")).unwrap();
-    assert_eq!(calls, "indextargets\n-s install -- git fd-find\n-s install -- git fd-find\n");
+    assert_eq!(calls, "indextargets\nindextargets --no-release-info --format $(METAKEY)|$(FILENAME) Created-By: Packages\n-s install -- git fd-find\n-s install -- git fd-find\n");
 }
 
 /// M2: a package apt cannot choose (`Candidate: (none)`, e.g. negatively pinned) is
@@ -939,21 +961,40 @@ fn a_package_absent_from_a_read_official_archive_is_not_offered() {
     assert_eq!(tool.package.as_deref(), Some("fastfetch"));
 }
 
-/// R4-001: one official list of several is missing, so not finding a package proves nothing.
-/// A list that was never downloaded has no `Origin:` line at all. A vendor's missing list
-/// does not matter (the stand-in always has two).
+/// R4-001: a configured list with content that is not on disk, a suite that was never
+/// downloaded, or no answer about it: not finding a package proves nothing.
 #[test]
-fn an_incomplete_official_archive_never_proves_absence() {
-    for origin in ["Origin: Ubuntu\n", ""] {
+fn an_incomplete_archive_never_proves_absence() {
+    let main = ("resolute", "main/binary-amd64");
+    for configured in [
+        vec![main, ("resolute", "universe/binary-amd64")],
+        vec![("nuevo", "main/binary-amd64"), main],
+        vec![],
+    ] {
         let (_temp, fake) = Fake::new();
-        fs::write(fake.bin().join("targets.txt"), format!("MetaKey: universe/binary-amd64/Packages\nShortDesc: Packages\nDescription: http://archive.ubuntu.com/ubuntu resolute/universe amd64 Packages\nFilename: /var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_resolute_universe_binary-amd64_Packages\n{origin}\n")).unwrap();
+        fake.set_configured(&configured);
         fake.set_pkgnames("", 0);
         let result = run_preview(&fake, &["fastfetch", "dotnet", "git"]).unwrap();
         let state = |id: &str| result.tools.iter().find(|tool| tool.id == id).unwrap().state;
-        assert_eq!(state("fastfetch"), OfferState::Unknown);
-        assert_eq!(state("dotnet"), OfferState::Unknown);
+        assert_eq!(state("fastfetch"), OfferState::Unknown, "{configured:?}");
+        assert_eq!(state("dotnet"), OfferState::Unknown, "{configured:?}");
         assert_eq!(state("git"), OfferState::Offered, "what was read still counts");
     }
+}
+
+/// A normal system also lacks some files: empty lists, and architectures the archive does
+/// not publish. The archive is complete all the same.
+#[test]
+fn empty_and_unpublished_lists_do_not_make_the_archive_incomplete() {
+    let (_temp, fake) = Fake::new();
+    fake.set_configured(&[
+        ("resolute", "main/binary-amd64"),
+        ("resolute", "main/binary-all"),
+        ("resolute", "restricted/binary-amd64"),
+    ]);
+    fake.set_pkgnames("", 0);
+    let result = run_preview(&fake, &["fastfetch", "dotnet"]).unwrap();
+    assert!(result.tools.iter().all(|tool| tool.reason == Some("not-in-archive")), "{:?}", result.tools);
 }
 
 /// R3-002: a removed package that left its configuration, or a half-installed one, is not
