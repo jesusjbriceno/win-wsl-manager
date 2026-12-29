@@ -982,6 +982,48 @@ fn an_incomplete_archive_never_proves_absence() {
     }
 }
 
+/// The index itself must answer: only a compressed size, no index, or an unreadable answer
+/// from apt leave the archive incomplete. A `Release` file serves as well as `InRelease`.
+#[test]
+fn the_signed_index_must_prove_that_a_missing_list_is_empty() {
+    let with_index = |name: Option<&str>, text: &str| {
+        let (_temp, fake) = Fake::new();
+        let lists = fake.0.base.join("lists");
+        fs::remove_file(lists.join("archive.ubuntu.com_ubuntu_dists_resolute_InRelease")).unwrap();
+        if let Some(name) = name {
+            fs::write(lists.join(format!("archive.ubuntu.com_ubuntu_dists_resolute_{name}")), text).unwrap();
+        }
+        fake.set_configured(&[("resolute", "main/binary-amd64"), ("resolute", "extra/binary-amd64")]);
+        run_preview(&fake, &["fastfetch"]).unwrap().tools[0].state
+    };
+    assert_eq!(with_index(None, ""), OfferState::Unknown);
+    assert_eq!(with_index(Some("InRelease"), " aa  20 extra/binary-amd64/Packages.gz\n"), OfferState::Unknown);
+    assert_eq!(with_index(Some("Release"), " aa  7 extra/binary-amd64/Packages\n"), OfferState::Unknown);
+    assert_eq!(with_index(Some("Release"), " aa  0 extra/binary-amd64/Packages\n aa  20 extra/binary-amd64/Packages.gz\n"), OfferState::NotOffered);
+
+    let (_temp, fake) = Fake::new();
+    let path = fake.bin().join("apt-get");
+    let body = fs::read_to_string(&path).unwrap();
+    fs::write(&path, body.replacen("if [ \"$1\" = --no-release-info ]; then\n", "if [ \"$1\" = --no-release-info ]; then exit 100; fi\nif false; then\n", 1)).unwrap();
+    assert_eq!(run_preview(&fake, &["fastfetch"]).unwrap().tools[0].state, OfferState::Unknown);
+}
+
+/// Debian 12 and 13 publish `binary-all` with content but declare that apt must not use it
+/// (text copied from their real `InRelease`), so it is never on disk in a complete system.
+#[test]
+fn a_debian_archive_is_complete_without_its_binary_all_list() {
+    for (declared, state) in [("No-Support-for-Architecture-all: Packages\n", OfferState::NotOffered), ("", OfferState::Unknown)] {
+        let (_temp, fake) = Fake::new();
+        fs::write(
+            fake.0.base.join("lists/archive.ubuntu.com_ubuntu_dists_resolute_InRelease"),
+            format!("Origin: Debian\n{declared}SHA256:\n aa 24089534 main/binary-all/Packages\n aa  6104453 main/binary-all/Packages.gz\n aa 56634892 main/binary-amd64/Packages\n"),
+        )
+        .unwrap();
+        fake.set_configured(&[("resolute", "main/binary-amd64"), ("resolute", "main/binary-all")]);
+        assert_eq!(run_preview(&fake, &["fastfetch"]).unwrap().tools[0].state, state);
+    }
+}
+
 /// A normal system also lacks some files: empty lists, and architectures the archive does
 /// not publish. The archive is complete all the same.
 #[test]

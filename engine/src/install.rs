@@ -294,7 +294,18 @@ lists_complete() (
     index=${file%"$flat"}
     if [ -f "${index}InRelease" ]; then index=${index}InRelease; else index=${index}Release; fi
     [ -r "$index" ] || return 1
+    ## Debian publishes binary-all lists and declares that apt must not download them.
+    case $key in
+      binary-all/Packages|*/binary-all/Packages)
+        declared=$(sed -n 's/^No-Support-for-Architecture-all: *//p' "$index") || return 1
+        case " $declared " in *' Packages '*) continue ;; esac ;;
+    esac
     sizes=$(sed -n "s,^ [0-9a-f][0-9a-f]*  *\([0-9][0-9]*\) $key\$,\1,p" "$index") || return 1
+    if [ -z "$sizes" ]; then
+      ## Listed only compressed: it exists, and that size does not say whether it is empty.
+      other=$(sed -n "\\, $key\\.[a-z0-9]*\$,p" "$index") || return 1
+      [ -z "$other" ] || return 1
+    fi
     for size in $sizes; do
       [ "$size" = 0 ] || return 1
     done
