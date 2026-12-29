@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod apply;
 pub mod backup;
 pub mod guest;
+pub mod install;
 pub mod host;
 pub mod plan;
 pub mod provision;

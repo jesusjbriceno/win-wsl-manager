@@ -254,7 +254,7 @@ impl Analysis {
     }
 }
 
-fn json_str(json: &mut String, text: &str) {
+pub(crate) fn json_str(json: &mut String, text: &str) {
     json.push('"');
     for c in text.chars() {
         match c {
@@ -875,7 +875,7 @@ pub fn analyse(
 
 /// A script answer is only read when it arrived whole, in time, uncancelled and with a clean
 /// exit; anything else is unreadable and stays not checked (N5).
-fn script_answer_ok(output: &CommandOutput, cancel: &Cancel) -> bool {
+pub(crate) fn script_answer_ok(output: &CommandOutput, cancel: &Cancel) -> bool {
     !output.timed_out && !output.truncated && output.exit_code == Some(0) && !cancel.is_cancelled()
 }
 
