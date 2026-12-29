@@ -66,6 +66,65 @@ const TEXTS = {
     problemOf: (distro) => `Problema con ${distro}:`,
     wslSaid: (text) => `WSL respondió: ${text}`,
     elapsed: (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`),
+    // The analysis of one environment (T5a, W1-W8).
+    analysisTitle: 'Revisar un entorno',
+    createNotYet: 'Crear un entorno nuevo: todavía no está disponible en esta versión.',
+    installNotYet: 'Instalar lo que falte: todavía no está disponible en esta versión.',
+    envLegend: 'Elige el entorno que quieres revisar',
+    envUnknown: 'No se pudo leer la lista de entornos. Pulsa «Comprobar de nuevo» arriba para intentarlo otra vez.',
+    otherPrograms: 'Estos entornos pertenecen a otros programas y no se ofrecen:',
+    compLegend: 'Elige qué quieres que se mire',
+    all: 'todos',
+    none: 'ninguno',
+    groupNames: { basic: 'Básico', terminal: 'Terminal', development: 'Desarrollo', editor: 'Editor' },
+    tools: {
+      bash: 'Bash', git: 'Git', curl: 'curl', wget: 'wget', jq: 'jq',
+      ripgrep: 'Ripgrep (rg)', fd: 'fd', fzf: 'fzf', zoxide: 'zoxide', eza: 'eza',
+      starship: 'Starship', lazygit: 'Lazygit', delta: 'delta', fastfetch: 'Fastfetch',
+      ghostty: 'Ghostty', 'nerd-font': 'Fuentes Nerd',
+      node: 'Node.js', npm: 'npm', python3: 'Python', pip3: 'pip', go: 'Go',
+      dotnet: '.NET', opencode: 'OpenCode', neovim: 'Neovim',
+    },
+    promiseNoChange: 'Nada se instala ni se cambia.',
+    promiseOwnUser: 'Se abre una sesión con el propio usuario del entorno, que ejecuta sus archivos de inicio.',
+    promiseTime: 'Puede tardar hasta dos minutos.',
+    analysisStart: 'Analizar el entorno',
+    analysisChecking: 'Analizando el entorno… Puede tardar hasta dos minutos.',
+    analysisCancel: 'Cancelar el análisis',
+    needsStartExplain: 'El entorno está detenido. Para revisarlo hay que arrancarlo: se abre con su propio usuario. Después puede quedarse en marcha, y este programa no lo detiene.',
+    needsStartAsk: '¿Continuar?',
+    analysisStartStopped: 'Arrancarlo y revisar',
+    analysisBack: 'Volver',
+    stateWords: {
+      ready: 'Lista para usar',
+      old: 'Versión antigua',
+      'not-found-by-terminal': 'Instalada, pero la terminal no la encuentra',
+      missing: 'Falta',
+      'not-checked': 'No se pudo comprobar',
+    },
+    stateSigns: { ready: '✓', old: '⚠', 'not-found-by-terminal': '◌', missing: '✗', 'not-checked': '?' },
+    summaryLabels: {
+      ready: 'Listas para usar',
+      old: 'Versiones antiguas',
+      'not-found-by-terminal': 'Instaladas, pero la terminal no las encuentra',
+      missing: 'Faltan',
+      'not-checked': 'No se pudo comprobar',
+    },
+    version: (v) => `Versión ${v}`,
+    origin: (o) => `Viene de ${o}`.replace('de el ', 'del '),
+    copies: (list) => `Otras copias: ${list}`,
+    startedNote: 'Se arrancó este entorno para revisarlo; puede quedarse en marcha después, y este programa no lo detiene.',
+    rootNote: 'Su usuario predeterminado es root, el administrador de Linux.',
+    shellFailedNote: 'No se pudo usar su terminal de inicio, así que solo se buscaron las carpetas estándar: lo que falta puede que sí esté.',
+    shellUnknownNote: 'No se pudo leer la respuesta del entorno, así que nada se marcó como que falta.',
+    notCheckedNote: '«No se pudo comprobar» no significa que falte: hubo un error o no hubo tiempo.',
+    gitNoName: 'A Git le falta tu nombre.',
+    gitNoEmail: 'A Git le falta tu correo.',
+    loadedByShell: 'La terminal lo carga al usarlo por primera vez.',
+    dotnetNoSdk: '.NET está instalado, pero no la parte para programar (SDK).',
+    nvimConfigs: (list) => (list ? `Configuraciones de Neovim encontradas: ${list}. Ninguna está elegida.` : 'No se encontró ninguna configuración de Neovim.'),
+    notesLabel: 'Notas',
+    origins: { apt: 'apt', Homebrew: 'Homebrew', NVM: 'NVM', '/opt': '/opt', '/usr/local': '/usr/local', snap: 'snap', system: 'el sistema', 'user folder': 'tu carpeta de usuario' },
   },
   en: {
     title: 'This is what your computer has',
@@ -132,6 +191,65 @@ const TEXTS = {
     problemOf: (distro) => `Problem with ${distro}:`,
     wslSaid: (text) => `WSL answered: ${text}`,
     elapsed: (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`),
+    // The analysis of one environment (T5a, W1-W8).
+    analysisTitle: 'Review an environment',
+    createNotYet: 'Create a new environment: it is not available in this version yet.',
+    installNotYet: 'Install what is missing: it is not available in this version yet.',
+    envLegend: 'Choose the environment to review',
+    envUnknown: 'The list of environments could not be read. Press "Check again" above to try once more.',
+    otherPrograms: 'These environments belong to other programs and are not offered:',
+    compLegend: 'Choose what to look at',
+    all: 'all',
+    none: 'none',
+    groupNames: { basic: 'Basic', terminal: 'Terminal', development: 'Development', editor: 'Editor' },
+    tools: {
+      bash: 'Bash', git: 'Git', curl: 'curl', wget: 'wget', jq: 'jq',
+      ripgrep: 'Ripgrep (rg)', fd: 'fd', fzf: 'fzf', zoxide: 'zoxide', eza: 'eza',
+      starship: 'Starship', lazygit: 'Lazygit', delta: 'delta', fastfetch: 'Fastfetch',
+      ghostty: 'Ghostty', 'nerd-font': 'Nerd Fonts',
+      node: 'Node.js', npm: 'npm', python3: 'Python', pip3: 'pip', go: 'Go',
+      dotnet: '.NET', opencode: 'OpenCode', neovim: 'Neovim',
+    },
+    promiseNoChange: 'Nothing is installed or changed.',
+    promiseOwnUser: 'A session is opened with the environment\'s own user, which runs their start-up files.',
+    promiseTime: 'It can take up to two minutes.',
+    analysisStart: 'Analyse the environment',
+    analysisChecking: 'Analysing the environment… It can take up to two minutes.',
+    analysisCancel: 'Cancel the analysis',
+    needsStartExplain: 'The environment is stopped. To review it, it has to start: it opens with its own user. It may stay running afterwards, and this program does not stop it.',
+    needsStartAsk: 'Continue?',
+    analysisStartStopped: 'Start it and review',
+    analysisBack: 'Go back',
+    stateWords: {
+      ready: 'Ready to use',
+      old: 'Old version',
+      'not-found-by-terminal': 'Installed, but the terminal does not find it',
+      missing: 'Missing',
+      'not-checked': 'Could not be checked',
+    },
+    stateSigns: { ready: '✓', old: '⚠', 'not-found-by-terminal': '◌', missing: '✗', 'not-checked': '?' },
+    summaryLabels: {
+      ready: 'Ready to use',
+      old: 'Old versions',
+      'not-found-by-terminal': 'Installed but not found by the terminal',
+      missing: 'Missing',
+      'not-checked': 'Could not be checked',
+    },
+    version: (v) => `Version ${v}`,
+    origin: (o) => `Comes from ${o}`,
+    copies: (list) => `Other copies: ${list}`,
+    startedNote: 'This environment was started to review it; it may stay running afterwards, and this program does not stop it.',
+    rootNote: 'Its default user is root, the administrator of Linux.',
+    shellFailedNote: 'Its login terminal could not be used, so only the standard folders were searched: what is missing may still be there.',
+    shellUnknownNote: 'The environment\'s answer could not be read, so nothing was marked as missing.',
+    notCheckedNote: '"Could not be checked" does not mean it is missing: there was an error or no time.',
+    gitNoName: 'Git is missing your name.',
+    gitNoEmail: 'Git is missing your email.',
+    loadedByShell: 'The terminal loads it on first use.',
+    dotnetNoSdk: '.NET is installed, but not the programming part (the SDK).',
+    nvimConfigs: (list) => (list ? `Neovim configurations found: ${list}. None is chosen.` : 'No Neovim configuration was found.'),
+    notesLabel: 'Notes',
+    origins: { apt: 'apt', Homebrew: 'Homebrew', NVM: 'NVM', '/opt': '/opt', '/usr/local': '/usr/local', snap: 'snap', system: 'the system', 'user folder': 'your user folder' },
   },
 };
 
@@ -139,7 +257,7 @@ const TEXTS = {
 const ERRORS = {
   'program-inside-wsl': ['Este programa está dentro de un entorno de Linux. Copia su carpeta a Windows antes de hacer la copia de seguridad.', 'This program is inside a Linux environment. Copy its folder to Windows before backing up.'],
   'refused': ['La petición no viene de esta página.', 'The request does not come from this page.'],
-  'busy': ['Ya hay algo en marcha. Espera o cancela.', 'Something is already running. Wait or cancel.'],
+  'busy': ['Ya hay una copia (preparándose o en marcha) o un análisis en marcha. Espera o cancela.', 'A backup (being prepared or running) or an analysis is already going. Wait or cancel.'],
   'no-preview': ['Primero elige una unidad y prepara la copia.', 'First choose a drive and prepare the backup.'],
   'no-drive': ['Esa unidad no está disponible.', 'That drive is not available.'],
   'confirm-missing': ['Marca la casilla para confirmar que guardaste tu trabajo.', 'Tick the box to confirm you saved your work.'],
@@ -172,6 +290,38 @@ const ERRORS = {
   'rename-failed': ['No se pudo terminar el archivo de la copia.', 'The copy file could not be finished.'],
   'manifest-unwritable': ['Las copias se hicieron, pero no se pudo escribir la lista final. Mira la carpeta.', 'The copies were made, but the final list could not be written. Check the folder.'],
 };
+
+/** Plain words for the codes only the analysis answers with (W7): [Spanish, English]. Codes
+ * shared with the backup keep their words in ERRORS. */
+const ANALYSIS_ERRORS = {
+  'nothing-chosen': ['Marca al menos un componente para revisar.', 'Tick at least one component to review.'],
+  'unknown-id': ['Ese componente no está en la lista de esta página.', 'That component is not in this page\'s list.'],
+  'unknown-distro': ['Ese entorno no está disponible. Elige otro de la lista.', 'That environment is not available. Choose another from the list.'],
+  'state-unreadable': ['No se pudo leer el estado del entorno. Vuelve a intentarlo.', 'The state of the environment could not be read. Try again.'],
+  'distro-changed': ['El entorno cambió de nombre o se quitó. Vuelve a la lista y elige de nuevo.', 'The environment changed its name or was removed. Go back to the list and choose again.'],
+  'cancelled': ['El análisis se canceló.', 'The analysis was cancelled.'],
+};
+
+/** The plain words the page shows for a note of the engine (W5). `nvim-configs` carries the
+ * configuration names; the rest are fixed sentences. */
+function noteWords(note, configs) {
+  const t = TEXTS[lang];
+  if (note === 'nvim-configs') return t.nvimConfigs((configs || []).join(', ') || null);
+  return { 'loaded-by-shell': t.loadedByShell, 'git-no-name': t.gitNoName, 'git-no-email': t.gitNoEmail, 'dotnet-no-sdk': t.dotnetNoSdk }[note] || null;
+}
+
+/** Plain words for an analysis code, in the current language. */
+function analysisWords(code) {
+  const entry = ANALYSIS_ERRORS[code] || ERRORS[code];
+  if (!entry) return null;
+  return lang === 'es' ? entry[0] : entry[1];
+}
+
+/** The engine says where a copy comes from with an English word; the page shows it in the
+ * reader's language (W5). */
+function originWord(value) {
+  return TEXTS[lang].origins[value] || value;
+}
 
 const $ = (id) => document.getElementById(id);
 let lang = navigator.language.toLowerCase().startsWith('es') ? 'es' : 'en';
@@ -269,7 +419,11 @@ function render() {
     $('next').textContent = nextText(wsl, distros, t);
     $('list').replaceChildren(...(distros || []).map((distro) => distroItem(distro, t)));
   }
+  $('analysisNotYet').textContent = `${t.createNotYet} ${t.installNotYet}`;
+  $('analysisNotYet').hidden = state.kind !== 'ready';
+  $('analysisNotes').setAttribute('aria-label', t.notesLabel);
   renderBackup();
+  renderAnalysis();
 }
 
 // --- The backup of every environment (T9, V2-V8) ------------------------------
@@ -479,6 +633,7 @@ async function check() {
     state = { kind: 'failed' };
   }
   render();
+  fetchEnvironments();
 }
 
 document.querySelectorAll('[data-lang]').forEach((node) => {
@@ -515,11 +670,331 @@ $('backupStart').addEventListener('click', () => {
 $('backupBack').addEventListener('click', () => act('/api/backup/cancel', {}));
 $('planningCancel').addEventListener('click', () => act('/api/backup/cancel', {}));
 $('backupCancel').addEventListener('click', () => act('/api/backup/cancel', {}));
+
+// --- The analysis of one environment (T5a, W1-W8) ------------------------------
+
+let analysis = null;
+/** The environments the program may offer, once they were read. */
+let environments = null;
+/** Keys of the last drawn chooser and groups, so an unchanged state is not rebuilt. */
+let envKey = '';
+let compKey = '';
+/** The code of the last refused analysis request; it stays until the user tries again. */
+let analysisRefusal = null;
+/** The phase the page last saw, so a stale refusal dies with its step. */
+let analysisPhaseSeen = null;
+/** What the user chose when the analysis started, kept for the consent of a stopped
+ * environment: the program's own result carries the ids too, and this is the fallback. */
+let lastAnalysisChoice = null;
+/** The environments fetch in flight: only the newest answer may land, so a slow answer for
+ * an older list can never overwrite a fresh one. */
+let environmentsFetch = 0;
+/** What the result last showed, so an unchanged result is not drawn again every second. */
+let analysisDrawn = '';
+
+async function postAnalysis(path, body) {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Wwm-Token': analysis ? analysis.token : '' },
+    body: JSON.stringify(body),
+  });
+  try {
+    return await response.json();
+  } catch {
+    return { ok: false, code: 'refused' };
+  }
+}
+
+async function pollAnalysis() {
+  try {
+    const response = await fetch('/api/analysis/state', { cache: 'no-store' });
+    if (!response.ok) return;
+    const next = await response.json();
+    if (next.phase !== analysisPhaseSeen) {
+      analysisRefusal = null;
+      analysisPhaseSeen = next.phase;
+    }
+    analysis = next;
+  } catch {
+    // The last state stays on the page; the next poll tries again.
+  }
+  renderAnalysis();
+}
+
+/** Sends one analysis action and shows why it was refused, if it was. */
+async function actAnalysis(path, body) {
+  analysisRefusal = null;
+  try {
+    const answer = await postAnalysis(path, body);
+    if (!answer.ok) analysisRefusal = answer.code;
+  } catch {
+    // The page could not talk to the program at all; that is its own message.
+    analysisRefusal = 'no-connection';
+  }
+  await pollAnalysis();
+}
+
+/** The environments the page may offer, read again on every check of the page. The GUIDs travel here, and the page sends only a GUID back
+ * (W7); the names of the environments never travel from the page (W7). */
+async function fetchEnvironments() {
+  const distros = inventoryDistros();
+  if (!distros || !distros.length) {
+    environments = null;
+    envKey = '';
+    return;
+  }
+  // Read again on every check: environments are created and removed outside this window.
+  // Only the newest answer lands: a slow answer for an older list must never overwrite it.
+  const id = ++environmentsFetch;
+  let next;
+  try {
+    const response = await fetch('/api/analysis/environments', { cache: 'no-store' });
+    next = response.ok ? await response.json() : { unreadable: true, environments: [] };
+  } catch {
+    next = { unreadable: true, environments: [] };
+  }
+  if (id !== environmentsFetch) return;
+  environments = next;
+  envKey = '';
+  renderAnalysis();
+}
+
+/** The chooser of environments (W2): one choice per environment, with its state word and its
+ * default mark; those of other programs are said apart, never offered. Rebuilt only when the
+ * data or the language changed, so a redraw never undoes what the user is choosing. */
+function buildEnvironments() {
+  const t = TEXTS[lang];
+  const entries = environments ? environments.environments || [] : [];
+  const distros = inventoryDistros() || [];
+  const digest = JSON.stringify(distros.map((one) => [one.name, one.state, one.is_default]));
+  const key = `${lang}|${JSON.stringify(entries)}|${digest}`;
+  if (key === envKey && $('envList').children.length) return;
+  envKey = key;
+  const box = $('envList');
+  const before = box.querySelector('input:checked');
+  const kept = before ? before.value : null;
+  const focused = box.contains(document.activeElement);
+  // The choice survives only while its environment exists; otherwise the default is offered.
+  const keptValid = Boolean(kept && entries.some((env) => !env.other && env.guid === kept));
+  const offered = entries.filter((env) => !env.other);
+  const fallback = (offered.find((env) => (distros.find((one) => one.name === env.name) || {}).is_default) || offered[0] || {}).guid;
+  box.replaceChildren();
+  for (const env of entries) {
+    if (env.other) continue;
+    const inventory = distros.find((one) => one.name === env.name);
+    const label = document.createElement('label');
+    label.className = 'choice';
+    const input = document.createElement('input');
+    input.type = 'radio';
+    input.name = 'analysisEnv';
+    input.value = env.guid;
+    input.checked = keptValid ? input.value === kept : input.value === fallback;
+    label.append(input, document.createTextNode(` ${env.name}`));
+    if (inventory) {
+      const state = document.createElement('span');
+      state.textContent = t.states[inventory.state] || inventory.state;
+      label.append(state);
+      if (inventory.is_default) {
+        const mark = document.createElement('span');
+        mark.className = 'default';
+        mark.textContent = t.isDefault;
+        label.append(mark);
+      }
+    }
+    box.append(label);
+  }
+  const others = entries.filter((env) => env.other);
+  say($('otherPrograms'), others.length ? `${t.otherPrograms} ${others.map((env) => env.name).join(', ')}` : '');
+  say($('envUnknown'), environments && environments.unreadable ? t.envUnknown : '');
+  if (focused) box.querySelector('input:checked')?.focus();
+}
+
+/** The component groups (W2): the four groups of the engine, one tick per component, and
+ * "all / none" per group. Built once per language and groups, so the ticks survive every
+ * redraw. The page only ever sends ids the engine knows (N3, W7). */
+function buildComponents() {
+  const t = TEXTS[lang];
+  const groups = (analysis && analysis.groups) || [];
+  const key = `${lang}|${JSON.stringify(groups)}`;
+  if (key === compKey && $('compGroups').children.length) return;
+  compKey = key;
+  const box = $('compGroups');
+  // The ticks and the focus survive the rebuild; without any tick yet, the group defaults.
+  const keptTicks = new Set(Array.from(box.querySelectorAll('input:checked')).map((input) => input.dataset.id));
+  const focusedId = box.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+  box.replaceChildren();
+  for (const group of groups) {
+    const field = document.createElement('fieldset');
+    field.className = 'compGroup';
+    const legend = document.createElement('legend');
+    legend.textContent = t.groupNames[group.id] || group.id;
+    field.append(legend);
+    const row = document.createElement('div');
+    row.className = 'groupRow';
+    for (const action of ['all', 'none']) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = t[action];
+      button.dataset.action = action;
+      button.dataset.group = group.id;
+      button.setAttribute('aria-label', `${t[action]} — ${t.groupNames[group.id] || group.id}`);
+      row.append(button);
+    }
+    field.append(row);
+    for (const tool of group.tools) {
+      const label = document.createElement('label');
+      label.className = 'choice';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.dataset.id = tool;
+      input.dataset.group = group.id;
+      input.checked = keptTicks.size ? keptTicks.has(tool) : Boolean(group.default);
+      label.append(input, document.createTextNode(` ${t.tools[tool] || tool}`));
+      field.append(label);
+    }
+    box.append(field);
+  }
+  if (focusedId) box.querySelector(`input[data-id="${focusedId}"]`)?.focus();
+}
+
+/** All or none of one group touches only its own ticks, and never steals the focus. */
+$('compGroups').addEventListener('click', (event) => {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const checked = button.dataset.action === 'all';
+  document.querySelectorAll(`#compGroups input[data-group="${button.dataset.group}"]`).forEach((input) => {
+    input.checked = checked;
+  });
+});
+
+function renderAnalysis() {
+  const t = TEXTS[lang];
+  const distros = inventoryDistros();
+  // W1: the analysis is offered where there are environments to review, and never on an
+  // unreadable or empty state; what is not built yet is text, never a dead button.
+  const visible = Boolean(distros && distros.length);
+  $('analysis').hidden = !visible;
+  if (!visible) return;
+  const focused = $('analysis').contains(document.activeElement) ? document.activeElement : null;
+  $('analysisNotYet').textContent = `${t.createNotYet} ${t.installNotYet}`;
+  $('analysisNotYet').hidden = false;
+  say($('analysisPromise'), `${t.promiseNoChange} ${t.promiseOwnUser} ${t.promiseTime}`);
+  const phase = analysis ? analysis.phase : 'idle';
+  const choosing = phase === 'idle' || phase === 'error';
+  $('analysisChoose').hidden = !choosing;
+  $('analysisChecking').hidden = phase !== 'checking';
+  const result = analysis ? analysis.result : null;
+  const needsStart = phase === 'done' && result && result.state === 'needs-start';
+  $('needsStart').hidden = !needsStart;
+  $('analysisResult').hidden = !(phase === 'done' && !needsStart);
+  if (choosing) {
+    buildEnvironments();
+    buildComponents();
+  }
+  if (phase === 'done' && !needsStart) renderAnalysisResult(t, result);
+  if (needsStart) say($('needsStartText'), `${t.needsStartExplain} ${t.needsStartAsk}`);
+  const code = analysisRefusal || (phase === 'error' && analysis.error && analysis.error.code);
+  say($('analysisError'), code ? analysisWords(code) || code : '');
+  // The control in use may have just disappeared: the keyboard stays inside the section.
+  const active = document.activeElement;
+  const kept = active && $('analysis').contains(active) && active.getClientRects().length;
+  if (focused && !focused.getClientRects().length && !kept) {
+    const next = { checking: 'analysisStatus', done: needsStart ? 'needsStartText' : 'analysisSummary' }[phase];
+    if (next) {
+      $(next).focus();
+    } else {
+      ($('envList').querySelector('input:checked') || $('analysisStart'))?.focus();
+    }
+  }
+}
+
+/** The result per group (W5): one word and one sign per state, version, origin, other copies
+ * and every note in plain words, with a summary count and the whole state of the environment
+ * (started, root user, failed shell). Names as text, never HTML. */
+function renderAnalysisResult(t, result) {
+  const key = JSON.stringify([lang, result]);
+  if (key === analysisDrawn) return;
+  analysisDrawn = key;
+  const counts = {};
+  for (const tool of result.tools) counts[tool.state] = (counts[tool.state] || 0) + 1;
+  const order = ['ready', 'old', 'not-found-by-terminal', 'missing', 'not-checked'];
+  say($('analysisSummary'), order.filter((state) => counts[state]).map((state) => `${t.summaryLabels[state]}: ${counts[state]}`).join(' · '));
+  const notes = $('analysisNotes');
+  notes.replaceChildren();
+  const addNote = (text) => {
+    if (!text) return;
+    const item = document.createElement('li');
+    item.textContent = text;
+    notes.append(item);
+  };
+  if (result.started) addNote(t.startedNote);
+  if (result.defaultUserRoot) addNote(t.rootNote);
+  if (result.loginShell === 'failed') addNote(t.shellFailedNote);
+  if (result.loginShell === 'unknown') addNote(t.shellUnknownNote);
+  if (counts['not-checked']) addNote(t.notCheckedNote);
+  const box = $('analysisGroups');
+  box.replaceChildren();
+  for (const groupId of Object.keys(t.groupNames)) {
+    const tools = result.tools.filter((tool) => tool.group === groupId);
+    if (!tools.length) continue;
+    const section = document.createElement('div');
+    section.className = 'resultGroup';
+    const head = document.createElement('h3');
+    head.textContent = t.groupNames[groupId];
+    const list = document.createElement('ul');
+    for (const tool of tools) {
+      const item = document.createElement('li');
+      const add = (tag, text, className) => {
+        const node = document.createElement(tag);
+        node.textContent = text;
+        if (className) node.className = className;
+        item.append(node);
+      };
+      add('strong', t.tools[tool.id] || tool.id);
+      const word = t.stateWords[tool.state] || tool.state;
+      const sign = t.stateSigns[tool.state] || '';
+      add('span', sign ? `${sign} ${word}` : word, 'state');
+      if (tool.version) add('span', t.version(tool.version));
+      if (tool.origin) add('span', t.origin(originWord(tool.origin)));
+      if (tool.copies && tool.copies.length) add('span', t.copies(tool.copies.map(originWord).join(', ')));
+      for (const note of tool.notes || []) add('span', noteWords(note, tool.configs));
+      list.append(item);
+    }
+    section.append(head, list);
+    box.append(section);
+  }
+}
+
+$('analysisStart').addEventListener('click', async () => {
+  // The page sends only the GUID, known ids and, when the program asks for it, the consent of
+  // this one request (W4, W7).
+  const chosen = document.querySelector('input[name="analysisEnv"]:checked');
+  const ids = Array.from(document.querySelectorAll('#compGroups input:checked')).map((input) => input.dataset.id);
+  lastAnalysisChoice = chosen ? { guid: chosen.value, ids } : null;
+  await actAnalysis('/api/analysis/start', { guid: chosen ? chosen.value : '', ids, allowStart: false });
+  if (analysis && analysis.phase === 'checking') $('analysisStatus').focus();
+});
+$('analysisStartStopped').addEventListener('click', async () => {
+  const result = analysis && analysis.result;
+  if (!result) return;
+  // The consent travels with this one request, for this one environment (W4). The ids are
+  // the ones the user chose: the program's result carries them (it survives a reload), and
+  // the page's own last choice is the fallback.
+  const ids = result.tools && result.tools.length
+    ? result.tools.map((tool) => tool.id)
+    : ((lastAnalysisChoice && lastAnalysisChoice.guid === result.guid) ? lastAnalysisChoice.ids : []);
+  await actAnalysis('/api/analysis/start', { guid: result.guid, ids, allowStart: true });
+  if (analysis && analysis.phase === 'checking') $('analysisStatus').focus();
+});
+$('analysisCancel').addEventListener('click', () => actAnalysis('/api/analysis/cancel', {}));
+$('analysisStopBack').addEventListener('click', () => actAnalysis('/api/analysis/cancel', {}));
+$('analysisBack').addEventListener('click', () => actAnalysis('/api/analysis/cancel', {}));
 /** One question at a time: a slow answer never piles up more of them. A drawing error must not
  * stop the polling; the next tick draws again. */
 async function follow() {
   try {
     await pollBackup();
+    await pollAnalysis();
   } catch {
     // The next tick draws everything again, even if nothing changed.
     drawn = '';

@@ -56,6 +56,22 @@ li span { color: var(--muted); }
 li .default { color: var(--ok); font-weight: 600; }
 #next { margin: 20px 0; }
 #backup { margin-top: 32px; }
+#analysis { margin-top: 32px; }
+#analysis fieldset { margin: 16px 0; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+#analysis legend { color: var(--muted); font-weight: 600; padding: 0 6px; }
+label.choice { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 8px 6px; }
+label.choice input { width: 18px; height: 18px; accent-color: var(--accent); }
+.compGroup { margin: 0 0 10px; padding: 10px 14px; }
+.compGroup:last-child { margin-bottom: 0; }
+.compGroup .groupRow { display: flex; gap: 8px; margin: 0 0 8px; }
+.compGroup .groupRow button { min-height: 28px; padding: 2px 10px; font-size: 13px; }
+#analysisPromise { color: var(--muted); margin: 16px 0; }
+#analysisError { color: var(--accent); font-weight: 600; }
+#analysisError:empty { display: none; }
+#needsStartText { font-weight: 600; }
+#analysisNotes li { display: block; background: none; border: none; padding: 2px 0; color: var(--muted); }
+.resultGroup h3 { margin: 18px 0 8px; font-size: 15px; color: var(--muted); }
+li .state { font-weight: 600; color: var(--text); }
 #backup fieldset { margin: 24px 0 16px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
 #backup legend { color: var(--muted); font-weight: 600; padding: 0 6px; }
 label.drive { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 8px 6px; }

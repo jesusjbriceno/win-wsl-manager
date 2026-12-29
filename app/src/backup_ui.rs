@@ -21,7 +21,11 @@ use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::backup::{self, Acl, BackupEvent, BackupOutcome, BackupPlan, BackupProblem, BackupState};
 use win_wsl_manager_engine::host::Host;
 
+use crate::Busy;
 use crate::Reply;
+
+/// The owner name of this part inside the shared busy place (W6).
+const BUSY_OWNER: &str = "backup";
 
 /// One fixed drive the window offers, with its free bytes.
 #[derive(Clone, Debug)]
@@ -73,6 +77,12 @@ pub struct Request<'a> {
     /// The `X-Wwm-Token` header, when the request carries one.
     pub token: Option<&'a str>,
     pub body: &'a [u8],
+}
+
+/// True when a request's `Origin` is one the page itself is served from (V8). Shared with the
+/// analysis part, which must be exactly as strict (W7).
+pub(crate) fn own_origin(origin: &str) -> bool {
+    OWN_ORIGINS.contains(&origin.trim_end_matches('/'))
 }
 
 /// The origins the page can come from: the address WebView2 serves.
@@ -173,6 +183,9 @@ struct Shared {
     /// The cancel of the preview being computed: cancelling stops the ACL search promptly
     /// (A5), and the state goes back to idle without a preview or an error.
     planning_cancel: Option<Arc<Cancel>>,
+    /// True while this part holds the shared busy place (W6); the thread that leaves the
+    /// planning or the run releases it, whatever the end.
+    busy_claimed: bool,
 }
 
 /// The state is replaced whole, so a thread that panicked while holding it left it valid; a
@@ -200,6 +213,9 @@ pub struct App {
     shared: Arc<Mutex<Shared>>,
     /// The drives that hold distros, as far as they have been readable so far.
     distro_drives: Mutex<DriveKnowledge>,
+    /// The busy place this part claims before planning or running (W6). Its own unless
+    /// [`App::share_busy`] was called before the first request, as the window does.
+    busy: Arc<Busy>,
 }
 
 impl App {
@@ -216,8 +232,15 @@ impl App {
         Self::at(host, glue, exe)
     }
 
-    /// The same, with an explicit program file (tests).
+    /// The same, with an explicit program file (tests). Its busy place is its own; when the
+    /// window builds several changing parts, [`App::with_busy`] shares one (W6).
     pub fn at(host: Arc<dyn Host + Send + Sync>, glue: Glue, exe: PathBuf) -> Self {
+        Self::with_busy(host, glue, exe, Arc::new(Busy::new()))
+    }
+
+    /// The same, with the busy place shared with the other changing parts (W6): from then on,
+    /// preparing, running and analysing are decided under one lock.
+    pub fn with_busy(host: Arc<dyn Host + Send + Sync>, glue: Glue, exe: PathBuf, busy: Arc<Busy>) -> Self {
         // A mapped drive or a link hides the distro in the path, not in the real location.
         let real = std::fs::canonicalize(&exe).unwrap_or_default();
         let inside_wsl = [&exe, &real].iter().any(|path| program_inside_wsl(&path.to_string_lossy()));
@@ -226,8 +249,9 @@ impl App {
             glue,
             inside_wsl,
             token: token_of(),
-            shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle, cancel_pending: false, planning_cancel: None })),
+            shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle, cancel_pending: false, planning_cancel: None, busy_claimed: false })),
             distro_drives: Mutex::new(DriveKnowledge { drives: Vec::new(), complete: false, last_attempt: None }),
+            busy,
         }
     }
 
@@ -266,7 +290,7 @@ impl App {
     /// Guards a changing request: the page's own origin and the per-process token (V8).
     fn guarded(&self, request: &Request) -> Option<Reply> {
         let origin_ok = match request.origin {
-            Some(origin) => OWN_ORIGINS.contains(&origin.trim_end_matches('/')),
+            Some(origin) => own_origin(origin),
             // WebView2 may not pass the header on; the token alone proves the page, since no
             // other origin can read it.
             None => true,
@@ -302,13 +326,20 @@ impl App {
         let real = (self.glue.path_for)(&display);
         let host = self.host.clone();
         let shared = self.shared.clone();
+        let busy = self.busy.clone();
         let cancel = Arc::new(Cancel::default());
         {
             let mut shared = lock(&self.shared);
-            match shared.phase {
-                Phase::Planning | Phase::Running(_) => return json_code("busy"),
-                _ => shared.phase = Phase::Planning,
+            if matches!(shared.phase, Phase::Planning | Phase::Running(_)) {
+                return json_code("busy");
             }
+            // One busy place with the analysis (W6): the claim, taken under this lock, is the
+            // final arbiter, so two requests at the same moment cannot both start.
+            if !self.busy.claim(BUSY_OWNER) {
+                return json_code("busy");
+            }
+            shared.phase = Phase::Planning;
+            shared.busy_claimed = true;
             shared.planning_cancel = Some(cancel.clone());
         }
         std::thread::spawn(move || {
@@ -333,6 +364,11 @@ impl App {
             } else {
                 next
             };
+            // Whatever the end of the planning, the busy place is free again (W6).
+            if state.busy_claimed {
+                state.busy_claimed = false;
+                busy.release();
+            }
         });
         ok_json()
     }
@@ -354,6 +390,12 @@ impl App {
         if backup_id != plan.id {
             return json_code("authorization-stale");
         }
+        // One busy place with the analysis (W6): held until the run thread ends, whatever the
+        // end, so a request that arrives at the same moment cannot also start.
+        if !self.busy.claim(BUSY_OWNER) {
+            return json_code("busy");
+        }
+        state.busy_claimed = true;
         let real_folder = (self.glue.path_for)(&folder);
         let cancel = Arc::new(Cancel::default());
         let started = (self.glue.now)();
@@ -373,6 +415,7 @@ impl App {
         drop(state);
         let host = self.host.clone();
         let shared = self.shared.clone();
+        let busy = self.busy.clone();
         let keep_awake = self.glue.keep_awake.clone();
         let notify = self.glue.notify.clone();
         let now = self.glue.now.clone();
@@ -430,8 +473,13 @@ impl App {
                     }
                 }
             }
-            // The lock is dropped before the notification: the callback may take as long as it
-            // likes and must never deadlock the page's polls (V9b).
+            // Whatever the end of the run, the busy place is free again (W6); then the lock is
+            // dropped before the notification: the callback may take as long as it likes and
+            // must never deadlock the page's polls (V9b).
+            if state.busy_claimed {
+                state.busy_claimed = false;
+                busy.release();
+            }
             drop(state);
             // A panic in the callback must not change the result, which the state already
             // shows (V9b).
@@ -718,18 +766,18 @@ fn record_event(shared: &mut Shared, event: &BackupEvent) {
     }
 }
 
-fn ok_json() -> Reply {
+pub(crate) fn ok_json() -> Reply {
     json_reply(200, "{\"ok\":true}")
 }
 
-fn json_code(code: &str) -> Reply {
+pub(crate) fn json_code(code: &str) -> Reply {
     let mut out = String::from("{\"ok\":false,\"code\":");
     write_json_string(&mut out, code);
     out.push('}');
     json_reply(200, &out)
 }
 
-fn json_reply(status: u16, body: &str) -> Reply {
+pub(crate) fn json_reply(status: u16, body: &str) -> Reply {
     Reply { status, content_type: "application/json; charset=utf-8", body: body.as_bytes().to_vec() }
 }
 
@@ -754,7 +802,7 @@ pub fn write_json_string(out: &mut String, text: &str) {
 }
 
 /// The per-process token: unpredictable enough for its purpose, without any crate (V8).
-fn token_of() -> String {
+pub(crate) fn token_of() -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos()).unwrap_or(0);
     let mixed = format!(
         "{}-{}-{}-{}",
@@ -767,7 +815,7 @@ fn token_of() -> String {
 }
 
 /// The first string value of `key` in a small JSON object from the page.
-fn json_string(body: &str, key: &str) -> Option<String> {
+pub(crate) fn json_string(body: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let at = body.find(&needle)? + needle.len();
     let rest = body[at..].strip_prefix(':')?.trim_start();
@@ -799,7 +847,7 @@ fn json_string(body: &str, key: &str) -> Option<String> {
 
 /// Whether the page's object carries `"key":true` as a whole value, once. Anything ambiguous is
 /// not a consent.
-fn json_true(body: &str, key: &str) -> bool {
+pub(crate) fn json_true(body: &str, key: &str) -> bool {
     let needle = format!("\"{key}\"");
     let mut found = body.match_indices(&needle);
     let (Some((at, _)), None) = (found.next(), found.next()) else {

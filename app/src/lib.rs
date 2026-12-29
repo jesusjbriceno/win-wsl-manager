@@ -1,9 +1,53 @@
 //! What the window can ask for. Everything is embedded in the executable. The answers here are
-//! read-only; the only action, backing up every distro, lives in [`backup_ui`].
+//! read-only; the two changing parts live in [`backup_ui`] (the copy of every distro) and
+//! [`analysis_ui`] (the read-only analysis of one distro), and share one busy place.
+
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use win_wsl_manager_engine::host::{detect_host, Host};
 
+pub mod analysis_ui;
 pub mod backup_ui;
+
+/// The one busy place shared by the backup and the analysis (W6): a request claims it under
+/// one lock, so two requests that arrive at the same moment cannot both start. Each changing
+/// part also keeps its own phase, but the claim is the final arbiter across both parts.
+pub struct Busy {
+    owner: Mutex<Option<&'static str>>,
+}
+
+impl Busy {
+    /// A busy place of its own, for whoever builds the parts separately (tests).
+    pub fn new() -> Self {
+        Self { owner: Mutex::new(None) }
+    }
+
+    /// One busy place shared by every part of the window (W6).
+    pub fn shared() -> Arc<Self> {
+        Arc::new(Self::new())
+    }
+
+    /// Claims the busy place for `owner`; false when another part holds it. A poisoned lock
+    /// must not take the window down with it.
+    pub fn claim(&self, owner: &'static str) -> bool {
+        let mut slot = self.lock();
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(owner);
+        true
+    }
+
+    /// Releases the busy place. Called by the thread that leaves the planning, the run or the
+    /// analysis, whatever the end.
+    pub fn release(&self) {
+        *self.lock() = None;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<&'static str>> {
+        self.owner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
 
 /// The page may only load what the executable embeds.
 pub const CONTENT_POLICY: &str =

@@ -31,6 +31,48 @@
   </section>
   <p id="next" hidden></p>
   <button type="button" id="again" data-text="again" hidden></button>
+  <p id="analysisNotYet" hidden></p>
+  <section id="analysis" aria-labelledby="analysisTitle" hidden>
+    <h2 id="analysisTitle" data-text="analysisTitle"></h2>
+    <div id="analysisChoose" hidden>
+      <fieldset id="environments">
+        <legend data-text="envLegend"></legend>
+        <p id="envUnknown" role="note" hidden></p>
+        <div id="envList"></div>
+        <p id="otherPrograms" role="note" hidden></p>
+      </fieldset>
+      <fieldset id="componentFields">
+        <legend data-text="compLegend"></legend>
+        <div id="compGroups"></div>
+      </fieldset>
+      <p id="analysisPromise"></p>
+      <div class="row">
+        <button type="button" id="analysisStart" data-text="analysisStart"></button>
+      </div>
+    </div>
+    <div id="analysisChecking" hidden>
+      <p id="analysisStatus" role="status" aria-live="polite" tabindex="-1" data-text="analysisChecking"></p>
+      <div class="row">
+        <button type="button" id="analysisCancel" data-text="analysisCancel"></button>
+      </div>
+    </div>
+    <div id="needsStart" hidden>
+      <p id="needsStartText" role="alert" tabindex="-1"></p>
+      <div class="row">
+        <button type="button" id="analysisStartStopped" data-text="analysisStartStopped"></button>
+        <button type="button" id="analysisStopBack" data-text="analysisBack"></button>
+      </div>
+    </div>
+    <div id="analysisResult" hidden>
+      <p id="analysisSummary" role="status" aria-live="polite" tabindex="-1"></p>
+      <ul id="analysisNotes" aria-label="Notas / Notes"></ul>
+      <div id="analysisGroups"></div>
+      <div class="row">
+        <button type="button" id="analysisBack" data-text="analysisBack"></button>
+      </div>
+    </div>
+    <p id="analysisError" role="alert"></p>
+  </section>
   <section id="backup" aria-labelledby="backupTitle" hidden>
     <h2 id="backupTitle" data-text="backupTitle"></h2>
     <div id="result" hidden>

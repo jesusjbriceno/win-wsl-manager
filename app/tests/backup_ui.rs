@@ -1041,9 +1041,14 @@ fn the_result_names_the_copies_the_missing_and_what_wsl_said() {
 #[test]
 fn every_error_code_has_words_in_both_languages() {
     let script = include_str!("../ui/app.js");
+    // Only the backup's own words: the analysis part carries the codes of its engine in its
+    // own dictionary (W7), where some codes are intentionally said differently.
+    let start = script.find("const ERRORS = {").expect("the backup's error words");
+    let end = script.find("const ANALYSIS_ERRORS = {").expect("the analysis' own error words");
+    let errors = &script[start..end];
     for code in BACKUP_CODES {
         let needle = format!("'{code}':");
-        assert_eq!(script.matches(&needle).count(), 1, "{code} is missing from the page's error words");
+        assert_eq!(errors.matches(&needle).count(), 1, "{code} is missing from the page's error words");
     }
 }
 

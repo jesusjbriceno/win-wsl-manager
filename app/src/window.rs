@@ -1,8 +1,9 @@
 //! The native window: a WebView2 page served from the executable, with no network port. This
 //! file is only the Windows glue: the thread that draws the window, its close handling (V5),
 //! the keep-awake switch (V4), the end-of-run notification with its tray icon and the taskbar
-//! flash (V9b, V9c), the fixed drive list (V2) and the local time (V2). The backup's state
-//! machine and routes live in `backup_ui.rs`, tested on any system.
+//! flash (V9b, V9c), the fixed drive list (V2) and the local time (V2). The backup's and the
+//! analysis' state machines and routes live in `backup_ui.rs` and `analysis_ui.rs`, tested on
+//! any system; they share one busy place, built here (W6).
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -13,8 +14,10 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
+use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App, Drive, Glue, Request, RunEnd};
-use win_wsl_manager_engine::host::RealHost;
+use win_wsl_manager::Busy;
+use win_wsl_manager_engine::host::{Host, RealHost};
 use wry::http::Response;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
@@ -303,11 +306,24 @@ pub fn open() -> Result<(), String> {
     // The folder of the executable may be read-only.
     let data = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("WinWslManager").join("window"));
     let mut context = WebContext::new(data);
-    let app = Arc::new(App::new(Arc::new(RealHost::default()), glue(window_handle.clone(), tray_shown.clone())));
+    // One host for both changing parts, and one busy place they share (W6): preparing,
+    // running and analysing are decided under one lock, so two requests at the same moment
+    // cannot both start.
+    let host: Arc<dyn Host + Send + Sync> = Arc::new(RealHost::default());
+    let busy = Busy::shared();
+    let app = Arc::new(App::with_busy(
+        host.clone(),
+        glue(window_handle.clone(), tray_shown.clone()),
+        std::env::current_exe().unwrap_or_default(),
+        busy.clone(),
+    ));
+    let analysis_app = Arc::new(AnalysisApp::new(host, busy));
     let app_for_requests = app.clone();
+    let analysis_for_requests = analysis_app.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_asynchronous_custom_protocol("wwm".into(), move |_, request, responder| {
             let app = app_for_requests.clone();
+            let analysis_app = analysis_for_requests.clone();
             std::thread::spawn(move || {
                 let (parts, body) = request.into_parts();
                 let header = |name: &str| parts.headers.get(name).and_then(|value| value.to_str().ok());
@@ -318,7 +334,13 @@ pub fn open() -> Result<(), String> {
                     token: header("x-wwm-token"),
                     body: &body,
                 };
-                let answer = app.reply(request);
+                // The analysis part answers its own routes; everything else is the backup's
+                // and the read-only detection.
+                let answer = if parts.uri.path().starts_with("/api/analysis/") {
+                    analysis_app.reply(request)
+                } else {
+                    app.reply(request)
+                };
                 let response = Response::builder()
                     .status(answer.status)
                     .header("Content-Type", answer.content_type)
@@ -349,6 +371,9 @@ pub fn open() -> Result<(), String> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // Signing out or shutting Windows down is not refused, only closing the window.
                 // During a run the window refuses to close and the page says to cancel first (V5).
+                // An analysis never blocks closing: it simply stops with the program, and the
+                // read-only script inside the environment ends by its own time budget (the
+                // engine's script stops asking before its limit) and writes nothing.
                 if app_for_close.request_close() {
                     remove_tray(&handle_for_loop, &tray_for_loop, true);
                     *flow = ControlFlow::Exit;

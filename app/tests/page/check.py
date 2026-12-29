@@ -65,6 +65,19 @@ DEFAULTS = {
     # Test switches: one refusal for the next changing request, this many dropped
     # connections, this many poisoned state answers, and a drive-list redraw every poll.
     "refuseNext": None, "failPosts": 0, "poison": 0, "freeDrift": False,
+    # The analysis part (W1-W8): its phase, the result or error shown, the environments the
+    # page may offer, and one refusal for the next analysis request.
+    "analysisPhase": "idle", "analysisResult": None, "analysisError": None,
+    "envs": [{"guid": "guid-example-1", "name": "Example-1", "other": False},
+             {"guid": "guid-docker", "name": "docker-helper", "other": True},
+             {"guid": "guid-hostile", "name": HOSTILE, "other": False}],
+    "envUnreadable": False,
+    "analysisRefuseNext": None,
+    # Every start request the page sent, so the checks can read exactly what traveled.
+    "analysisStarts": [],
+    # Test switches of the first screen: no distros, or a WSL that cannot be read; the state
+    # word the inventory reports for the distros (P2: it must not go stale).
+    "noDistros": False, "wslAbsent": False, "wslUnknown": False, "distroState": "Stopped",
 }
 
 S = {}
@@ -98,11 +111,37 @@ def default_result(state):
 
 
 def inventory():
-    distros = [{"name": "Example-1", "is_default": True, "state": "Stopped", "version": "2"},
-               {"name": HOSTILE, "is_default": False, "state": "Stopped", "version": "2"}]
+    if S["wslAbsent"]:
+        return {"windows_host": {"status": "present", "value": {"product_name": "Example OS", "display_version": "26H1", "build": "29999"}},
+                "wsl": {"status": "absent"}}
+    if S["wslUnknown"]:
+        return {"windows_host": {"status": "present", "value": {"product_name": "Example OS", "display_version": "26H1", "build": "29999"}},
+                "wsl": {"status": "unknown", "reason": "fake"}}
+    distros = [] if S["noDistros"] else [{"name": "Example-1", "is_default": True, "state": S["distroState"], "version": "2"},
+                                         {"name": HOSTILE, "is_default": False, "state": S["distroState"], "version": "2"}]
     return {"windows_host": {"status": "present", "value": {"product_name": "Example OS", "display_version": "26H1", "build": "29999"}},
             "wsl": {"status": "present", "value": {"version": {"status": "present", "value": "3.0.0.0"},
                                                    "distros": {"status": "present", "value": distros}}}}
+
+
+# The component groups of the engine, as the analysis state carries them (W2).
+GROUPS = [
+    {"id": "basic", "default": True, "tools": ["bash", "git", "curl", "wget", "jq"]},
+    {"id": "terminal", "default": False,
+     "tools": ["ripgrep", "fd", "fzf", "zoxide", "eza", "starship", "lazygit", "delta", "fastfetch", "ghostty", "nerd-font"]},
+    {"id": "development", "default": False, "tools": ["node", "npm", "python3", "pip3", "go", "dotnet", "opencode"]},
+    {"id": "editor", "default": False, "tools": ["neovim"]},
+]
+
+
+def analysis_state_json():
+    return json.dumps({"token": TOKEN, "phase": S["analysisPhase"], "groups": GROUPS,
+                       "result": S["analysisResult"], "error": S["analysisError"],
+                       "checking": None}).encode()
+
+
+def environments_json():
+    return json.dumps({"ok": True, "unreadable": S["envUnreadable"], "environments": S["envs"]}).encode()
 
 
 def state_json():
@@ -126,7 +165,9 @@ def apply_control(**kw):
         reset()
     for key in ("phase", "preview", "progress", "result", "error", "blocked", "drives",
                 "drivesKnown", "closeRequested", "refuseNext", "failPosts", "poison",
-                "freeDrift", "elapsed", "planDistros", "planId"):
+                "freeDrift", "elapsed", "planDistros", "planId", "analysisPhase",
+                "analysisResult", "analysisError", "envs", "envUnreadable",
+                "analysisRefuseNext", "noDistros", "wslAbsent", "wslUnknown", "distroState"):
         if key in kw:
             S[key] = kw[key]
     phase = S["phase"]
@@ -177,6 +218,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "application/json; charset=utf-8", json.dumps(inventory()).encode())
         if path == "/api/backup/state":
             return self.reply(200, "application/json; charset=utf-8", state_json())
+        if path == "/api/analysis/state":
+            return self.reply(200, "application/json; charset=utf-8", analysis_state_json())
+        if path == "/api/analysis/environments":
+            return self.reply(200, "application/json; charset=utf-8", environments_json())
         self.reply(404, "text/plain; charset=utf-8", b"")
 
     def do_POST(self):
@@ -185,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8", "replace")
         if path == "/__control":
             return self.reply(200, "application/json; charset=utf-8", json.dumps(apply_control(**json.loads(body))).encode())
-        if not path.startswith("/api/backup/"):
+        if not path.startswith("/api/backup/") and not path.startswith("/api/analysis/"):
             return self.reply(404, "text/plain; charset=utf-8", b"")
         if S["failPosts"]:
             S["failPosts"] -= 1
@@ -193,11 +238,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not token_ok(self):
             return self.reply(403, "application/json; charset=utf-8", refused("refused"))
+        if path.startswith("/api/analysis/"):
+            return self.reply(200, "application/json; charset=utf-8", self.analysis_post(path[len("/api/analysis/"):], body))
         if S["refuseNext"]:
             code, S["refuseNext"] = S["refuseNext"], None
             return self.reply(200, "application/json; charset=utf-8", refused(code))
         answer = self.backup_post(path[len("/api/backup/"):], body)
         return self.reply(200, "application/json; charset=utf-8", answer)
+
+    def analysis_post(self, action, body):
+        if action == "start":
+            if S["analysisRefuseNext"]:
+                code, S["analysisRefuseNext"] = S["analysisRefuseNext"], None
+                return refused(code)
+            # The page may send only the GUID, known ids and the consent (W7): whatever else
+            # travels is recorded, and the checks read it.
+            S["analysisStarts"].append(json.loads(body or "{}"))
+            S["analysisPhase"] = "checking"
+            return json.dumps({"ok": True}).encode()
+        if action == "cancel":
+            S["analysisPhase"] = "idle"
+            S["analysisResult"] = None
+            S["analysisError"] = None
+            return json.dumps({"ok": True}).encode()
+        return refused("refused")
 
     def backup_post(self, action, body):
         if action == "preview":
@@ -406,6 +470,11 @@ def check(condition, message):
 def words(browser, lang, code):
     """The page's own words for a code, read from the real page script."""
     return browser.evaluate(f"ERRORS[{code!r}][{0 if lang == 'es' else 1}]")
+
+
+def tc(browser, expression):
+    """One call into the page's own texts, evaluated whole (some texts are functions)."""
+    return browser.evaluate(f"TEXTS[document.documentElement.lang].{expression}")
 
 
 def text_of(browser, ident):
@@ -686,6 +755,391 @@ def c_no_horizontal_scroll_at_420(browser, lang):
         browser.call("Emulation.clearDeviceMetricsOverride")
 
 
+# --- The analysis of one environment (T5a, W1-W8) --------------------------------
+
+def analysis_words(browser, lang, code):
+    """The page's own words for an analysis code, read from the real page script."""
+    return browser.evaluate(f"analysisWords({code!r})")
+
+
+def group_of(tool):
+    return next(group["id"] for group in GROUPS if tool in group["tools"])
+
+
+def needs_start_result(ticked):
+    """The JSON the real engine answers for a stopped environment (engine/src/analysis.rs):
+    the chosen components, every one not-checked."""
+    return {"guid": "guid-example-1", "name": "Example-1", "state": "needs-start", "started": False,
+            "defaultUserRoot": False, "loginShell": "unknown",
+            "tools": [{"id": one, "group": group_of(one), "state": "not-checked", "version": None,
+                       "origin": None, "notes": [], "configs": [], "copies": []} for one in ticked]}
+
+
+def analysis_result():
+    """A result with one component in every state, notes, copies and configs (W5)."""
+    return {"guid": "guid-example-1", "name": "Example-1", "state": "analysed", "started": True,
+            "defaultUserRoot": False, "loginShell": "failed",
+            "tools": [
+                {"id": "git", "group": "basic", "state": "ready", "version": "2.43.0", "origin": "apt", "notes": ["git-no-name", "git-no-email"], "configs": [], "copies": []},
+                {"id": "bash", "group": "basic", "state": "ready", "version": "5.2.1", "origin": "user folder", "notes": [], "configs": [], "copies": ["Homebrew", "snap"]},
+                {"id": "curl", "group": "basic", "state": "old", "version": "1.0.0", "origin": "apt", "notes": [], "configs": [], "copies": ["NVM"]},
+                {"id": "jq", "group": "basic", "state": "missing", "version": None, "origin": None, "notes": [], "configs": [], "copies": []},
+                {"id": "fd", "group": "terminal", "state": "not-found-by-terminal", "version": None, "origin": "user folder", "notes": [], "configs": [], "copies": []},
+                {"id": "node", "group": "development", "state": "not-checked", "version": None, "origin": None, "notes": ["loaded-by-shell"], "configs": [], "copies": []},
+                {"id": "dotnet", "group": "development", "state": "not-checked", "version": None, "origin": None, "notes": ["dotnet-no-sdk"], "configs": [], "copies": []},
+                {"id": "neovim", "group": "editor", "state": "ready", "version": "0.10.2", "origin": "system", "notes": ["nvim-configs"], "configs": ["my-setup", "all-in-one"], "copies": []},
+            ]}
+
+
+def c_analysis_offered_by_the_real_state(browser, lang):
+    """W1: offered only with distros, next to the backup, with what is not built yet as text."""
+    control(browser, reset=True)
+    check(browser.wait("!document.getElementById('analysis').hidden"), "the analysis did not show with distros")
+    check(browser.evaluate("!document.getElementById('backup').hidden"), "the backup disappeared when the analysis appeared")
+    check(browser.evaluate("document.getElementById('analysisTitle').textContent === TEXTS[document.documentElement.lang].analysisTitle"),
+          "the review heading did not show")
+    not_yet = browser.evaluate("document.getElementById('analysisNotYet').textContent")
+    check(TEXTS(browser, "createNotYet") in not_yet and TEXTS(browser, "installNotYet") in not_yet,
+          f"the not-available choices were not said as text: {not_yet}")
+    check(not browser.evaluate("!!document.querySelector('#analysisNotYet button')"), "a not-available choice became a button")
+    # Without distros, or with WSL absent or unreadable, nothing is offered: the page learns
+    # the new state when the user asks it to check again (W1). The not-available text stays,
+    # as text, in every ready state (W1).
+    control(browser, reset=True, noDistros=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered without distros")
+    check(browser.wait("!document.getElementById('analysisNotYet').hidden && document.getElementById('analysisNotYet').getClientRects().length > 0 && document.getElementById('analysisNotYet').textContent.indexOf(TEXTS[document.documentElement.lang].createNotYet) === 0"),
+          "the not-available text did not show without environments")
+    control(browser, reset=True, wslAbsent=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered without WSL")
+    check(browser.wait("!document.getElementById('analysisNotYet').hidden && document.getElementById('analysisNotYet').getClientRects().length > 0"), "the not-available text did not show without WSL")
+    control(browser, reset=True, wslUnknown=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered with an unreadable WSL")
+    check(browser.wait("!document.getElementById('analysisNotYet').hidden && document.getElementById('analysisNotYet').getClientRects().length > 0"), "the not-available text did not show with an unreadable WSL")
+    # And the page goes back to its own real state for the checks that follow.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("!document.getElementById('analysis').hidden && !document.getElementById('backup').hidden"),
+          "the page did not go back to the distros")
+
+
+def c_analysis_chooser_steps(browser, lang):
+    """W2: environment with its state word and default mark, other programs apart, one tick
+    per component in four groups with all/none per group."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("!document.getElementById('envList').hidden && document.getElementById('envList').children.length >= 1"),
+          "the environment chooser never filled")
+    radios = browser.evaluate("Array.from(document.querySelectorAll('#envList input')).map(i => i.value)")
+    check(radios == ["guid-example-1", "guid-hostile"], f"the environments of other programs became choices: {radios}")
+    check(browser.evaluate("document.querySelector('#envList input').checked"), "the default environment was not preselected")
+    labels = browser.evaluate("Array.from(document.querySelectorAll('#envList label')).map(l => l.textContent)")
+    state_word = browser.evaluate("TEXTS[document.documentElement.lang].states.Stopped")
+    check(all(state_word in label for label in labels), f"the state word of the environment was missing: {labels}")
+    check(TEXTS(browser, "isDefault") in labels[0], f"the default mark was missing: {labels[0]}")
+    others = browser.evaluate("document.getElementById('otherPrograms').textContent")
+    check("docker-helper" in others and TEXTS(browser, "otherPrograms") in others, f"the other programs were not explained apart: {others}")
+    check(not browser.evaluate("!!document.querySelector('#otherPrograms input')"), "an environment of another program became a choice")
+    # One tick per component, four groups, the basic one ticked by default.
+    ticks = browser.evaluate("Array.from(document.querySelectorAll('#compGroups input')).map(i => i.dataset.id)")
+    expected = [tool for group in GROUPS for tool in group["tools"]]
+    check(sorted(ticks) == sorted(expected), f"the ticks are not one per component: {ticks}")
+    checked = browser.evaluate("Array.from(document.querySelectorAll('#compGroups input:checked')).map(i => i.dataset.id)")
+    check(sorted(checked) == sorted(GROUPS[0]["tools"]), f"the defaults were wrong: {checked}")
+    heads = browser.evaluate("Array.from(document.querySelectorAll('#compGroups legend')).map(l => l.textContent)")
+    check(heads == [TEXTS(browser, "groupNames")[group["id"]] for group in GROUPS], f"the group names are wrong: {heads}")
+    # All/none per group, without losing the ticks of the others.
+    try:
+        browser.evaluate("document.querySelector('#compGroups button[data-action=none][data-group=basic]').click()")
+        check(browser.evaluate("Array.from(document.querySelectorAll('#compGroups input:checked')).length") == 0, "none did not clear its group")
+        browser.evaluate("document.querySelector('#compGroups button[data-action=all][data-group=terminal]').click()")
+        checked = browser.evaluate("Array.from(document.querySelectorAll('#compGroups input:checked')).map(i => i.dataset.id)")
+        check(sorted(checked) == sorted(GROUPS[1]["tools"]), f"all did not tick its group alone: {checked}")
+        browser.evaluate("document.querySelector('#compGroups button[data-action=all][data-group=basic]').click()")
+    finally:
+        # Leave the defaults for the checks that follow.
+        browser.evaluate("document.querySelector('#compGroups button[data-action=none][data-group=terminal]').click()")
+
+
+def c_analysis_promise_start_cancel_and_busy(browser, lang):
+    """W3 and W6: what the page says before starting, the cancel of its own, and the words
+    when something else is already running."""
+    control(browser, reset=True)
+    check(browser.wait("!document.getElementById('analysisPromise').hidden"), "the promise did not show before starting")
+    promise = browser.evaluate("document.getElementById('analysisPromise').textContent")
+    check(TEXTS(browser, "promiseNoChange") in promise, "the promise did not say that nothing is installed or changed")
+    check(TEXTS(browser, "promiseOwnUser") in promise, "the promise did not say that the environment's own user runs their start-up files")
+    check(TEXTS(browser, "promiseTime") in promise, "the promise did not say how long it can take")
+    start_button = browser.evaluate("document.getElementById('analysisStart').textContent")
+    check(start_button == TEXTS(browser, "analysisStart"), "the start button did not show its words")
+    clicked(browser, "#analysisStart")
+    check(browser.wait("document.getElementById('analysisChecking').hidden === false"), "the checking state never showed")
+    starts = control_state(browser)["analysisStarts"]
+    check(len(starts) == 1, f"the start request did not arrive: {starts}")
+    check(browser.evaluate("document.activeElement && document.activeElement.id === 'analysisStatus'"),
+          f"the focus left the checking state: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+    cancel_button = browser.evaluate("document.getElementById('analysisCancel').textContent")
+    check(cancel_button == TEXTS(browser, "analysisCancel"), "the cancel button did not show its words")
+    clicked(browser, "#analysisCancel")
+    check(browser.wait("document.getElementById('analysisChecking').hidden && !document.getElementById('analysisChoose').hidden"),
+          "cancelling did not go back to the chooser")
+    check(browser.evaluate("document.getElementById('analysisError').textContent === ''"), "a cancel showed an error")
+    # One analysis at a time, and never together with a backup: the refusal has words (W6).
+    control(browser, analysisRefuseNext="busy")
+    settle(browser)
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'busy')!r}"),
+          "the busy refusal was not visible with its words")
+
+
+def c_analysis_needs_start_consent(browser, lang):
+    """W4: a stopped environment is explained, the consent is one request for one
+    environment, the ids the user chose survive a language change and a redraw, and going
+    back cancels."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    # The user ticks one component beyond the defaults before starting.
+    browser.evaluate("document.querySelector('#compGroups input[data-id=neovim]').click()")
+    try:
+        clicked(browser, "#analysisStart")
+        check(browser.wait("document.getElementById('analysisChecking').hidden === false"), "the analysis did not start")
+        chosen = sorted(control_state(browser)["analysisStarts"][0]["ids"])
+    # The stopped environment comes back with the components the user chose, exactly as the
+    # real engine answers (every one not-checked).
+        control(browser, analysisPhase="done", analysisResult=needs_start_result(chosen))
+        check(browser.wait("!document.getElementById('needsStart').hidden"), "the needs-start explanation never showed")
+        text = browser.evaluate("document.getElementById('needsStartText').textContent")
+        check(TEXTS(browser, "needsStartExplain") in text and TEXTS(browser, "needsStartAsk") in text, f"the explanation was incomplete: {text}")
+        check(browser.evaluate("document.getElementById('analysisResult').hidden"), "an empty needs-start result was drawn")
+        # A language change must not lose or swap what the user chose.
+        clicked(browser, f'[data-lang="{"en" if lang == "es" else "es"}"]')
+        check(browser.wait("!document.getElementById('needsStart').hidden"), "the explanation was lost by the language change")
+        clicked(browser, "#analysisStartStopped")
+        check(browser.wait("document.getElementById('analysisChecking').hidden === false"), "continuing did not start the analysis")
+        starts = control_state(browser)["analysisStarts"]
+        check(len(starts) == 2 and starts[1]["allowStart"] is True, f"the consent did not travel with the request: {starts}")
+        check(starts[1]["guid"] == "guid-example-1", f"the consent went to another environment: {starts}")
+        check(sorted(starts[1]["ids"]) == chosen, f"the original choice was lost or swapped: {starts[1]} vs {chosen}")
+        # The consent was spent: asked again, the page shows the explanation once more, and the
+        # next request carries its own consent.
+        control(browser, analysisPhase="done", analysisResult=needs_start_result(chosen))
+        check(browser.wait("!document.getElementById('needsStart').hidden"), "the explanation did not come back for a new request")
+        clicked(browser, "#analysisStartStopped")
+        starts = control_state(browser)["analysisStarts"]
+        check(len(starts) == 3 and starts[2]["allowStart"] is True, f"the second consent did not travel: {starts}")
+        # Going back is a cancel, without a result or an error.
+        control(browser, analysisPhase="done", analysisResult=needs_start_result(chosen))
+        settle(browser)
+        clicked(browser, "#analysisStopBack")
+        check(browser.wait("document.getElementById('needsStart').hidden && !document.getElementById('analysisChoose').hidden"),
+              "going back did not return to the chooser")
+    finally:
+        set_language(browser, lang)
+        browser.evaluate("document.querySelector('#compGroups input[data-id=neovim]')?.click()")
+
+
+def c_analysis_result_words_signs_and_summary(browser, lang):
+    """W5: one word and one sign per state, version, origin, other copies and notes in plain
+    words, a summary count, and why 'not checked' is not 'missing'."""
+    control(browser, reset=True, analysisPhase="done", analysisResult=analysis_result())
+    check(browser.wait("!document.getElementById('analysisResult').hidden"), "the result never showed")
+    body_text = body(browser)
+    words_by_state = TEXTS(browser, "stateWords")
+    signs = browser.evaluate("TEXTS[document.documentElement.lang].stateSigns")
+    rows = browser.evaluate("Array.from(document.querySelectorAll('#analysisGroups li')).map(li => li.textContent)")
+    check(len(rows) == 8, f"the rows are not one per component: {rows}")
+    # A word and a sign per state, never colour alone: every row carries both.
+    for tool in analysis_result()["tools"]:
+        name = browser.evaluate(f"TEXTS[document.documentElement.lang].tools[{tool['id']!r}]") or tool["id"]
+        row = next(one for one in rows if name in one)
+        check(words_by_state[tool["state"]] in row, f"the state word of {tool['id']} is missing: {row}")
+        check(signs[tool["state"]] in row, f"the sign of {tool['state']} is missing: {row}")
+    # The exact words of the task, in Spanish (and their English pair in the English run).
+    for state in words_by_state:
+        check(words_by_state[state] in body_text, f"the word for {state} did not show")
+    check(tc(browser, "version('2.43.0')") in body_text, "the version did not show")
+    check(tc(browser, "origin('apt')") in body_text, "the origin did not show")
+    check(("Viene del sistema" if lang == "es" else "Comes from the system") in body_text, "the system origin reads badly")
+    check(tc(browser, "copies('Homebrew, snap')") in body_text, "the other copies did not show")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].gitNoName") == ("A Git le falta tu nombre." if lang == "es" else "Git is missing your name."),
+          f"the git-no-name wording is wrong: {browser.evaluate('TEXTS[document.documentElement.lang].gitNoName')}")
+    started = browser.evaluate("TEXTS[document.documentElement.lang].startedNote")
+    check("no lo detiene" in started if lang == "es" else "does not stop it" in started,
+          f"the started note claims the environment is stopped again: {started}")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].loadedByShell.indexOf('NVM')") == -1,
+          "the loaded-by-shell note explains more than the engine proves")
+    check(browser.evaluate("document.getElementById('analysisNotes').getAttribute('aria-label')") == tc(browser, "notesLabel"),
+          "the notes label did not follow the language")
+    check(tc(browser, "gitNoName") in body_text, "the git-no-name note did not show")
+    check(tc(browser, "gitNoEmail") in body_text, "the git-no-email note did not show")
+    check(tc(browser, "loadedByShell") in body_text, "the loaded-by-shell note did not show")
+    check(tc(browser, "dotnetNoSdk") in body_text, "the dotnet-no-sdk note did not show")
+    check(tc(browser, "nvimConfigs('my-setup, all-in-one')") in body_text, "the Neovim configurations did not show")
+    check(TEXTS(browser, "startedNote") in body_text, "the started note did not show (W5: a started environment is said)")
+    check(TEXTS(browser, "shellFailedNote") in body_text, "the failed-shell note did not show (W5: a failed shell is said)")
+    check(TEXTS(browser, "notCheckedNote") in body_text, "the not-checked note did not say why it is not 'missing'")
+    # The summary counts every state once, and only the ones present.
+    counts = {}
+    for tool in analysis_result()["tools"]:
+        counts[tool["state"]] = counts.get(tool["state"], 0) + 1
+    order = ["ready", "old", "not-found-by-terminal", "missing", "not-checked"]
+    expected = " \u00b7 ".join(f"{TEXTS(browser, 'summaryLabels')[state]}: {counts[state]}" for state in order if state in counts)
+    summary = browser.evaluate("document.getElementById('analysisSummary').textContent")
+    check(summary == expected, f"the summary is wrong: {summary!r} != {expected!r}")
+
+
+def c_analysis_codes_and_notes_have_words(browser, lang):
+    """Every code the analysis can answer with, and every note of the engine, has a sentence
+    in this language; every component has a plain name."""
+    codes = ["nothing-chosen", "unknown-id", "unknown-distro", "registry-unreadable", "state-unreadable",
+             "distro-changed", "cancelled", "refused", "busy", "internal-error", "no-connection"]
+    for code in codes:
+        sentence = analysis_words(browser, lang, code)
+        check(isinstance(sentence, str) and len(sentence) > 10, f"the code {code} has no sentence in {lang}")
+    notes = ["loaded-by-shell", "git-no-name", "git-no-email", "dotnet-no-sdk", "nvim-configs"]
+    for note in notes:
+        sentence = browser.evaluate(f"noteWords({note!r}, [])")
+        check(isinstance(sentence, str) and len(sentence) > 10, f"the note {note} has no sentence in {lang}")
+    tools = browser.evaluate("Object.keys(TEXTS[document.documentElement.lang].tools)")
+    expected = [tool for group in GROUPS for tool in group["tools"]]
+    check(sorted(tools) == sorted(expected), f"a component has no plain name in {lang}: {sorted(set(expected) - set(tools))}")
+    names = browser.evaluate("Array.from(document.querySelectorAll('#compGroups label')).map(l => l.textContent)")
+    for tool in expected:
+        name = browser.evaluate(f"TEXTS[document.documentElement.lang].tools[{tool!r}]")
+        check(any(name in one for one in names), f"the name of {tool} did not show in the chooser")
+
+
+def c_analysis_start_sends_only_what_is_allowed(browser, lang):
+    """W7: the page sends only the GUID, known ids and the consent; names and Docker's
+    environments never travel, and a hostile name stays text."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the environment chooser never filled")
+    clicked(browser, "#analysisStart")
+    check(browser.wait("document.getElementById('analysisChecking').hidden === false"), "the analysis did not start")
+    starts = control_state(browser)["analysisStarts"]
+    check(len(starts) == 1, f"one request was expected: {starts}")
+    check(set(starts[0].keys()) == {"guid", "ids", "allowStart"}, f"the page sent more than GUID, ids and consent: {starts[0]}")
+    known = [tool for group in GROUPS for tool in group["tools"]]
+    check(all(one in known for one in starts[0]["ids"]), f"an unknown id travelled: {starts[0]}")
+    check(starts[0]["guid"] == "guid-example-1", f"the chosen GUID did not travel: {starts[0]}")
+    check("docker-helper" not in json.dumps(starts), "the environments of other programs travelled")
+    # The hostile name of the chooser stays text, never HTML.
+    check(HOSTILE in browser.evaluate("document.getElementById('envList').textContent"), "the hostile name did not appear as text")
+    check(browser.evaluate("window.__pwned === undefined && !document.querySelector('#analysis img, #analysis script')"),
+          "a hostile name became HTML")
+    # And the result carries no paths either: the page only reads what the state brings.
+    control(browser, analysisPhase="done", analysisResult=analysis_result())
+    check(browser.wait("!document.getElementById('analysisResult').hidden"), "the result did not show")
+    check(browser.evaluate("window.__pwned === undefined"), "the result turned into HTML")
+
+
+def c_analysis_420_and_focus(browser, lang):
+    """W8: the result fits at 420 px and the focus is kept from the result into the chooser."""
+    control(browser, reset=True, analysisPhase="done", analysisResult=analysis_result())
+    check(browser.wait("!document.getElementById('analysisResult').hidden"), "the result did not show")
+    browser.call("Emulation.setDeviceMetricsOverride", width=420, height=800, deviceScaleFactor=1, mobile=False)
+    try:
+        time.sleep(1.2)
+        check(browser.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"),
+              f"horizontal scroll at 420 px: {browser.evaluate('document.documentElement.scrollWidth')}")
+    finally:
+        browser.call("Emulation.clearDeviceMetricsOverride")
+    # Going back keeps the keyboard in the page.
+    clicked(browser, "#analysisBack")
+    check(browser.wait("!document.getElementById('analysisChoose').hidden"), "going back did not return to the chooser")
+    check(browser.evaluate("!!document.activeElement && document.getElementById('analysis').contains(document.activeElement)"),
+          "the focus was lost after going back")
+
+
+def c_analysis_environments_are_reread_and_the_choice_is_kept(browser, lang):
+    """P2/W2: every check reads the environments again, the state words and the default mark
+    follow the inventory, and the user's choice survives when the environment still exists."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("!document.getElementById('envList').hidden && document.getElementById('envList').children.length >= 1"),
+          "the chooser never filled")
+    clicked(browser, 'input[name="analysisEnv"][value="guid-example-1"]')
+    # A new environment appears and the removed one goes away, after the user checks again.
+    control(browser, envs=[{"guid": "guid-example-1", "name": "Example-1", "other": False},
+                           {"guid": "guid-example-2", "name": "Example-2", "other": False}],
+            distroState="Running")
+    clicked(browser, "#again")
+    check(browser.wait("Array.from(document.querySelectorAll('#envList input')).map(i => i.value).join(',') === 'guid-example-1,guid-example-2'"),
+          "the list was not read again")
+    check(browser.evaluate("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value") == "guid-example-1",
+          "the user's choice was lost by the refresh")
+    state_word = browser.evaluate("TEXTS[document.documentElement.lang].states.Running")
+    check(state_word in browser.evaluate("document.getElementById('envList').textContent"), "the state word went stale")
+    # The chosen environment disappeared: the default is offered again, never a stale choice.
+    control(browser, envs=[{"guid": "guid-example-2", "name": "Example-2", "other": False}])
+    clicked(browser, "#again")
+    check(browser.wait("Array.from(document.querySelectorAll('#envList input')).map(i => i.value).join(',') === 'guid-example-2' && document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-2'"),
+          "the default was not offered when the chosen environment disappeared")
+    check(browser.evaluate("Array.from(document.querySelectorAll('#envList label')).map(l => l.textContent).every(t => t.indexOf('Example-1') === -1)"),
+          "a removed environment stayed on the page")
+
+
+def c_analysis_ticks_and_choice_survive_language_and_back(browser, lang):
+    """P3/W2: the ticks and the focus survive a language change, and going back from a result
+    keeps the ticks and the chosen environment."""
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    browser.evaluate("document.querySelector('#compGroups input[data-id=node]').focus()")
+    browser.evaluate("document.querySelector('#compGroups input[data-id=node]').click()")
+    try:
+        # The user changes the language with its button, so the focus follows the click; what
+        # must survive is the tick.
+        other = "en" if lang == "es" else "es"
+        clicked(browser, f'[data-lang="{other}"]')
+        check(browser.evaluate("document.querySelector('#compGroups input[data-id=node]').checked"),
+              "the tick was lost when the language changed")
+        check(browser.evaluate("!!document.activeElement && document.activeElement.closest('.languages') !== null"),
+              f"the focus was lost when the language changed: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+        # Back from a result: the ticks and the environment stay.
+        control(browser, analysisPhase="done", analysisResult=analysis_result())
+        check(browser.wait("!document.getElementById('analysisResult').hidden"), "the result did not show")
+        clicked(browser, "#analysisBack")
+        check(browser.wait("!document.getElementById('analysisChoose').hidden"), "going back did not return to the chooser")
+        check(browser.evaluate("document.querySelector('#compGroups input[data-id=node]').checked"), "the ticks were lost by going back")
+        state = browser.evaluate("JSON.stringify({checked: (document.querySelector('input[name=\"analysisEnv\"]:checked') || {}).value, list: document.getElementById('envList').textContent.slice(0, 80)})")
+        check('"checked":"guid-example-1"' in state,
+              f"the chosen environment was lost by going back: {state}")
+    finally:
+        set_language(browser, lang)
+        browser.evaluate("document.querySelector('#compGroups input[data-id=node]')?.click()")
+
+
+def c_analysis_busy_words_are_true_in_both_directions(browser, lang):
+    """P5/W6: the busy words hold when a backup or its preparation refuses an analysis, and
+    the other way around, in both languages."""
+    busy = words(browser, lang, "busy")
+    if lang == "es":
+        check("copia" in busy and "an\u00e1lisis" in busy, f"the busy words are not true for both parts: {busy}")
+    else:
+        low = busy.lower()
+        check("backup" in low and "analysis" in low, f"the busy words are not true for both parts: {busy}")
+    # Backup direction: the analysis is refused while a backup is on.
+    control(browser, reset=True, analysisRefuseNext="busy")
+    settle(browser)
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {busy!r}"),
+          "the busy refusal did not show for the analysis")
+    # Analysis direction: the backup is refused while an analysis is on.
+    control(browser, refuseNext="busy", analysisPhase="checking")
+    settle(browser)
+    clicked(browser, "#backupOpen")
+    check(browser.wait(f"document.getElementById('backupError').textContent === {busy!r}"),
+          "the busy refusal did not show for the backup")
+
+
 CHECKS = [
     (c_chosen_drive_kept_across_refreshes, "chosen drive kept across refreshes"),
     (c_tick_required_for_each_preview, "tick required for each preview"),
@@ -703,6 +1157,17 @@ CHECKS = [
     (c_acl_notes, "ACL notes"),
     (c_hostile_names_as_text, "hostile names as text"),
     (c_no_horizontal_scroll_at_420, "no horizontal scroll at 420 px"),
+    (c_analysis_offered_by_the_real_state, "analysis offered by the real state"),
+    (c_analysis_chooser_steps, "analysis chooser steps"),
+    (c_analysis_promise_start_cancel_and_busy, "analysis promise, start, cancel and busy"),
+    (c_analysis_needs_start_consent, "analysis needs-start consent"),
+    (c_analysis_environments_are_reread_and_the_choice_is_kept, "analysis environments reread and choice kept"),
+    (c_analysis_ticks_and_choice_survive_language_and_back, "analysis ticks survive language and back"),
+    (c_analysis_busy_words_are_true_in_both_directions, "analysis busy words true in both directions"),
+    (c_analysis_result_words_signs_and_summary, "analysis result words, signs and summary"),
+    (c_analysis_codes_and_notes_have_words, "analysis codes and notes have words"),
+    (c_analysis_start_sends_only_what_is_allowed, "analysis sends only GUID, ids and consent"),
+    (c_analysis_420_and_focus, "analysis at 420 px and focus"),
 ]
 
 
