@@ -12,8 +12,8 @@
 //! answer, time out, error) — never read as `not-offered`. The result also says whether
 //! apt-get exists (J1), whether the default user is root and whether sudo exists (J5), and
 //! counts apt's own simulation of what would be added, updated and REMOVED — a simulation
-//! that fails or wants to remove something is said, never hidden. The official source is
-//! decided from the origin data apt itself gives, so mirrors work and PPAs and vendors'
+//! that fails or wants to remove something is said, never hidden. Official is the
+//! ORIGIN of the version's source, never its Label, so mirrors work and PPAs and vendors'
 //! repositories do not count. `previewId` covers GUID, name, ids, packages and versions (J3).
 
 use crate::analysis::{self, other_program, Limits, ToolState};
@@ -94,9 +94,15 @@ if have sudo; then out sudo 1; else out sudo 0; fi
 ## nothing.
 lists_dir=/var/lib/apt/lists
 offlist=0
+## M1: each indextargets block pairs its DESCRIPTION — exactly the source line
+## `apt-cache policy` prints under a version, after its priority — with its ORIGIN. The
+## official descriptions are collected here; every block (MetaKey) resets its own fields,
+## so a stale `Filename:` from another block proves nothing.
 if have apt-get; then
   origin=
   pending=
+  desc=
+  offdesc=
   its=$(apt-get indextargets 2>/dev/null)
   nl='
 '
@@ -105,7 +111,9 @@ if have apt-get; then
   set -f
   for line in $its; do
     case $line in
+      'MetaKey: '*) pending=; desc= ;;
       'Filename: '*) pending=${line#Filename: } ;;
+      'Description: '*) desc=${line#Description: } ;;
       'Origin: '*)
         origin=${line#Origin: }
         if [ "$origin" = Ubuntu ] || [ "$origin" = Debian ]; then
@@ -117,6 +125,7 @@ if have apt-get; then
             fi
           done
           set -f
+          [ -n "$desc" ] && offdesc="$offdesc$desc$nl"
         fi ;;
     esac
   done
@@ -125,22 +134,48 @@ if have apt-get; then
 fi
 if [ "$offlist" = 1 ]; then out offlist 1; else out offlist 0; fi
 
-## Is one origin label exactly Ubuntu or Debian? The label is what stands before the first
-## colon (`Ubuntu:26.04/resolute`, `Docker CE:resolute`, `LP-PPA-name:noble`); one line may
-## carry several origins, comma-separated (K6).
-official_origin() (
-  o=$1
-  o=${o# }
-  o=${o% }
-  case $o in
-    Ubuntu:*|Debian:*|Ubuntu|Debian) return 0 ;;
-  esac
-  return 1
+## Official (M1): a source is official when its Origin field is exactly Ubuntu or Debian —
+## the Label apt prints in `Inst` proves nothing. Reads one pkg<TAB>version pair per line
+## on stdin (the packages come as $1), asks `apt-cache policy` ONCE, and prints the pairs
+## whose version has a source line that is an official description.
+pol_official() (
+  pairs=$(cat)
+  [ -n "$pairs" ] || return 0
+  oldifs=$IFS
+  IFS=$nl
+  set -f
+  pol=$(apt-cache policy -- $1 2>/dev/null)
+  curpkg=
+  curver=
+  for line in $pol; do
+    t=${line#"${line%%[! ]*}"}
+    case $t in
+      '*** '*) t=${t#'*** '} ;;
+      *' '*) ;;
+      *:*) curpkg=${t%:}; curver=; continue ;;
+    esac
+    f1=${t%% *}
+    rest=${t#* }
+    [ "$rest" = "$t" ] && rest=
+    case "$nl$pairs$nl" in
+      *"$nl$curpkg$tab$curver$nl"*)
+        case "$nl$offdesc" in
+          *"$nl$rest$nl"*) printf '%s\n' "$curpkg" ;;
+        esac ;;
+    esac
+    case $rest in
+      *[!0-9-]*) ;;
+      *) curver=$f1 ;;
+    esac
+  done
+  set +f
+  IFS=$oldifs
 )
 
 ## One package's answer from what apt itself would install: the package's own `Inst` line
-## of a simulation carries exactly the version and origins apt would use (K2). `offer` with
-## the version when an origin is official, `third` when the candidate comes from another
+## of a simulation carries exactly the version apt would use (K2). `offer` with the version
+## when the version's source lines are official (M1, via pol_official), `third` when the
+## candidate comes from another
 ## source, `absent` when an official archive was read and lacks it, `present` when it is
 ## installed already, or `unknown` when apt cannot answer honestly (K7).
 ask() (
@@ -166,18 +201,8 @@ ask() (
     inner=${inner%\)*}
     inner=${inner% \[*}
     version=${inner%% *}
-    origins=${inner#* }
-    official=0
-    oldifs=$IFS
-    IFS=,
-    for o in $origins; do
-      if official_origin "$o"; then
-        official=1
-        break
-      fi
-    done
-    IFS=$oldifs
-    if [ "$official" = 1 ]; then
+    official=$(printf '%s\t%s\n' "$1" "$version" | pol_official "$1")
+    if [ -n "$official" ]; then
       printf 'offer\t%s\t%s\n' "$1" "$version"
     else
       printf 'third\t%s\n' "$1"
@@ -286,6 +311,8 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
     st=$?
     thirdextra=
     sumline=
+    pairs=
+    pkgs=
     oldifs=$IFS
     IFS=$nl
     set -f
@@ -293,23 +320,24 @@ if [ "$offlist" = 1 ] && have apt-cache && have dpkg; then
       case $line in
         'Inst '*)
           inner=${line#Inst }
+          pkg=${inner%% *}
+          pairs="$pairs$pkg$tab"
+          pkgs="$pkgs$pkg$nl"
           inner=${inner#*"("}
           inner=${inner%\)*}
           inner=${inner% \[*}
-          origins=${inner#* }
-          official=0
-          oldifs2=$IFS
-          IFS=,
-          for o in $origins; do
-            if official_origin "$o"; then
-              official=1
-              break
-            fi
-          done
-          IFS=$oldifs2
-          [ "$official" = 1 ] || thirdextra=1 ;;
+          pairs="$pairs${inner%% *}$nl" ;;
         *[0-9]' upgraded'*)
           sumline=$line ;;
+      esac
+    done
+    extras=
+    [ -n "$pairs" ] && extras=$(printf '%s\n' "$pairs" | pol_official "$pkgs")
+    for line in $pairs; do
+      pkg=${line%%$tab*}
+      case "$nl$extras$nl" in
+        *"$nl$pkg$nl"*) ;;
+        *) thirdextra=1 ;;
       esac
     done
     set +f

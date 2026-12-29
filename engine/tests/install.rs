@@ -435,13 +435,15 @@ impl Fake {
     }
 }
 
-/// Stand-in for `apt-cache`: only `pkgnames` is asked now (K3), copied from a real
-/// read-only run here — one package name per line, exit 0. A test may override the answer
-/// with `pkgnames.txt` and the exit code with `WWMPKGNAMES_RC`.
+/// Stand-in for `apt-cache`: `pkgnames` (K3) and `policy`, copied from real read-only
+/// runs. `policy` prints a section per package whose version table matches the simulation
+/// answers (M1: the source line after the priority is exactly what `indextargets` calls
+/// DESCRIPTION, so the script pairs the two). A test may override the answers with
+/// `pkgnames.txt` / `policy.txt` and the exit code with `WWMPKGNAMES_RC`.
 const APT_CACHE_STANDIN: &str = r#"#!/bin/sh
 cmd=$1; shift
 here=${0%/*}
-if [ -f "$here/pkgnames.txt" ]; then cat "$here/pkgnames.txt"; exit ${WWMPKGNAMES_RC:-0}; fi
+if [ "$cmd" = pkgnames ] && [ -f "$here/pkgnames.txt" ]; then cat "$here/pkgnames.txt"; exit ${WWMPKGNAMES_RC:-0}; fi
 case $cmd,$1 in
   pkgnames,dotnet-sdk-)
     printf 'dotnet-sdk-10.0-source-built-artifacts\n'
@@ -449,6 +451,20 @@ case $cmd,$1 in
     printf 'dotnet-sdk-aot-10.0\n'
     printf 'dotnet-sdk-10.0\n' ;;
 esac
+if [ "$cmd" = policy ]; then
+  [ "$1" = -- ] && shift
+  if [ -f "$here/policy.txt" ]; then cat "$here/policy.txt"; exit 0; fi
+  for p in "$@"; do
+    case $p in
+      git) v='1:2.53.0-1ubuntu1.2' ;;
+      fd-find) v='10.3.0-2ubuntu1' ;;
+      dotnet-runtime-10.0) v='10.0.16-0ubuntu1~26.04.1' ;;
+      dotnet-sdk-10.0) v='10.0.116-0ubuntu1~26.04.1' ;;
+      *) continue ;;
+    esac
+    printf '%s:\n  Version table:\n     %s 500\n        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n     1:2.44.0-1 100\n        100 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n' "$p" "$v"
+  done
+fi
 exit 0
 "#;
 
@@ -456,23 +472,28 @@ exit 0
 /// from real read-only runs here — including the `Filename:` fields, whose base names the
 /// script looks for in the (patched) lists folder, and the `Inst` lines with their origin
 /// labels (`Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security`,
-/// `Docker CE:resolute`). A test may override the single-package probe with
-/// `probe-<package>.txt` (code `WWMPROBE_RC`) or the whole simulation with `sim.txt`
-/// (code `WWMSIM_RC`).
+/// `Docker CE:resolute`) and the `Description:`/`Origin:` pairing the script uses for
+/// officialness (M1). A test may append indextargets blocks with `targets.txt`, override
+/// the single-package probe with `probe-<package>.txt` (code `WWMPROBE_RC`) or the whole
+/// simulation with `sim.txt` (code `WWMSIM_RC`).
 const APT_GET_STANDIN: &str = r#"#!/bin/sh
 cmd=$1; shift
 here=${0%/*}
 case $cmd in
   indextargets)
+    if [ -f "$here/targets.txt" ]; then cat "$here/targets.txt"; fi
     printf 'MetaKey: main/binary-amd64/Packages\nShortDesc: Packages\n'
+    printf 'Description: http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n'
     printf 'URI: http://archive.ubuntu.com/ubuntu/dists/resolute/main/binary-amd64/Packages\n'
     printf 'Filename: /var/lib/apt/lists/archive.ubuntu.com_ubuntu_dists_resolute_main_binary-amd64_Packages\n'
     printf 'Origin: Ubuntu\nSuite: resolute\nTrusted: yes\nArchitecture: amd64\n\n'
     printf 'MetaKey: stable/binary-amd64/Packages\nShortDesc: Packages\n'
+    printf 'Description: https://download.docker.com/linux/ubuntu resolute/stable amd64 Packages\n'
     printf 'URI: https://download.docker.com/linux/ubuntu/dists/resolute/stable/binary-amd64/Packages\n'
     printf 'Filename: /var/lib/apt/lists/download.docker.com_linux_ubuntu_dists_resolute_stable_binary-amd64_Packages\n'
     printf 'Origin: Docker\nLabel: Docker CE\nSuite: resolute\nTrusted: yes\nArchitecture: amd64\n\n'
     printf 'MetaKey: main/binary-amd64/Packages\nShortDesc: Packages\n'
+    printf 'Description: https://ppa.launchpadcontent.net/starship/ppa/ubuntu resolute/main amd64 Packages\n'
     printf 'URI: https://ppa.launchpadcontent.net/starship/ppa/ubuntu/dists/resolute/main/binary-amd64/Packages\n'
     printf 'Filename: /var/lib/apt/lists/ppa.launchpadcontent.net_starship_ppa_ubuntu_dists_resolute_main_binary-amd64_Packages\n'
     printf 'Origin: LP-PPA-starship-ppa\nSuite: resolute\nTrusted: yes\nArchitecture: amd64\n' ;;
@@ -650,10 +671,12 @@ fn a_third_party_candidate_is_not_offered_even_when_the_archive_also_has_it() {
     assert_eq!(tool.version, None, "the third party's version is never shown");
 }
 
-/// K6: the origin label must be EXACTLY Ubuntu or Debian before the colon.
+/// M1: official means the ORIGIN of the version's source lines in `apt-cache policy`,
+/// never the Label printed in `Inst`.
 #[test]
-fn an_origin_label_must_be_exactly_ubuntu_or_debian() {
-    // A label that merely STARTS with Ubuntu is not Ubuntu.
+fn official_means_the_origin_of_the_source_lines_not_the_label() {
+    // The version's pair is not in an official source line of `apt-cache policy`:
+    // third-party, whatever the Inst labels say.
     let (_temp, fake) = Fake::new();
     fake.set_probe(
         "git",
@@ -662,16 +685,18 @@ fn an_origin_label_must_be_exactly_ubuntu_or_debian() {
     );
     let result = run_preview(&fake, &["git"]).unwrap();
     assert_eq!(result.tools[0].reason, Some("third-party"));
-    // Several origins, comma-separated: one official label is enough.
+    // M1: the Inst labels say Ubuntu, but the version's source line is a PPA's: not
+    // offered. The label proves nothing either way.
     let (_temp2, fake2) = Fake::new();
     fake2.set_probe(
         "git",
         "Inst git (1.0 Ubuntu:26.04/resolute, UbuntuExtra:x [amd64])\n0 upgraded, 1 newly installed, 0 to remove and 23 not upgraded.\n",
         0,
     );
+    fs::write(fake2.bin().join("policy.txt"), "git:\n  Version table:\n     1.0 500\n        500 https://ppa.example/ubuntu resolute/main amd64 Packages\n").unwrap();
     let result2 = run_preview(&fake2, &["git"]).unwrap();
-    assert_eq!(result2.tools[0].state, OfferState::Offered);
-    // A vendor label with a space is not official either.
+    assert_eq!(result2.tools[0].reason, Some("third-party"));
+    // Same for a vendor's source line: third-party.
     let (_temp3, fake3) = Fake::new();
     fake3.set_probe(
         "git",
@@ -680,6 +705,16 @@ fn an_origin_label_must_be_exactly_ubuntu_or_debian() {
     );
     let result3 = run_preview(&fake3, &["git"]).unwrap();
     assert_eq!(result3.tools[0].reason, Some("third-party"));
+
+    // M1: the label says Debian-Security, the ORIGIN of the source line says Debian:
+    // offered. The label proves nothing either way.
+    let (_temp4, fake4) = Fake::new();
+    fs::write(fake4.bin().join("targets.txt"), "MetaKey: bookworm-security/binary-amd64/Packages\nShortDesc: Packages\nDescription: http://deb.debian.org/debian-security bookworm-security/main amd64 Packages\nFilename: /var/lib/apt/lists/deb.debian.org_debian-security_dists_bookworm-security_main_binary-amd64_Packages\nOrigin: Debian\nLabel: Debian-Security:bookworm-security\n\n").unwrap();
+    fake4.set_probe("git", "Inst git (1.0 Debian-Security:bookworm-security [amd64])\n", 0);
+    fs::write(fake4.bin().join("policy.txt"), "git:\n  Version table:\n     1.0 500\n        500 http://deb.debian.org/debian-security bookworm-security/main amd64 Packages\n").unwrap();
+    let result4 = run_preview(&fake4, &["git"]).unwrap();
+    assert_eq!(result4.tools[0].state, OfferState::Offered);
+    assert_eq!(result4.tools[0].version.as_deref(), Some("1.0"));
 }
 
 /// K3: the candidates come from `apt-cache pkgnames dotnet-sdk-`, filtered to exactly
