@@ -64,7 +64,8 @@ DEFAULTS = {
     "startedLang": None,
     # Test switches: one refusal for the next changing request, this many dropped
     # connections, this many poisoned state answers, and a drive-list redraw every poll.
-    "refuseNext": None, "failPosts": 0, "failBackupGets": 0, "poison": 0, "freeDrift": False,
+    "refuseNext": None, "failPosts": 0, "failBackupGets": 0, "failAnalysisGets": 0,
+    "poison": 0, "freeDrift": False,
     # The analysis part (W1-W8): its phase, the result or error shown, the environments the
     # page may offer, and one refusal for the next analysis request.
     "analysisPhase": "idle", "analysisResult": None, "analysisError": None,
@@ -73,14 +74,24 @@ DEFAULTS = {
              {"guid": "guid-hostile", "name": HOSTILE, "other": False}],
     "envUnreadable": False,
     "analysisRefuseNext": None,
+    # Accepted starts whose analysis ends as an error before the next poll (one entry per
+    # start, popped in order), and how many times the page read the environments.
+    "analysisStartErrors": [], "envFetches": 0,
     # Every start request the page sent, so the checks can read exactly what traveled.
     "analysisStarts": [],
     # Test switches of the first screen: no distros, or a WSL that cannot be read; the state
     # word the inventory reports for the distros (P2: it must not go stale).
     "noDistros": False, "wslAbsent": False, "wslUnknown": False, "distroState": "Stopped",
+    # Deterministic ordering hooks: hold the next accepted start response, or the next idle
+    # analysis state GET, until the check releases it.
+    "holdStartPost": False, "holdIdleGet": False, "idleGetHeld": False,
 }
 
 S = {}
+START_POST_RELEASE = threading.Event()
+IDLE_GET_RELEASE = threading.Event()
+START_POST_RELEASE.set()
+IDLE_GET_RELEASE.set()
 
 
 def reset():
@@ -141,6 +152,7 @@ def analysis_state_json():
 
 
 def environments_json():
+    S["envFetches"] = S.get("envFetches", 0) + 1
     return json.dumps({"ok": True, "unreadable": S["envUnreadable"], "environments": S["envs"]}).encode()
 
 
@@ -163,13 +175,28 @@ def state_json():
 def apply_control(**kw):
     if kw.get("reset"):
         reset()
+        START_POST_RELEASE.set()
+        IDLE_GET_RELEASE.set()
     for key in ("phase", "preview", "progress", "result", "error", "blocked", "drives",
-                "drivesKnown", "closeRequested", "refuseNext", "failPosts", "failBackupGets", "poison",
-                "freeDrift", "elapsed", "planDistros", "planId", "analysisPhase",
-                "analysisResult", "analysisError", "envs", "envUnreadable",
-                "analysisRefuseNext", "noDistros", "wslAbsent", "wslUnknown", "distroState"):
+                "drivesKnown", "closeRequested", "refuseNext", "failPosts", "failBackupGets",
+                "failAnalysisGets", "poison", "freeDrift", "elapsed", "planDistros", "planId",
+                "analysisPhase", "analysisResult", "analysisError", "envs", "envUnreadable",
+                "analysisRefuseNext", "analysisStartErrors", "envFetches",
+                "noDistros", "wslAbsent", "wslUnknown", "distroState",
+                "holdStartPost", "holdIdleGet", "idleGetHeld"):
         if key in kw:
             S[key] = kw[key]
+    if "holdStartPost" in kw:
+        if kw["holdStartPost"]:
+            START_POST_RELEASE.clear()
+        else:
+            START_POST_RELEASE.set()
+    if "holdIdleGet" in kw:
+        S["idleGetHeld"] = False
+        if kw["holdIdleGet"]:
+            IDLE_GET_RELEASE.clear()
+        else:
+            IDLE_GET_RELEASE.set()
     phase = S["phase"]
     if phase == "ready" and not S["preview"]:
         S["preview"] = plan_preview()
@@ -222,6 +249,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(500, "application/json; charset=utf-8", b"{}")
             return self.reply(200, "application/json; charset=utf-8", state_json())
         if path == "/api/analysis/state":
+            if S["failAnalysisGets"]:
+                S["failAnalysisGets"] -= 1
+                return self.reply(500, "application/json; charset=utf-8", b"{}")
+            if S["holdIdleGet"] and S["analysisPhase"] == "idle" and not S["idleGetHeld"]:
+                # Hold one old idle observation; later requests continue normally.
+                S["holdIdleGet"] = False
+                S["idleGetHeld"] = True
+                snapshot = analysis_state_json()
+                IDLE_GET_RELEASE.wait(15)
+                return self.reply(200, "application/json; charset=utf-8", snapshot)
             return self.reply(200, "application/json; charset=utf-8", analysis_state_json())
         if path == "/api/analysis/environments":
             return self.reply(200, "application/json; charset=utf-8", environments_json())
@@ -267,7 +304,17 @@ class Handler(BaseHTTPRequestHandler):
             # The page may send only the GUID, known ids and the consent (W7): whatever else
             # travels is recorded, and the checks read it.
             S["analysisStarts"].append(json.loads(body or "{}"))
-            S["analysisPhase"] = "checking"
+            if S["analysisStartErrors"]:
+                # Accepted (ok:true) but its analysis already ended as an error before the
+                # next poll, exactly like the engine's thread finishing at once.
+                S["analysisPhase"] = "error"
+                S["analysisError"] = S["analysisStartErrors"].pop(0)
+                S["analysisResult"] = None
+            else:
+                S["analysisPhase"] = "checking"
+                S["analysisError"] = None
+            if S["holdStartPost"]:
+                START_POST_RELEASE.wait(15)
             return json.dumps({"ok": True}).encode()
         if action == "cancel":
             S["analysisPhase"] = "idle"
@@ -278,7 +325,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def backup_post(self, action, body):
         if action == "preview":
-            if S["phase"] in ("planning", "running"):
+            # The backup and the analysis share one busy place (W6).
+            if S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking":
                 return refused("busy")
             drive = json.loads(body or "{}").get("drive", "")
             letter = drive.strip().rstrip(":").upper()
@@ -795,6 +843,19 @@ def needs_start_result(ticked):
                        "origin": None, "notes": [], "configs": [], "copies": []} for one in ticked]}
 
 
+def failed_shell_result():
+    """The engine's answer when the login shell failed: commands are not checked, but Nerd
+    Fonts are looked at on their own and can still be Missing (engine/src/analysis.rs)."""
+    return {"guid": "guid-example-1", "name": "Example-1", "state": "analysed", "started": False,
+            "defaultUserRoot": False, "loginShell": "failed",
+            "tools": [
+                {"id": "bash", "group": "basic", "state": "not-checked", "version": None, "origin": None,
+                 "notes": [], "configs": [], "copies": []},
+                {"id": "nerd-font", "group": "terminal", "state": "missing", "version": None, "origin": None,
+                 "notes": [], "configs": [], "copies": []},
+            ]}
+
+
 def analysis_result():
     """A result with one component in every state, notes, copies and configs (W5)."""
     return {"guid": "guid-example-1", "name": "Example-1", "state": "analysed", "started": True,
@@ -950,6 +1011,8 @@ def c_analysis_needs_start_consent(browser, lang):
         control(browser, analysisPhase="done", analysisResult=needs_start_result(chosen))
         check(browser.wait("!document.getElementById('needsStart').hidden"), "the explanation did not come back for a new request")
         clicked(browser, "#analysisStartStopped")
+        check(browser.wait("document.getElementById('analysisChecking').hidden === false"),
+              "the second consent did not start the analysis")
         starts = control_state(browser)["analysisStarts"]
         check(len(starts) == 3 and starts[2]["allowStart"] is True, f"the second consent did not travel: {starts}")
         # Going back is a cancel, without a result or an error.
@@ -958,6 +1021,14 @@ def c_analysis_needs_start_consent(browser, lang):
         clicked(browser, "#analysisStopBack")
         check(browser.wait("document.getElementById('needsStart').hidden && !document.getElementById('analysisChoose').hidden"),
               "going back did not return to the chooser")
+        # A stray click on the stopped consent handler with no result must not set the
+        # in-flight guard and block the next real start.
+        wait_analysis_idle(browser)
+        browser.evaluate("document.getElementById('analysisStartStopped').click()")
+        time.sleep(0.3)
+        clicked(browser, "#analysisStart")
+        check(browser.wait("document.getElementById('analysisChecking').hidden === false"),
+              "the stopped consent handler without a result blocked the next start")
     finally:
         set_language(browser, lang)
         browser.evaluate("document.querySelector('#compGroups input[data-id=neovim]')?.click()")
@@ -1020,6 +1091,28 @@ def c_analysis_result_words_signs_and_summary(browser, lang):
     set_language(browser, lang)
     check(browser.wait("document.getElementById('analysisSummary').textContent.indexOf('Example-1') !== -1"),
           "the name was lost by going back to the first language")
+    # Q3: with a failed login shell commands stay "could not be checked" (never "missing"),
+    # but absent Nerd Fonts are still Missing on their own; the note qualifies the commands.
+    control(browser, analysisPhase="done", analysisResult=failed_shell_result())
+    check(browser.wait("document.getElementById('analysisGroups').textContent.indexOf("
+                       + repr(browser.evaluate("TEXTS[document.documentElement.lang].tools['nerd-font']")) + ") !== -1"),
+          "the failed-shell result did not show")
+    failed_rows = browser.evaluate("Array.from(document.querySelectorAll('#analysisGroups li')).map(li => li.textContent)")
+    nerd_name = browser.evaluate("TEXTS[document.documentElement.lang].tools['nerd-font']")
+    nerd_row = next((one for one in failed_rows if nerd_name in one), "")
+    check(TEXTS(browser, "stateWords")["missing"] in nerd_row,
+          f"absent Nerd Fonts are not Missing with a failed shell: {nerd_row}")
+    bash_row = next((one for one in failed_rows if "Bash" in one), "")
+    check(TEXTS(browser, "stateWords")["not-checked"] in bash_row,
+          f"a command with a failed shell is not 'not checked': {bash_row}")
+    note = TEXTS(browser, "shellFailedNote")
+    if lang == "es":
+        check("comandos" in note and "fuentes Nerd" in note,
+              f"the failed-shell note does not qualify commands only: {note}")
+    else:
+        check("Commands" in note and "Nerd Fonts" in note,
+              f"the failed-shell note does not qualify commands only: {note}")
+    check(note in body(browser), "the qualified failed-shell note did not show")
 
 
 def c_analysis_codes_and_notes_have_words(browser, lang):
@@ -1250,6 +1343,77 @@ def c_analysis_busy_refusal_is_true_and_starts_are_ignored(browser, lang):
           "fresh polling cleared an unrelated refusal")
     check(browser.evaluate("!document.getElementById('analysisStart').disabled && document.activeElement && document.activeElement.id === 'analysisStart'"),
           "the keyboard was lost after the refusal")
+    # Q5/W6: an analysis holds the busy place; requesting a backup is refused with "busy",
+    # and cancelling the analysis makes that refusal untrue: polling clears it, while an
+    # unrelated refusal stays across polling.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    clicked(browser, "#analysisStart")
+    check(browser.wait("!document.getElementById('analysisChecking').hidden"), "the analysis did not start")
+    clicked(browser, "#backupOpen")
+    check(browser.wait(f"document.getElementById('backupError').textContent === {words(browser, lang, 'busy')!r}"),
+          "the backup busy refusal did not show while the analysis ran")
+    clicked(browser, "#analysisCancel")
+    check(browser.wait("!document.getElementById('analysisChoose').hidden"), "cancel did not return to the chooser")
+    check(browser.wait("document.getElementById('backupError').textContent === ''"),
+          "the backup busy message did not clear on polling after the analysis was cancelled")
+    control(browser, refuseNext="no-drive")
+    clicked(browser, "#backupOpen")
+    check(browser.wait(f"document.getElementById('backupError').textContent === {words(browser, lang, 'no-drive')!r}"),
+          "the unrelated backup refusal did not show")
+    time.sleep(2.2)
+    check(browser.evaluate("document.getElementById('backupError').textContent") == words(browser, lang, "no-drive"),
+          "polling cleared an unrelated backup refusal")
+    # Fresh polls in the backup direction: a busy refusal is not cleared while the analysis
+    # state poll is stale, and clears once fresh polls report nothing busy.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    control(browser, analysisPhase="checking", failAnalysisGets=99)
+    clicked(browser, "#backupOpen")
+    check(browser.wait(f"document.getElementById('backupError').textContent === {words(browser, lang, 'busy')!r}"),
+          "the backup busy refusal did not show with a stale analysis cache")
+    control(browser, analysisPhase="idle")
+    time.sleep(1.6)
+    check(browser.evaluate("document.getElementById('backupError').textContent") == words(browser, lang, "busy"),
+          "a stale analysis poll cleared the backup busy refusal")
+    control(browser, failAnalysisGets=0)
+    check(browser.wait("document.getElementById('backupError').textContent === ''"),
+          "the backup busy refusal did not clear on fresh polls")
+    # Blocker 2: an old idle analysis GET started before newer actions must never land after
+    # them and erase a refusal or restore the old state.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    control(browser, holdIdleGet=True)
+    limit = time.time() + 10
+    while not control_state(browser)["idleGetHeld"]:
+        check(time.time() < limit, "no idle analysis state poll was held")
+        time.sleep(0.05)
+    control(browser, analysisStartErrors=[{"code": "registry-unreadable"}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'registry-unreadable')!r}"),
+          "the registry-unreadable error did not show")
+    control(browser, analysisRefuseNext="nothing-chosen")
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'nothing-chosen')!r}"),
+          "the nothing-chosen refusal did not show")
+    control(browser, holdIdleGet=False)
+    time.sleep(0.5)
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "nothing-chosen"),
+          "the late idle poll erased the refusal")
+    check(browser.evaluate("analysis && analysis.phase === 'error' && analysis.error && analysis.error.code === 'registry-unreadable'"),
+          "the late idle poll restored an older state")
+    time.sleep(1.3)
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "nothing-chosen"),
+          "a later poll hid the refusal")
 
 
 def c_analysis_environments_are_reread_after_environment_errors(browser, lang):
@@ -1278,6 +1442,82 @@ def c_analysis_environments_are_reread_after_environment_errors(browser, lang):
           "the distro-changed refusal did not show")
     check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-8') !== -1"),
           "the environments were not read again after distro-changed")
+    # Q6/W7: two accepted starts (POST ok:true) whose analysis ends as an error before the
+    # next poll: phase stays "error" from unknown-distro to distro-changed, and both errors
+    # read the list again, once each, with the message visible and no polling loop.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    base = control_state(browser)["envFetches"]
+    control(browser, analysisStartErrors=[{"code": "unknown-distro"}],
+            envs=[{"guid": "guid-example-9", "name": "Example-9", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'unknown-distro')!r}"),
+          "the async unknown-distro error did not show")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-9') !== -1"),
+          "the environments were not read again after the async unknown-distro error")
+    fetches = control_state(browser)["envFetches"]
+    check(fetches == base + 1, f"the async unknown-distro error refreshed the list more than once: {fetches} vs {base}")
+    control(browser, analysisStartErrors=[{"code": "distro-changed"}],
+            envs=[{"guid": "guid-example-8", "name": "Example-8", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'distro-changed')!r}"),
+          "the async distro-changed error did not show")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-8') !== -1"),
+          "the environments were not read again after the async distro-changed error")
+    fetches2 = control_state(browser)["envFetches"]
+    check(fetches2 == fetches + 1, f"the async distro-changed error refreshed the list more than once: {fetches2} vs {fetches}")
+    time.sleep(1.3)  # more than one poll: no polling loop kept reading the environments
+    check(control_state(browser)["envFetches"] == fetches2, "the environments kept being read after the errors")
+    # Repeated rapid accepted errors, even with the same code, each read the list once and
+    # never start a polling loop; a real refusal stays visible.
+    control(browser, analysisStartErrors=[{"code": "unknown-distro"}],
+            envs=[{"guid": "guid-example-7", "name": "Example-7", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-7') !== -1"),
+          "the repeated async error did not read the list again")
+    fetches3 = control_state(browser)["envFetches"]
+    check(fetches3 == fetches2 + 1, f"the repeated async error refreshed the list more than once: {fetches3} vs {fetches2}")
+    control(browser, analysisStartErrors=[{"code": "unknown-distro"}],
+            envs=[{"guid": "guid-example-6", "name": "Example-6", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-6') !== -1"),
+          "the second repeated async error did not read the list again")
+    fetches4 = control_state(browser)["envFetches"]
+    check(fetches4 == fetches3 + 1, f"the second repeated error refreshed the list more than once: {fetches4} vs {fetches3}")
+    time.sleep(1.3)
+    check(control_state(browser)["envFetches"] == fetches4, "the environments kept being read after repeated errors")
+    control(browser, analysisRefuseNext="nothing-chosen")
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'nothing-chosen')!r}"),
+          "a real refusal did not show after the repeated errors")
+    time.sleep(1.3)
+    check(browser.evaluate("document.getElementById('analysisError').textContent") == analysis_words(browser, lang, "nothing-chosen"),
+          "polling hid a real refusal")
+    # Blocker 1: an accepted start whose response is delayed until a periodic poll already
+    # observed its unknown-distro error must read the environments once, not twice.
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.querySelector('input[name=\"analysisEnv\"]:checked')?.value === 'guid-example-1'"),
+          "the chooser never filled")
+    wait_analysis_idle(browser)
+    base = control_state(browser)["envFetches"]
+    control(browser, holdStartPost=True, analysisStartErrors=[{"code": "unknown-distro"}],
+            envs=[{"guid": "guid-example-5", "name": "Example-5", "other": False}])
+    clicked(browser, "#analysisStart")
+    check(browser.wait(f"document.getElementById('analysisError').textContent === {analysis_words(browser, lang, 'unknown-distro')!r}"),
+          "the periodic poll did not observe the unknown-distro error")
+    check(browser.wait("document.getElementById('envList').textContent.indexOf('Example-5') !== -1"),
+          "the periodic poll did not refresh the list")
+    check(control_state(browser)["envFetches"] == base + 1,
+          f"the periodic poll refreshed the list more than once: {control_state(browser)['envFetches']} vs {base}")
+    control(browser, holdStartPost=False)
+    check(browser.wait("analysisStarting === false"), "the delayed start response did not finish")
+    time.sleep(0.4)
+    check(control_state(browser)["envFetches"] == base + 1,
+          f"the delayed start response refreshed the list again: {control_state(browser)['envFetches']} vs {base}")
 
 
 def c_analysis_progress_and_result_without_inventory(browser, lang):

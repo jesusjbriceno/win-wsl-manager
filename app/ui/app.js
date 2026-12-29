@@ -116,7 +116,7 @@ const TEXTS = {
     copies: (list) => `Otras copias: ${list}`,
     startedNote: 'Se arrancó este entorno para revisarlo; puede quedarse en marcha después, y este programa no lo detiene.',
     rootNote: 'Su usuario predeterminado es root, el administrador de Linux.',
-    shellFailedNote: 'No se pudo preguntar a su terminal, así que solo se miraron las carpetas habituales. Lo que no apareció ahí figura como «No se pudo comprobar».',
+    shellFailedNote: 'No se pudo preguntar a su terminal, así que solo se miraron las carpetas habituales. Los comandos que no aparecieron ahí figuran como «No se pudo comprobar»; las fuentes Nerd se miran aparte.',
     shellUnknownNote: 'No se pudo leer la respuesta del entorno, así que nada se marcó como que falta.',
     notCheckedNote: '«No se pudo comprobar» no significa que falte: hubo un error o no hubo tiempo.',
     gitNoName: 'A Git le falta tu nombre.',
@@ -242,7 +242,7 @@ const TEXTS = {
     copies: (list) => `Other copies: ${list}`,
     startedNote: 'This environment was started to review it; it may stay running afterwards, and this program does not stop it.',
     rootNote: 'Its default user is root, the administrator of Linux.',
-    shellFailedNote: 'Its terminal could not be asked, so only the usual folders were looked at. What did not appear there is shown as "Could not be checked".',
+    shellFailedNote: 'Its terminal could not be asked, so only the usual folders were looked at. Commands that did not appear there are shown as "Could not be checked"; Nerd Fonts are looked at separately.',
     shellUnknownNote: 'The environment\'s answer could not be read, so nothing was marked as missing.',
     notCheckedNote: '"Could not be checked" does not mean it is missing: there was an error or no time.',
     gitNoName: 'Git is missing your name.',
@@ -339,6 +339,7 @@ let pollSeq = 0;
 let backupFresh = 0;
 let analysisFresh = 0;
 let busyRefusedAt = 0;
+let backupBusyAt = 0;
 /** What the backup part shows, so an unchanged state is not drawn again every second. */
 let drawn = '';
 
@@ -477,6 +478,10 @@ function renderBackup() {
   // A backup in progress is always shown, even while the computer is being checked again.
   $('backup').hidden = !backup || !(busy || (distros && distros.length));
   if ($('backup').hidden) return;
+  // A "busy" refusal stays until fresh polls of both parts, started after the refusal, report
+  // that nothing is busy any more; unrelated refusals are never cleared here (W6).
+  if (refusal === 'busy' && !busyRefusalStillTrue() &&
+      backupFresh > backupBusyAt && analysisFresh > backupBusyAt) refusal = null;
   const now = JSON.stringify([lang, backup, refusal]);
   if (now === drawn) return;
   drawn = now;
@@ -655,7 +660,10 @@ async function act(path, body) {
   refusal = null;
   try {
     const answer = await postBackup(path, body);
-    if (!answer.ok) refusal = answer.code;
+    if (!answer.ok) {
+      refusal = answer.code;
+      if (answer.code === 'busy') backupBusyAt = ++pollSeq;
+    }
   } catch {
     // The page could not talk to the program at all; that is its own message (L40 R3-005).
     refusal = 'no-connection';
@@ -694,8 +702,16 @@ let compKey = '';
 let compTicks = null;
 /** The code of the last refused analysis request; it stays until the user tries again. */
 let analysisRefusal = null;
-/** The phase the page last saw, so a stale refusal dies with its step. */
+/** The phase (or error code) the page last saw, so a stale refusal dies with its step and a
+ * new error reads the environments again even when the phase stays "error" (W7). */
 let analysisPhaseSeen = null;
+/** An accepted start whose analysis may have ended as an error before our next poll. */
+let analysisAccepted = false;
+/** Every analysis action takes a new epoch before dispatch; a poll started before it (or
+ * older than one already applied) is discarded and never lands on newer state (W6, W7). */
+let analysisEpoch = 0;
+let analysisPollApplied = 0;
+let analysisErrorSeenEpoch = 0;
 /** What the user chose when the analysis started, kept for the consent of a stopped
  * environment: the program's own result carries the ids too, and this is the fallback. */
 let lastAnalysisChoice = null;
@@ -720,19 +736,31 @@ async function postAnalysis(path, body) {
 
 async function pollAnalysis() {
   const asked = ++pollSeq;
+  const epoch = analysisEpoch;
   try {
     const response = await fetch('/api/analysis/state', { cache: 'no-store' });
     if (!response.ok) return;
     const next = await response.json();
+    // An observation started before a newer action, or older than one already applied, must
+    // never land on newer state or clear a later refusal (W6, W7).
+    if (epoch !== analysisEpoch || asked < analysisPollApplied) return;
+    analysisPollApplied = asked;
     analysisFresh = asked;
-    if (next.phase !== analysisPhaseSeen) {
+    // A new error code is a new episode even when the phase stays "error"; an accepted start
+    // also reads the list once when its analysis ends in these errors, so repeated rapid
+    // errors each read it once and never loop (W7).
+    const errorCode = next.phase === 'error' && next.error ? next.error.code : null;
+    const episode = errorCode ? `error:${errorCode}` : next.phase;
+    const changed = episode !== analysisPhaseSeen;
+    const accepted = analysisAccepted;
+    if (next.phase !== 'checking') analysisAccepted = false;
+    if (changed) {
       analysisRefusal = null;
-      analysisPhaseSeen = next.phase;
-      // After unknown-distro or distro-changed the environments may have changed: read them
-      // again, once, and keep the message visible (W7).
-      if (next.phase === 'error' && next.error && (next.error.code === 'unknown-distro' || next.error.code === 'distro-changed')) {
-        fetchEnvironments();
-      }
+      analysisPhaseSeen = episode;
+    }
+    if (errorCode && (errorCode === 'unknown-distro' || errorCode === 'distro-changed') && (changed || accepted)) {
+      fetchEnvironments();
+      analysisErrorSeenEpoch = epoch;
     }
     analysis = next;
   } catch {
@@ -748,18 +776,31 @@ let analysisStarting = false;
 /** Sends one analysis action and shows why it was refused, if it was. */
 async function actAnalysis(path, body) {
   analysisRefusal = null;
+  // The action takes its ordering epoch before dispatch: older polls must not land after it.
+  const epoch = ++analysisEpoch;
+  analysisErrorSeenEpoch = 0;
   try {
     const answer = await postAnalysis(path, body);
-    if (!answer.ok) {
-      analysisRefusal = answer.code;
-      if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
-      // After unknown-distro or distro-changed the environments may have changed: read them
-      // again, and keep the message visible (W7).
-      if (answer.code === 'unknown-distro' || answer.code === 'distro-changed') fetchEnvironments();
+    if (epoch === analysisEpoch) {
+      if (!answer.ok) {
+        analysisRefusal = answer.code;
+        analysisAccepted = false;
+        if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
+        // After unknown-distro or distro-changed the environments may have changed: read them
+        // again, and keep the message visible (W7).
+        if (answer.code === 'unknown-distro' || answer.code === 'distro-changed') fetchEnvironments();
+      } else if (path === '/api/analysis/start') {
+        // One refresh for an accepted start unless a poll after this action already saw its
+        // terminal error (never rearm it after the terminal error was handled).
+        analysisAccepted = analysisErrorSeenEpoch !== epoch;
+      }
     }
   } catch {
     // The page could not talk to the program at all; that is its own message.
-    analysisRefusal = 'no-connection';
+    if (epoch === analysisEpoch) {
+      analysisRefusal = 'no-connection';
+      analysisAccepted = false;
+    }
   }
   await pollAnalysis();
   analysisStarting = false;
@@ -1035,9 +1076,9 @@ $('analysisStart').addEventListener('click', async () => {
 });
 $('analysisStartStopped').addEventListener('click', async () => {
   if (analysisStarting || (analysis && analysis.phase === 'checking')) return;
-  analysisStarting = true;
   const result = analysis && analysis.result;
   if (!result) return;
+  analysisStarting = true;
   // The consent travels with this one request, for this one environment (W4). The ids are
   // the ones the user chose: the program's result carries them (it survives a reload), and
   // the page's own last choice is the fallback.
