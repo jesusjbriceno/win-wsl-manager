@@ -1,9 +1,10 @@
 //! The native window: a WebView2 page served from the executable, with no network port. This
-//! file is only the Windows glue: the thread that draws the window, its close handling (V5),
-//! the keep-awake switch (V4), the end-of-run notification with its tray icon and the taskbar
-//! flash (V9b, V9c), the fixed drive list (V2) and the local time (V2). The backup's and the
-//! analysis' state machines and routes live in `backup_ui.rs` and `analysis_ui.rs`, tested on
-//! any system; they share one busy place, built here (W6).
+//! file is only the Windows glue: the thread that draws the window, its close handling (V5,
+//! X9), the keep-awake switch (V4), the end-of-run notification with its tray icon and the
+//! taskbar flash (V9b, V9c, X11), the fixed drive list (V2) and the local time (V2). The
+//! backup's, the analysis' and the install's state machines and routes live in
+//! `backup_ui.rs`, `analysis_ui.rs` and `install_ui.rs`, tested on any system; they share
+//! one busy place, built here (W6, X8).
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -16,7 +17,8 @@ use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App, Drive, Glue, Request, RunEnd};
-use win_wsl_manager::Busy;
+use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
+use win_wsl_manager::{balloon_text, Busy, Notice};
 use win_wsl_manager_engine::host::{Host, RealHost};
 use wry::http::Response;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
@@ -167,19 +169,6 @@ fn fill(field: &mut [u16], text: &str) {
     }
 }
 
-/// The notification's plain words: only how the run ended, in the page's language (V9b). No
-/// distro names, no paths, no WSL messages travel with them (V9c).
-fn balloon_text(end: RunEnd, lang: &str) -> (&'static str, &'static str) {
-    match (end, lang) {
-        (RunEnd::Done, "es") => ("Copia de seguridad", "La copia de seguridad terminó bien."),
-        (RunEnd::Cancelled, "es") => ("Copia de seguridad", "La copia de seguridad se canceló."),
-        (RunEnd::Failed, "es") => ("Copia de seguridad", "La copia de seguridad no terminó."),
-        (RunEnd::Done, _) => ("Backup", "The backup finished well."),
-        (RunEnd::Cancelled, _) => ("Backup", "The backup was cancelled."),
-        (RunEnd::Failed, _) => ("Backup", "The backup did not finish."),
-    }
-}
-
 /// The embedded icon as a handle for the tray (resource 1 of the executable).
 fn icon_handle() -> *mut std::ffi::c_void {
     // SAFETY: GetModuleHandleW(null) is this executable; name 1 is MAKEINTRESOURCE(1), the
@@ -189,13 +178,13 @@ fn icon_handle() -> *mut std::ffi::c_void {
 
 /// Adds the tray icon with the balloon, or updates the one already there: two runs may end
 /// before the user looks at the window again, and there must never be a second icon (V9b).
-fn show_tray(window: &Mutex<Option<isize>>, end: RunEnd, lang: &str, tray: &Mutex<bool>) {
+fn show_tray(window: &Mutex<Option<isize>>, end: RunEnd, lang: &str, tray: &Mutex<bool>, notice: Notice) {
     // Held during the call: the window may be taking the icon away at this very moment. Both
     // functions lock the icon first and the handle second.
     let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
     // A window that closed meanwhile gets no icon: nobody would take it away.
     let Some(window) = *window.lock().unwrap_or_else(PoisonError::into_inner) else { return };
-    let (title, body) = balloon_text(end, lang);
+    let (title, body) = balloon_text(notice, end, lang);
     let mut data = NotifyIconDataW {
         cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
         window: window as *mut std::ffi::c_void,
@@ -251,6 +240,37 @@ fn remove_tray(window: &Mutex<Option<isize>>, tray: &Mutex<bool>, closing: bool)
     }
 }
 
+/// The end-of-run notification (V9b, X11): flash the taskbar while the window is not in
+/// front, then the tray icon with the plain result. Reused for the install with its own
+/// words (`notice`), and never called when the window is already in front.
+fn notify_closure(
+    window_handle: Arc<Mutex<Option<isize>>>,
+    tray_shown: Arc<Mutex<bool>>,
+    notice: Notice,
+) -> Arc<dyn Fn(RunEnd, &str) + Send + Sync> {
+    Arc::new(move |end: RunEnd, lang: &str| {
+        let Some(window) = *window_handle.lock().unwrap() else { return };
+        let handle = window as *mut std::ffi::c_void;
+        // SAFETY: `handle` is the live window's; both calls only read it.
+        unsafe {
+            // In front, the page already shows the result, and no later focus would take the
+            // icon away.
+            if GetForegroundWindow() == handle {
+                return;
+            }
+            let mut flash = FlashWInfo {
+                cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+                window: handle,
+                flags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                count: 0,
+                timeout: 0,
+            };
+            FlashWindowEx(&mut flash);
+        }
+        show_tray(&window_handle, end, lang, &tray_shown, notice);
+    })
+}
+
 /// The glue the backup logic needs from Windows. The window handle travels to the run thread
 /// as a plain `isize` behind a mutex — the notification and flash APIs take it from any
 /// thread, and the handle is filled once the window exists.
@@ -266,27 +286,7 @@ fn glue(window_handle: Arc<Mutex<Option<isize>>>, tray_shown: Arc<Mutex<bool>>) 
                 SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
             }
         }),
-        notify: Arc::new(move |end: RunEnd, lang: &str| {
-            let Some(window) = *window_handle.lock().unwrap() else { return };
-            let handle = window as *mut std::ffi::c_void;
-            // SAFETY: `handle` is the live window's; both calls only read it.
-            unsafe {
-                // In front, the page already shows the result, and no later focus would take the
-                // icon away.
-                if GetForegroundWindow() == handle {
-                    return;
-                }
-                let mut flash = FlashWInfo {
-                    cb_size: std::mem::size_of::<FlashWInfo>() as u32,
-                    window: handle,
-                    flags: FLASHW_ALL | FLASHW_TIMERNOFG,
-                    count: 0,
-                    timeout: 0,
-                };
-                FlashWindowEx(&mut flash);
-            }
-            show_tray(&window_handle, end, lang, &tray_shown);
-        }),
+        notify: notify_closure(window_handle, tray_shown, Notice::Backup),
     }
 }
 
@@ -317,13 +317,25 @@ pub fn open() -> Result<(), String> {
         std::env::current_exe().unwrap_or_default(),
         busy.clone(),
     ));
-    let analysis_app = Arc::new(AnalysisApp::new(host, busy));
+    let analysis_app = Arc::new(AnalysisApp::new(host.clone(), busy.clone()));
+    // The install part shares the same busy place (X8) and the same notification mechanism
+    // (X11), with its own words.
+    let install_app = Arc::new(InstallApp::new(
+        host.clone(),
+        busy.clone(),
+        InstallGlue {
+            now: Arc::new(std::time::Instant::now),
+            notify: notify_closure(window_handle.clone(), tray_shown.clone(), Notice::Install),
+        },
+    ));
     let app_for_requests = app.clone();
     let analysis_for_requests = analysis_app.clone();
+    let install_for_requests = install_app.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_asynchronous_custom_protocol("wwm".into(), move |_, request, responder| {
             let app = app_for_requests.clone();
             let analysis_app = analysis_for_requests.clone();
+            let install_app = install_for_requests.clone();
             std::thread::spawn(move || {
                 let (parts, body) = request.into_parts();
                 let header = |name: &str| parts.headers.get(name).and_then(|value| value.to_str().ok());
@@ -334,10 +346,12 @@ pub fn open() -> Result<(), String> {
                     token: header("x-wwm-token"),
                     body: &body,
                 };
-                // The analysis part answers its own routes; everything else is the backup's
-                // and the read-only detection.
+                // The analysis and the install parts answer their own routes; everything else
+                // is the backup's and the read-only detection.
                 let answer = if parts.uri.path().starts_with("/api/analysis/") {
                     analysis_app.reply(request)
+                } else if parts.uri.path().starts_with("/api/install/") {
+                    install_app.reply(request)
                 } else {
                     app.reply(request)
                 };
@@ -361,6 +375,7 @@ pub fn open() -> Result<(), String> {
         .map_err(|error| text(&error))?;
 
     let app_for_close = app.clone();
+    let install_for_close = install_app.clone();
     let handle_for_loop = window_handle.clone();
     let tray_for_loop = tray_shown.clone();
     events.run(move |event, _, flow| {
@@ -370,11 +385,12 @@ pub fn open() -> Result<(), String> {
         match event {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // Signing out or shutting Windows down is not refused, only closing the window.
-                // During a run the window refuses to close and the page says to cancel first (V5).
+                // During a run the window refuses to close and the page says to cancel first (V5),
+                // and while an install's terminal is open it refuses for the same reason (X9).
                 // An analysis never blocks closing: the page's program ends with the window,
                 // and whether the Linux side stops at once is not proven; the script the
                 // program runs writes nothing itself, but the user's start-up files may.
-                if app_for_close.request_close() {
+                if app_for_close.request_close() && install_for_close.request_close() {
                     remove_tray(&handle_for_loop, &tray_for_loop, true);
                     *flow = ControlFlow::Exit;
                 }

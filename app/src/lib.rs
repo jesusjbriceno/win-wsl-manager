@@ -1,13 +1,17 @@
 //! What the window can ask for. Everything is embedded in the executable. The answers here are
-//! read-only; the two changing parts live in [`backup_ui`] (the copy of every distro) and
-//! [`analysis_ui`] (the read-only analysis of one distro), and share one busy place.
+//! read-only; the three changing parts live in [`backup_ui`] (the copy of every distro),
+//! [`analysis_ui`] (the read-only analysis of one distro) and [`install_ui`] (installing
+//! what is missing, in the user's own terminal), and share one busy place.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use win_wsl_manager_engine::host::{detect_host, Host};
 
+use crate::backup_ui::RunEnd;
+
 pub mod analysis_ui;
 pub mod backup_ui;
+pub mod install_ui;
 
 /// The one busy place shared by the backup and the analysis (W6): a request claims it under
 /// one lock, so two requests that arrive at the same moment cannot both start. Each changing
@@ -49,6 +53,34 @@ impl Busy {
 
     fn lock(&self) -> MutexGuard<'_, Option<&'static str>> {
         self.owner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Which changing part ended, for the notification's own words (V9b, X11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Backup,
+    Install,
+}
+
+/// The notification's plain words: only how the run ended, in the page's language, for the
+/// backup or the install. Exhaustive over every combination: a wildcard could call itself.
+/// No distro names, no paths, no WSL messages travel with them (V9c).
+pub fn balloon_text(notice: Notice, end: RunEnd, lang: &str) -> (&'static str, &'static str) {
+    let spanish = lang == "es";
+    match (notice, end, spanish) {
+        (Notice::Backup, RunEnd::Done, true) => ("Copia de seguridad", "La copia de seguridad terminó bien."),
+        (Notice::Backup, RunEnd::Cancelled, true) => ("Copia de seguridad", "La copia de seguridad se canceló."),
+        (Notice::Backup, RunEnd::Failed, true) => ("Copia de seguridad", "La copia de seguridad no terminó."),
+        (Notice::Backup, RunEnd::Done, false) => ("Backup", "The backup finished well."),
+        (Notice::Backup, RunEnd::Cancelled, false) => ("Backup", "The backup was cancelled."),
+        (Notice::Backup, RunEnd::Failed, false) => ("Backup", "The backup did not finish."),
+        (Notice::Install, RunEnd::Done, true) => ("Instalación", "La instalación terminó bien."),
+        (Notice::Install, RunEnd::Cancelled, true) => ("Instalación", "La instalación no terminó."),
+        (Notice::Install, RunEnd::Failed, true) => ("Instalación", "La instalación no terminó."),
+        (Notice::Install, RunEnd::Done, false) => ("Install", "The installation finished well."),
+        (Notice::Install, RunEnd::Cancelled, false) => ("Install", "The installation did not finish."),
+        (Notice::Install, RunEnd::Failed, false) => ("Install", "The installation did not finish."),
     }
 }
 

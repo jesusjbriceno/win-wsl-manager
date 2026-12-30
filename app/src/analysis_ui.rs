@@ -285,14 +285,16 @@ fn write_common(out: &mut String) {
 }
 
 /// True when the page asked for a component the engine knows (N3): the list lives in the
-/// engine, and this only asks it.
-fn known_id(id: &str) -> bool {
+/// engine, and this only asks it. Shared with the install part, whose page sends the same
+/// kind of ids (X1).
+pub(crate) fn known_id(id: &str) -> bool {
     analysis::groups().iter().any(|group| group.tools.contains(&id))
 }
 
 /// The component ids of the page's request, in order, deduplicated: a repeated id asks for
-/// one component, never for two answers of it (E1, like the engine's own refusal of a list).
-fn ids_of(body: &str) -> Vec<String> {
+/// one component, never for two answers of it (E1, like the engine's own refusal of a
+/// list). Shared with the install part (X1).
+pub(crate) fn ids_of(body: &str) -> Vec<String> {
     let needle = "\"ids\":";
     let Some(at) = body.find(needle) else { return Vec::new() };
     let Some(rest) = body[at + needle.len()..].trim_start().strip_prefix('[') else { return Vec::new() };
