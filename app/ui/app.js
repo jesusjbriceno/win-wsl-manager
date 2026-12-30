@@ -142,7 +142,8 @@ const TEXTS = {
       remove: (n) => `quitaría ${n} ${n === 1 ? 'paquete' : 'paquetes'}`,
       unknown: 'No se pudo contar cuántos paquetes añadiría apt.',
     }),
-    installTerminal: 'Se abrirá una ventana de terminal. Ahí te pedirá Linux la contraseña: no se ve mientras la escribes y la aplicación nunca la ve.',
+    installTerminalRoot: 'Se abrirá una ventana de terminal. El entorno usa root como usuario predeterminado: se ejecutará como administrador sin pedir contraseña.',
+    installTerminalSudo: 'Se abrirá una ventana de terminal. Linux puede pedirte ahí la contraseña (sudo puede recordarla unos minutos): no se ve mientras la escribes y la aplicación nunca la ve.',
     installConsent: 'He leído qué se va a instalar y quiero seguir',
     installBackupFirst: 'Antes de instalar se recomienda hacer una copia de seguridad de todos los entornos; no es obligatoria: ',
     backupLink: 'ver la copia de seguridad',
@@ -322,7 +323,8 @@ const TEXTS = {
       remove: (n) => `remove ${n} ${n === 1 ? 'package' : 'packages'}`,
       unknown: 'How many packages apt would add could not be counted.',
     }),
-    installTerminal: 'A terminal window opens. Linux asks for your password there: it is not shown while you type it, and the application never sees it.',
+    installTerminalRoot: 'A terminal window opens. The environment uses root as its default user: it runs as administrator without asking for a password.',
+    installTerminalSudo: 'A terminal window opens. Linux may ask for your password there (sudo may remember it for a few minutes): it is not shown while you type it, and the application never sees it.',
     installConsent: 'I have read what would be installed and I want to go on',
     installBackupFirst: 'Before installing, backing up all the environments is recommended; it is not required: ',
     backupLink: 'see the backup',
@@ -1589,6 +1591,10 @@ function renderInstallPlan(t, preview) {
     added: preview.extraPackages ?? '?', updated: preview.updatedPackages ?? '?',
     downgraded: preview.downgradedPackages ?? '?', removed: preview.removePackages ?? '?',
   });
+  // X7: before consent, say truthfully who asks for the password: a root default user runs
+  // as administrator with none; otherwise Linux may ask (sudo can remember it for a while),
+  // hidden while typing and never seen by the application.
+  $('installTerminal').textContent = preview.root === true ? t.installTerminalRoot : t.installTerminalSudo;
   // X5: a backup is recommended before installing, never required — a link to that section.
   const recommendation = $('installBackupFirst');
   recommendation.replaceChildren(document.createTextNode(t.installBackupFirst));

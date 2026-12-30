@@ -168,7 +168,9 @@ def install_preview():
     data = S["installPlanData"] or {
         "guid": "guid-example-1", "name": "Example-1", "state": "analysed", "started": False,
         "aptGet": True, "root": False, "sudo": True, "lists": True,
-        "extraPackages": 1, "updatedPackages": 2, "downgradedPackages": 0, "removePackages": 0,
+        # Engine M6: one unknown tool (dotnet, lists-never-downloaded) makes all four
+        # counts null, never a number beside an unknown.
+        "extraPackages": None, "updatedPackages": None, "downgradedPackages": None, "removePackages": None,
         "notes": [],
         "tools": [
             {"id": "jq", "group": "basic", "package": "jq", "state": "offered", "version": "1.0-1", "reason": None},
@@ -1746,8 +1748,17 @@ def c_install_consent_terminal_and_start(browser, lang):
     clicked(browser, "#installOpen")
     check(browser.wait("!document.getElementById('installPlan').hidden"), "the preview never appeared")
     check(browser.evaluate("document.getElementById('installStart').disabled"), "Start was enabled without the tick")
-    check(TEXTS(browser, "installTerminal") in body(browser), "the terminal explanation did not show (X7)")
+    # X7: the explanation before consent is the sudo one for this non-root preview: Linux
+    # may ask (sudo remembers it for a few minutes), hidden and never seen by the app.
+    check(browser.wait("document.getElementById('installTerminal').textContent === "
+                       "TEXTS[document.documentElement.lang].installTerminalSudo"),
+          "the sudo terminal explanation did not show (X7)")
+    check("sudo" in browser.evaluate("document.getElementById('installTerminal').textContent"),
+          "the explanation does not say why the password may or may not be asked")
     check(TEXTS(browser, "installConsent") in body(browser), "the consent words did not show")
+    check(browser.evaluate("!!(document.getElementById('installTerminal').compareDocumentPosition("
+                           "document.getElementById('installConsent')) & Node.DOCUMENT_POSITION_FOLLOWING)"),
+          "the terminal explanation must come before the consent tick (X7)")
     check(TEXTS(browser, "installBackupFirst") in body(browser), "the backup recommendation did not show (X5)")
     check(browser.evaluate("document.getElementById('installBackupFirst').querySelector('a')?.href.endsWith('#backup')"),
           "the backup recommendation has no link to its section")
@@ -1982,6 +1993,7 @@ def c_install_preview_matches_engine_refusals(browser, lang):
         ({"root": False, "sudo": None}, "privileges-unknown"),
         ({"root": False, "sudo": False}, "no-privileges"),
         ({"root": False, "sudo": True}, None),
+        ({"root": True, "sudo": False}, None),
         ({"notes": ["would-remove"]}, "removal-reported"),
         ({"notes": ["simulation-failed"]}, "simulation-failed"),
         ({"notes": ["extra-third-party"]}, "extra-third-party"),
@@ -1997,6 +2009,15 @@ def c_install_preview_matches_engine_refusals(browser, lang):
         check(browser.wait("!document.getElementById('installPlan').hidden"), f"the plan never showed for {changes}")
         if code is None:
             check(browser.wait("!document.getElementById('installGo').hidden"), f"the install button was hidden for {changes}")
+            expected_key = "installTerminalRoot" if preview.get("root") is True else "installTerminalSudo"
+            check(browser.wait("document.getElementById('installTerminal').textContent === "
+                               f"TEXTS[document.documentElement.lang].{expected_key}"),
+                  f"wrong terminal explanation for {changes}")
+            if preview.get("root") is True:
+                text = browser.evaluate("document.getElementById('installTerminal').textContent")
+                check(("administrador" in text if lang == "es" else "administrator" in text)
+                      and ("sin pedir contrase" in text if lang == "es" else "without asking for a password" in text),
+                      f"the root note does not say it runs as administrator without a password: {text}")
         else:
             words = install_code_words(browser, code)
             check(browser.wait("document.getElementById('installPlanRefusal').textContent === " + repr(words)),
@@ -2118,6 +2139,46 @@ def c_install_tools_deselection_and_disabled_style(browser, lang):
     check(enabled_opacity > disabled_opacity, f"enabled and disabled look the same: {enabled_opacity} vs {disabled_opacity}")
 
 
+def c_install_counts_fixture_and_mixed_null(browser, lang):
+    """X3: the fixture follows the engine (an unknown tool makes all four counts null); a
+    mixed null count never shows a partial number, and a separate all-numeric case shows the
+    numeric sentence."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    base = json.loads(install_preview())
+    keys = ["extraPackages", "updatedPackages", "downgradedPackages", "removePackages"]
+    check(all(base[key] is None for key in keys), f"the fixture is not aligned with engine M6: {base}")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the plan never showed")
+    unknown = browser.evaluate("TEXTS[document.documentElement.lang].installCounts({added: null, updated: null, downgraded: null, removed: null})")
+    check(browser.wait("document.getElementById('installCounts').textContent === " + repr(unknown)),
+          f"null counts did not show the unknown sentence: {browser.evaluate('document.getElementById(\'installCounts\').textContent')}")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back")
+    # Mixed null/numeric counts: never a partial number, the whole sentence is unknown.
+    preview = dict(base)
+    preview.update({"root": False, "sudo": True, "notes": [], "previewId": "install-preview-mixed",
+                    "extraPackages": 1, "updatedPackages": None, "downgradedPackages": 0, "removePackages": 0})
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the mixed-null plan never showed")
+    check(browser.wait("document.getElementById('installCounts').textContent === " + repr(unknown)),
+          f"mixed null counts showed numbers: {browser.evaluate('document.getElementById(\'installCounts\').textContent')}")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back after mixed")
+    # Separate all-numeric case: the real numeric sentence.
+    preview = dict(preview)
+    preview.update({"previewId": "install-preview-numeric", "extraPackages": 1, "updatedPackages": 2,
+                    "downgradedPackages": 1, "removePackages": 0})
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the numeric plan never showed")
+    numeric = browser.evaluate("TEXTS[document.documentElement.lang].installCounts({added: 1, updated: 2, downgraded: 1, removed: 0})")
+    check(browser.wait("document.getElementById('installCounts').textContent === " + repr(numeric)),
+          f"the numeric case did not show its sentence: {browser.evaluate('document.getElementById(\'installCounts\').textContent')}")
+    check("1" in numeric and "2" in numeric, f"the numeric sentence lost its numbers: {numeric}")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back at the end")
+
+
 def c_install_wording_is_natural(browser, lang):
     """X3/X7/X10 wording: Spanish without "rebajaría", a natural terminal and password
     explanation, and a simple result sentence; English in step."""
@@ -2128,14 +2189,26 @@ def c_install_wording_is_natural(browser, lang):
         check("1 paquete nuevo" in counts and "2 paquetes" in counts, f"counts wording is wrong: {counts}")
     else:
         check("downgrade 1 package" in counts and "update 2 packages" in counts, f"counts wording is wrong: {counts}")
-    terminal = TEXTS(browser, "installTerminal")
+    sudo_text = TEXTS(browser, "installTerminalSudo")
+    root_text = TEXTS(browser, "installTerminalRoot")
     if lang == "es":
-        check("ventana de terminal" in terminal and "contraseña" in terminal and "nunca la ve" in terminal,
-              f"the terminal explanation is not natural: {terminal}")
-        check("propia" not in terminal, f"the terminal explanation still reads stiff: {terminal}")
+        check("ventana de terminal" in sudo_text and "puede pedirte" in sudo_text and "contraseña" in sudo_text
+              and "nunca la ve" in sudo_text and "sudo" in sudo_text,
+              f"the sudo terminal explanation is not natural or does not explain caching: {sudo_text}")
+        check("administrador" in root_text and "sin pedir contraseña" in root_text,
+              f"the root explanation does not say administrator without password: {root_text}")
+        check("contraseña" in root_text and "sin pedir" not in root_text.replace("sin pedir contraseña", ""),
+              f"the root explanation promises a password: {root_text}")
+        check("propia" not in sudo_text and "propia" not in root_text,
+              "the terminal explanation still reads stiff")
     else:
-        check("terminal window" in terminal and "password" in terminal and "never sees" in terminal,
-              f"the terminal explanation is not natural: {terminal}")
+        check("terminal window" in sudo_text and "may ask" in sudo_text and "password" in sudo_text
+              and "never sees" in sudo_text and "sudo" in sudo_text,
+              f"the sudo terminal explanation is not natural or does not explain caching: {sudo_text}")
+        check("administrator" in root_text and "without asking for a password" in root_text,
+              f"the root explanation does not say administrator without password: {root_text}")
+        check("password" not in root_text.replace("without asking for a password", ""),
+              f"the root explanation promises a password: {root_text}")
     done = TEXTS(browser, "installResultDone")
     check(done == ("Todo lo que se intentó instalar quedó instalado." if lang == "es" else "Everything attempted was installed."),
           f"the result sentence is not the simple one: {done}")
@@ -2186,6 +2259,7 @@ CHECKS = [
     (c_install_discards_preview_on_analysis_change, "install discards preview on analysis change"),
     (c_install_tools_deselection_and_disabled_style, "install tools deselection and disabled style"),
     (c_install_wording_is_natural, "install wording is natural"),
+    (c_install_counts_fixture_and_mixed_null, "install counts fixture and mixed null"),
 ]
 
 

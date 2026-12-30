@@ -22,7 +22,7 @@ The preview also says how many packages would be added, updated, downgraded or r
 
 1. The preview is made again. If anything changed, it stops and the user has to look at the new one.
 2. It refuses if apt would remove or downgrade something, or bring packages from other repositories.
-3. A terminal window opens. **Linux asks for the password there; the application never sees it.** A root default user needs none.
+3. A terminal window opens. **If the default user is root, it runs as administrator without asking for a password. Otherwise Linux may ask for the password there (sudo may remember it for a few minutes); it is not shown while typing and the application never sees it.**
 4. With the same permissions and settings: `apt-get update`, a new simulation with the same checks, and `apt-get install --no-remove` with the exact versions of the preview. apt may ask before going on.
 5. When the window closes, a new analysis says which tools are really installed. The exit code only explains why it ended.
 
@@ -74,7 +74,7 @@ La vista previa dice además cuántos paquetes se añadirían, se actualizarían
 
 1. Se repite la vista previa. Si algo ha cambiado, se detiene y el usuario tiene que revisar la nueva.
 2. Se niega si apt fuera a quitar algo, a bajar de versión o a traer paquetes de otros repositorios.
-3. Se abre una ventana de terminal. **Linux pide ahí la contraseña; la aplicación nunca la ve.** Si el usuario por defecto es root, no hace falta.
+3. Se abre una ventana de terminal. **Si el usuario predeterminado es root, se ejecuta como administrador sin pedir contraseña. Si no, Linux puede pedirla ahí (sudo puede recordarla unos minutos); no se ve mientras se escribe y la aplicación nunca la ve.**
 4. Con los mismos permisos y ajustes: `apt-get update`, una nueva simulación con las mismas comprobaciones y `apt-get install --no-remove` con las versiones exactas de la vista previa. apt puede preguntar antes de seguir.
 5. Al cerrarse la ventana, un análisis nuevo dice qué herramientas están instaladas de verdad. El código de salida solo explica por qué terminó.
 
