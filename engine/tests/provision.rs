@@ -617,3 +617,73 @@ fn windows_preview_fails_closed_on_unknown_list_and_absent_wsl_contradictions() 
     assert_eq!(codes(&p), ["registry-unreadable"]);
     assert!(p.steps.is_empty());
 }
+
+#[test]
+fn windows_preview_reports_registry_and_collision_blockers_alongside_wsl_unknown() {
+    let mut base = windows_inventory(Probe::Present(Vec::new()));
+    base.wsl = Probe::Unknown("timed out".into());
+    let p = prepared_windows(&base, &facts(), &registered(&["wwm-lab"]), "wwm-lab");
+    assert_eq!(codes(&p), ["wsl-unknown", "distro-exists"]);
+    assert!(p.steps.is_empty());
+
+    let p = prepared_windows(&base, &facts(), &Probe::Unknown("registry failed".into()), "wwm-lab");
+    assert_eq!(codes(&p), ["wsl-unknown", "registry-unreadable"]);
+    assert!(p.steps.is_empty());
+
+    let dup_guid = Probe::Present(vec![
+        Registered { guid: "00000000-0000-0000-0000-000000000001".into(), name: "A".into() },
+        Registered { guid: "00000000-0000-0000-0000-000000000001".into(), name: "B".into() },
+    ]);
+    let p = prepared_windows(&base, &facts(), &dup_guid, "wwm-lab");
+    assert_eq!(codes(&p), ["wsl-unknown", "registry-unreadable"]);
+    assert!(p.steps.is_empty());
+
+    let bad_facts = HostFacts { named_install: Probe::Present(false), release_offered: Probe::Present(true) };
+    let p = prepared_windows(&base, &bad_facts, &registered(&["Other"]), "wwm-lab");
+    assert_eq!(codes(&p), ["wsl-unknown", "wsl-too-old"]);
+    assert!(p.steps.is_empty());
+}
+
+#[test]
+fn windows_preview_groups_non_ascii_case_variants_but_fails_closed() {
+    let listed = |name: &str, is_default: bool| WslDistro {
+        name: name.into(), state: "Stopped".into(), is_default, version: WslVersion::V2,
+    };
+    let guide = |guid: &str, name: &str| Registered { guid: guid.into(), name: name.into() };
+
+    let inv = windows_inventory(Probe::Present(vec![listed("Ä", false), listed("ä", false)]));
+    let reg = Probe::Present(vec![
+        guide("00000000-0000-0000-0000-000000000001", "Ä"),
+        guide("00000000-0000-0000-0000-000000000002", "ä"),
+    ]);
+    let p = prepared_windows(&inv, &facts(), &reg, "wwm-lab");
+    assert_eq!(codes(&p), ["registry-unreadable"]);
+    assert!(p.steps.is_empty());
+
+    let inv = windows_inventory(Probe::Present(vec![listed("SS", false), listed("ß", false)]));
+    let reg = Probe::Present(vec![
+        guide("00000000-0000-0000-0000-000000000001", "SS"),
+        guide("00000000-0000-0000-0000-000000000002", "ß"),
+    ]);
+    let p = prepared_windows(&inv, &facts(), &reg, "wwm-lab");
+    assert_eq!(codes(&p), ["registry-unreadable"]);
+    assert!(p.steps.is_empty());
+
+    let inv = windows_inventory(Probe::Present(vec![listed("Ä", true)]));
+    let reg = Probe::Present(vec![guide("00000000-0000-0000-0000-000000000001", "ä")]);
+    let p = prepared_windows(&inv, &facts(), &reg, "wwm-lab");
+    assert_eq!(codes(&p), ["distro-list-unknown"]);
+    assert!(p.steps.is_empty());
+
+    let inv = windows_inventory(Probe::Present(vec![listed("Ä", true)]));
+    let reg = Probe::Present(vec![guide("00000000-0000-0000-0000-000000000001", "Ä")]);
+    let p = prepared_windows(&inv, &facts(), &reg, "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    assert_eq!(p.steps[1].verify[0].expect, Expect::Listed { distro: "wwm-lab".into(), default: Some("Ä".into()) });
+
+    let inv = windows_inventory(Probe::Present(vec![listed("K", false)]));
+    let reg = Probe::Present(vec![guide("00000000-0000-0000-0000-000000000001", "K")]);
+    let p = prepared_windows(&inv, &facts(), &reg, "k");
+    assert_eq!(codes(&p), ["distro-exists"]);
+    assert!(p.steps.is_empty());
+}

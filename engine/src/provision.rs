@@ -13,7 +13,7 @@ use crate::plan::{quote, quote_list, Catalog, PlanError};
 use crate::store::sha256_hex;
 use crate::{
     decode_windows_text, parse_wsl_list, parse_wsl_version, CommandOutput, Inventory, Probe,
-    SystemProbe, WslDistro, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT,
+    SystemProbe, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT,
 };
 
 /// The only release with reference recipes.
@@ -518,18 +518,69 @@ pub fn prepare_windows(
     Ok(finish_preparation(profile, name, later, planned, warnings))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameMatch {
+    Same,
+    Ambiguous,
+    Different,
+}
+
+/// ASCII case-insensitivity is the comparison already proven in this planner. Non-ASCII case
+/// variants such as Ä/ä or ß/SS are reported as ambiguous instead of claiming Windows treats
+/// them equal.
+fn name_match(a: &str, b: &str) -> NameMatch {
+    if a.eq_ignore_ascii_case(b) {
+        NameMatch::Same
+    } else if a.to_lowercase() == b.to_lowercase() || a.to_uppercase() == b.to_uppercase() {
+        NameMatch::Ambiguous
+    } else {
+        NameMatch::Different
+    }
+}
+
+fn duplicate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        if seen.iter().any(|previous| name_match(previous, name) != NameMatch::Different) {
+            return true;
+        }
+        seen.push(name);
+    }
+    false
+}
+
+/// Local outcome builder that makes warning vs blocker explicit without changing the public
+/// `Preparation` schema, which keeps both as `Problem` lists.
+struct WindowsFindings {
+    blockers: Vec<Problem>,
+    warnings: Vec<Problem>,
+}
+
+impl WindowsFindings {
+    fn new() -> Self {
+        Self { blockers: Vec::new(), warnings: Vec::new() }
+    }
+
+    fn block(&mut self, code: &'static str, detail: impl Into<String>) {
+        self.blockers.push(Problem { code, detail: detail.into() });
+    }
+
+    fn warn(&mut self, code: &'static str, detail: impl Into<String>) {
+        self.warnings.push(Problem { code, detail: detail.into() });
+    }
+}
+
 fn valid_registered(list: &[Registered]) -> Result<(), String> {
     let mut guids = BTreeSet::new();
-    let mut names = BTreeSet::new();
+    let names: Vec<&str> = list.iter().map(|entry| entry.name.as_str()).collect();
     for entry in list {
         let guid = entry.guid.trim_start_matches('{').trim_end_matches('}').to_ascii_lowercase();
         if guid.is_empty() || !guids.insert(guid) {
             return Err("the registry contains duplicate or empty distro identifiers".to_string());
         }
-        let name = entry.name.to_ascii_lowercase();
-        if name.is_empty() || !names.insert(name) {
-            return Err("the registry contains duplicate or empty distro names".to_string());
-        }
+    }
+    if names.iter().any(|name| name.is_empty()) || duplicate_names(names) {
+        return Err("the registry contains duplicate or empty distro names".to_string());
     }
     Ok(())
 }
@@ -540,86 +591,123 @@ fn plan_windows_steps(
     registered: &Probe<Vec<Registered>>,
     name: &str,
 ) -> (Result<(Vec<Step>, bool), Vec<Problem>>, Vec<Problem>) {
-    let problem = |code, detail: &str| Problem { code, detail: detail.to_string() };
-    let info = match &inventory.wsl {
-        Probe::Present(info) => Some(info),
-        Probe::Unknown(reason) => return (Err(vec![problem("wsl-unknown", reason)]), Vec::new()),
-        Probe::Absent => None,
-    };
-    let registered = match registered {
-        Probe::Present(list) => list,
+    let mut findings = WindowsFindings::new();
+    let mut info = None;
+    let mut wsl_unknown = false;
+    match &inventory.wsl {
+        Probe::Present(present) => info = Some(present),
         Probe::Unknown(reason) => {
-            let detail = format!("the registered distros could not be read: {reason}");
-            return (Err(vec![Problem { code: "registry-unreadable", detail }]), Vec::new());
+            findings.block("wsl-unknown", reason.clone());
+            wsl_unknown = true;
         }
-        Probe::Absent => {
-            return (Err(vec![problem("registry-unreadable", "the registered distros were not read")]), Vec::new())
-        }
-    };
-    if let Err(detail) = valid_registered(registered) {
-        return (Err(vec![Problem { code: "registry-unreadable", detail }]), Vec::new());
+        Probe::Absent => {}
     }
-    let Some(info) = info else {
-        if !registered.is_empty() {
-            return (Err(vec![problem("wsl-unknown", "WSL is absent but distros are still registered")]), Vec::new());
+    let mut registered_list = None;
+    match registered {
+        Probe::Present(list) => registered_list = Some(list.as_slice()),
+        Probe::Unknown(reason) => {
+            findings.block("registry-unreadable", format!("the registered distros could not be read: {reason}"));
         }
-        return (absent_wsl_plan(inventory), Vec::new());
+        Probe::Absent => findings.block("registry-unreadable", "the registered distros were not read"),
+    }
+    if let Some(list) = registered_list {
+        if let Err(detail) = valid_registered(list) {
+            findings.block("registry-unreadable", detail);
+        }
+    }
+    let target_registered =
+        registered_list.is_some_and(|list| list.iter().any(|r| name_match(&r.name, name) != NameMatch::Different));
+    if wsl_unknown {
+        if target_registered {
+            findings.block("distro-exists", "that name is already in use; existing distros are never changed");
+        }
+        findings.blockers.extend(facts_problems(facts));
+        return (Err(findings.blockers), findings.warnings);
+    }
+    let Some(list) = registered_list else {
+        return (Err(findings.blockers), findings.warnings);
     };
-    let mut problems = Vec::new();
-    let mut warnings = Vec::new();
+    let Some(info) = info else {
+        if !list.is_empty() {
+            findings.block("wsl-unknown", "WSL is absent but distros are still registered");
+            if target_registered {
+                findings.block("distro-exists", "that name is already in use; existing distros are never changed");
+            }
+            findings.blockers.extend(facts_problems(facts));
+            return (Err(findings.blockers), findings.warnings);
+        }
+        if findings.blockers.is_empty() {
+            return (absent_wsl_plan(inventory), findings.warnings);
+        }
+        findings.blockers.extend(facts_problems(facts));
+        return (Err(findings.blockers), findings.warnings);
+    };
+    if !findings.blockers.is_empty() {
+        if target_registered {
+            findings.block("distro-exists", "that name is already in use; existing distros are never changed");
+        }
+        findings.blockers.extend(facts_problems(facts));
+        return (Err(findings.blockers), findings.warnings);
+    }
+    let registered = list;
     let mut default = None;
-    let mut known_list: Option<&[WslDistro]> = None;
+    let mut known_list = None;
     let mut empty = false;
     match &info.distros {
         Probe::Present(list) => {
-            let mut names = BTreeSet::new();
-            let duplicate_names = list.iter().any(|d| !names.insert(d.name.to_ascii_lowercase()));
+            let duplicate_names = duplicate_names(list.iter().map(|d| d.name.as_str()));
             let defaults: Vec<_> = list.iter().filter(|d| d.is_default).collect();
+            let ambiguous_names = list
+                .iter()
+                .any(|d| registered.iter().any(|r| name_match(&d.name, &r.name) == NameMatch::Ambiguous))
+                || registered
+                    .iter()
+                    .any(|r| list.iter().any(|d| name_match(&r.name, &d.name) == NameMatch::Ambiguous));
             let matches_registry = list.len() == registered.len()
-                && list.iter().all(|d| registered.iter().any(|r| r.name.eq_ignore_ascii_case(&d.name)))
-                && registered.iter().all(|r| list.iter().any(|d| d.name.eq_ignore_ascii_case(&r.name)));
-            let default_registered =
-                defaults.iter().all(|d| registered.iter().any(|r| r.name.eq_ignore_ascii_case(&d.name)));
+                && list.iter().all(|d| registered.iter().any(|r| name_match(&d.name, &r.name) == NameMatch::Same))
+                && registered.iter().all(|r| list.iter().any(|d| name_match(&r.name, &d.name) == NameMatch::Same));
+            let default_registered = defaults
+                .iter()
+                .all(|d| registered.iter().any(|r| name_match(&d.name, &r.name) == NameMatch::Same));
             if duplicate_names {
-                problems.push(problem("distro-list-unknown", "the WSL list contains duplicate distro names"));
+                findings.block("distro-list-unknown", "the WSL list contains duplicate distro names");
             } else if defaults.len() > 1 {
-                problems.push(problem("distro-list-unknown", "the WSL list marks more than one default distro"));
+                findings.block("distro-list-unknown", "the WSL list marks more than one default distro");
+            } else if ambiguous_names {
+                findings.block("distro-list-unknown", "the WSL list and registry differ only by non-ASCII case");
             } else if !default_registered {
-                problems.push(problem("distro-list-unknown", "the default distro is not in the registry"));
+                findings.block("distro-list-unknown", "the default distro is not in the registry");
             } else if !matches_registry {
-                problems.push(problem("distro-list-unknown", "the WSL list does not match the registered distros"));
+                findings.block("distro-list-unknown", "the WSL list does not match the registered distros");
             } else {
                 known_list = Some(list);
                 empty = list.is_empty();
                 default = defaults.first().map(|d| d.name.clone());
             }
         }
-        Probe::Unknown(_) | Probe::Absent => problems.push(problem(
+        Probe::Unknown(_) | Probe::Absent => findings.block(
             "distro-list-unknown",
             "the installed distros could not be listed reliably",
-        )),
+        ),
     }
-    if registered.iter().any(|r| r.name.eq_ignore_ascii_case(name)) {
-        problems.push(problem(
-            "distro-exists",
-            "that name is already in use; existing distros are never changed",
-        ));
+    if target_registered {
+        findings.block("distro-exists", "that name is already in use; existing distros are never changed");
     }
     if empty {
-        warnings.push(problem(
+        findings.warn(
             "wsl2-unproven",
             "no listed distro proves WSL2 works; the WSL version alone does not prove virtualization",
-        ));
+        );
     } else if let Some(list) = known_list {
         if !list.iter().any(|d| d.version == WslVersion::V2) {
-            problems.push(problem("wsl2-unproven", "no listed distro shows that WSL2 works on this computer"));
+            findings.block("wsl2-unproven", "no listed distro shows that WSL2 works on this computer");
         }
     }
-    problems.extend(facts_problems(facts));
-    if !problems.is_empty() {
-        return (Err(problems), warnings);
+    findings.blockers.extend(facts_problems(facts));
+    if !findings.blockers.is_empty() {
+        return (Err(findings.blockers), findings.warnings);
     }
-    (distro_plan(name, default), warnings)
+    (distro_plan(name, default), findings.warnings)
 }
 
 fn install_platform() -> Step {
