@@ -427,9 +427,8 @@ fn windows_native_powershell_version_probe_allows_thirty_seconds() {
         .find(|(program, _, _)| program == POWERSHELL_EXE)
         .expect("the Windows version probe ran");
     assert_eq!(ps.2, Duration::from_secs(30));
-    for (_, _, timeout) in timeouts.iter().filter(|(program, _, _)| program == WSL_EXE) {
-        assert_eq!(*timeout, Duration::from_secs(5), "WSL probes keep their bound");
-    }
+    let wsl: Vec<Duration> = timeouts.iter().filter(|(program, _, _)| program == WSL_EXE).map(|call| call.2).collect();
+    assert_eq!(wsl, [Duration::from_secs(5); 2], "both WSL probes ran and keep their bound");
     drop(timeouts);
 
     let mut failed = Fixture { os: "windows".to_string(), ..Default::default() };

@@ -52,6 +52,8 @@ struct Inner {
     size_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
     /// Fails this many registry reads before answering.
     registry_failures: u32,
+    /// The test clock and the milliseconds each reading of the registry takes on it.
+    registry_takes: Option<(Arc<Mutex<u64>>, u64)>,
     /// Panics on every registry read.
     registry_panics: bool,
     /// How many times the registry was read.
@@ -83,6 +85,7 @@ impl Default for Inner {
             gate: None,
             size_gate: None,
             registry_failures: 0,
+            registry_takes: None,
             registry_panics: false,
             registry_calls: 0,
             running: Vec::new(),
@@ -200,6 +203,9 @@ impl Host for Fake {
     fn registered(&self) -> Result<Vec<Registered>, String> {
         let mut inner = self.0.lock().unwrap();
         inner.registry_calls += 1;
+        if let Some((clock, millis)) = &inner.registry_takes {
+            *clock.lock().unwrap() += millis;
+        }
         if inner.registry_panics {
             drop(inner);
             panic!("registry");
@@ -713,6 +719,28 @@ fn an_incomplete_drive_reading_is_not_trusted_and_is_retried_after_the_wait() {
     *millis.lock().unwrap() = 90_000;
     get(&f.app);
     assert_eq!(calls(), 2);
+}
+
+/// The wait counts from the end of the reading: one that takes as long as the wait itself (a
+/// PowerShell that never answers) must not run again on every poll.
+#[test]
+fn a_reading_as_slow_as_the_wait_is_not_repeated_on_every_poll() {
+    let mut f = fixture("v2-slow-reading");
+    let millis = Arc::new(Mutex::new(0u64));
+    {
+        let mut inner = f.fake.0.lock().unwrap();
+        inner.registry_failures = 9;
+        inner.registry_takes = Some((millis.clone(), 30_000));
+    }
+    f.app = Arc::new(App::at(f.fake.clone(), timed_glue(&f.base, &f.awake, &millis, Arc::new(|_, _| ())), PathBuf::from(r"C:\x.exe")));
+    let calls = || f.fake.0.lock().unwrap().registry_calls;
+    for _ in 0..3 {
+        get(&f.app);
+    }
+    assert_eq!(calls(), 1, "a slow reading must not run on every poll");
+    *millis.lock().unwrap() += 30_000;
+    get(&f.app);
+    assert_eq!(calls(), 2, "it is tried again after the wait");
 }
 
 /// One distro whose drive is unknown keeps the drives unknown, while what was read is still

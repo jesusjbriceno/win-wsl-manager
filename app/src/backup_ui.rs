@@ -541,7 +541,6 @@ impl App {
                 return (known.drives.clone(), false);
             }
         }
-        known.last_attempt = Some(now);
         // The page needs an answer whatever happens here; only a complete reading is kept as
         // the truth, and a partial one only adds what it did learn.
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -563,6 +562,8 @@ impl App {
             }
             _ => {}
         }
+        // Counted from the end: a reading may take as long as the wait itself.
+        known.last_attempt = Some((self.glue.now)());
         (known.drives.clone(), known.complete)
     }
 

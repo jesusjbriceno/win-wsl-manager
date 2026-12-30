@@ -168,7 +168,7 @@ def install_preview():
     data = S["installPlanData"] or {
         "guid": "guid-example-1", "name": "Example-1", "state": "analysed", "started": False,
         "aptGet": True, "root": False, "sudo": True, "lists": True,
-        # Engine M6: one unknown tool (dotnet, lists-never-downloaded) makes all four
+        # Engine M6: one unknown tool (dotnet, no-answer) makes all four
         # counts null, never a number beside an unknown.
         "extraPackages": None, "updatedPackages": None, "downgradedPackages": None, "removePackages": None,
         "notes": [],
@@ -176,7 +176,7 @@ def install_preview():
             {"id": "jq", "group": "basic", "package": "jq", "state": "offered", "version": "1.0-1", "reason": None},
             {"id": "pip3", "group": "development", "package": None, "state": "not-offered", "version": None, "reason": "no-package"},
             {"id": "fastfetch", "group": "terminal", "package": None, "state": "not-offered", "version": None, "reason": "not-in-archive"},
-            {"id": "dotnet", "group": "development", "package": None, "state": "unknown", "version": None, "reason": "lists-never-downloaded"},
+            {"id": "dotnet", "group": "development", "package": None, "state": "unknown", "version": None, "reason": "no-answer"},
         ],
         "previewId": "install-preview-abcdef0123456789",
     }
@@ -2041,6 +2041,8 @@ def c_install_discards_preview_on_analysis_change(browser, lang):
     """X6: Analysis Back and a different chosen environment discard the install preview and
     clear consent even when the same ids come back; consent is never carried across
     running to ready with the same preview id; a new preview id clears the tick."""
+    # The other environment is chosen below, so this check must not start on it.
+    browser.evaluate("document.querySelector('input[name=\"analysisEnv\"][value=\"guid-example-1\"]')?.click()")
     install_analysis_on(browser, missing=True)
     check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
     clicked(browser, "#installOpen")
