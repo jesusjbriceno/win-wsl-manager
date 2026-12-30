@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::guest;
-use win_wsl_manager_engine::host::{detect_host, Executor, Event, Host, RealHost, Registered, Removal, RunState};
+use win_wsl_manager_engine::host::{detect_host, preview_windows, Executor, Event, Host, RealHost, Registered, Removal, RunState};
 use win_wsl_manager_engine::plan::Catalog;
-use win_wsl_manager_engine::provision::{prepare, probe_host};
+use win_wsl_manager_engine::provision::{prepare, probe_host, Preparation};
 use win_wsl_manager_engine::run_cli;
 use win_wsl_manager_engine::store::{sha256_hex, Journal, Store, StoreError};
 use win_wsl_manager_engine::{detect_with, CommandOutput, Probe, SystemProbe, POWERSHELL_EXE, WSL_EXE, WSL_PACKAGE_EXE};
@@ -374,6 +374,13 @@ impl Host for Fake {
         Ok(self.wsl(args, None, "attached"))
     }
 
+    fn run_console(&self, args: &[String]) -> Result<CommandOutput, String> {
+        if self.0.cannot_start.get() {
+            return Err("spawn wsl.exe: not found".to_string());
+        }
+        Ok(self.wsl(args, None, "console"))
+    }
+
     fn run_read_only(&self, args: &[String], _: Duration) -> Result<CommandOutput, String> {
         Ok(self.wsl(args, None, "readonly"))
     }
@@ -391,6 +398,23 @@ fn consented_plan_id(host: &Fake, name: &str) -> String {
 
 fn outcome(result: std::result::Result<win_wsl_manager_engine::host::Outcome, StoreError>) -> win_wsl_manager_engine::host::Outcome {
     result.unwrap()
+}
+
+fn windows_fake(name: &str) -> (Temp, Fake) {
+    let (temp, mut fake) = Fake::new(name);
+    Rc::get_mut(&mut fake.0).unwrap().os = "windows";
+    (temp, fake)
+}
+
+fn windows_preview(host: &Fake, name: &str) -> Preparation {
+    preview_windows(host, &Catalog::builtin(), "wsl-base", name).unwrap()
+}
+
+fn state_commands(fake: &Fake) -> Vec<String> {
+    fake.wsl_commands()
+        .into_iter()
+        .filter(|line| line.starts_with("attached") || line.starts_with("stdin") || line.starts_with("console"))
+        .collect()
 }
 
 fn apply(host: &Fake, executor: &Executor, name: &str) -> win_wsl_manager_engine::host::Outcome {
@@ -1554,6 +1578,171 @@ fn the_store_lock_refuses_a_second_operation() {
         .apply(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
         .unwrap_err();
     assert_eq!(error.code, "locked");
+}
+
+// ---------------------------------------------------------------- preserve existing Linux path
+
+#[test]
+fn existing_linux_apply_keeps_attached_prompt_and_never_uses_console() {
+    let (_temp, fake) = Fake::new("linux-preserve");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let run = apply(&fake, &executor, LAB).run.unwrap();
+    assert!(fake.wsl_commands().iter().any(|line| line == "attached --distribution wwm-lab"));
+    assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("console")));
+    let journal = records(&state, &run);
+    assert!(journal.iter().any(|r| r[0] == "plan" && r[3] == "attached"));
+    assert!(journal.iter().all(|r| r[0] != "plan" || r[3] != "console"));
+}
+
+// ---------------------------------------------------------------- native Windows apply
+
+#[test]
+fn native_windows_preview_and_apply_prompt_in_console_and_own_only_the_new_guid() {
+    let (_temp, fake) = windows_fake("win-happy");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(plan.steps.iter().map(|s| s.id).collect::<Vec<_>>(), ["wsl2", "distro", "linux-user", "wsl-conf", "distro-restart"]);
+    let cancel = Cancel::default();
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "distro") {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert_eq!(first.state, RunState::Cancelled);
+    assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("console")));
+    let run = first.run.unwrap();
+    let done = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(done.state, RunState::Done);
+    let commands = fake.wsl_commands();
+    assert_eq!(commands.iter().filter(|line| *line == "console --distribution wwm-lab").count(), 1, "{commands:?}");
+    assert!(!commands.iter().any(|line| line == "attached --distribution wwm-lab"), "the user prompt is not plain stdio");
+    assert!(commands.iter().any(|line| line.contains("--install Ubuntu-26.04 --name wwm-lab")));
+    let registry = fake.0.registry.borrow().clone();
+    assert_eq!(registry.len(), 2);
+    assert_eq!(registry[0].0, fake.0.default.borrow().clone(), "the default distro stays");
+    let journal = records(&state, &run);
+    let pre: Vec<&str> = journal.iter().filter(|r| r[0] == "pre").map(|r| r[1].as_str()).collect();
+    assert_eq!(pre, [registry[0].0.as_str()]);
+    let owned = journal.iter().find(|r| r[0] == "owned").unwrap();
+    assert_eq!(owned[1], registry[1].0);
+    assert!(journal.iter().any(|r| r[0] == "plan" && r[3] == "console"), "the console mode is journalled");
+    assert_eq!(journal.last().unwrap()[1], "done");
+}
+
+#[test]
+fn native_windows_apply_refuses_a_wrong_or_changed_plan_before_any_command() {
+    let (_temp, fake) = windows_fake("win-stale");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    for other in [None, Some("wwm-other")] {
+        let plan_id = other.map(|name| windows_preview(&fake, name).plan_id()).unwrap_or_else(|| "0000".into());
+        let error = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.code, "authorization-stale", "{other:?}");
+        assert!(executor.runs().unwrap().is_empty());
+        assert!(state_commands(&fake).is_empty(), "no step command ran");
+    }
+    let plan = windows_preview(&fake, LAB);
+    let other = fake.register("wwm-other");
+    *fake.0.default.borrow_mut() = other;
+    let error = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "authorization-stale", "a changed default changes the plan");
+    assert!(state_commands(&fake).is_empty());
+}
+
+#[test]
+fn native_windows_apply_blocks_occupied_names_contradictions_and_missing_registry() {
+    for (case, setup, blocker) in [
+        ("occupied", 0, "distro-exists"),
+        ("contradiction", 1, "wsl-unknown"),
+        ("registry", 2, "registry-unreadable"),
+    ] {
+        let (_temp, fake) = windows_fake(&format!("win-{case}"));
+        match setup {
+            0 => {
+                fake.register(LAB);
+            }
+            1 => fake.0.wsl_installed.set(false),
+            _ => *fake.0.registry_error.borrow_mut() = Some("access denied".into()),
+        }
+        let plan = windows_preview(&fake, LAB);
+        assert!(plan.problems.iter().any(|p| p.code == blocker), "{case}: {:?}", plan.problems);
+        assert!(plan.steps.is_empty());
+        let executor = Executor::open(&_temp.0.join("state")).unwrap();
+        let error = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.code, "plan-blocked", "{case}");
+        assert!(error.detail.contains(blocker), "{case}: {error}");
+        assert!(executor.runs().unwrap().is_empty());
+        assert!(state_commands(&fake).is_empty(), "{case}: nothing changed state");
+    }
+    let (_temp, fake) = Fake::new("win-not-native");
+    assert_eq!(preview_windows(&fake, &Catalog::builtin(), "wsl-base", LAB).unwrap_err().code, "not-native-windows");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let error = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, "x", GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "plan-blocked");
+    assert!(error.detail.contains("not-native-windows"));
+    assert!(executor.runs().unwrap().is_empty());
+    assert!(state_commands(&fake).is_empty());
+}
+
+#[test]
+fn native_windows_apply_never_adopts_a_distro_from_an_unclean_install() {
+    let (_temp, fake) = windows_fake("win-unowned");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    fake.fail_next("distro");
+    fake.0.create_on_fail.set(true);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Uncertain, vec!["distro-unowned"]));
+    let run = outcome.run.unwrap();
+    let journal = records(&state, &run);
+    assert!(journal.iter().all(|r| r[0] != "owned"), "nothing is adopted");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--distribution") || line.contains("--terminate")));
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "not-owned");
+    assert_eq!(fake.0.registry.borrow()[0].0, fake.0.default.borrow().clone());
+}
+
+#[test]
+fn native_windows_platform_only_install_waits_for_a_manual_restart_and_replan() {
+    let (_temp, fake) = windows_fake("win-platform");
+    fake.0.wsl_installed.set(false);
+    fake.0.registry.borrow_mut().clear();
+    fake.0.version_ok.set(false);
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(plan.steps.iter().map(|s| s.id).collect::<Vec<_>>(), ["wsl2"]);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    let run = outcome.run.unwrap();
+    let commands = fake.wsl_commands();
+    assert!(commands.iter().any(|line| line.contains("--install --no-distribution")));
+    assert!(!commands.iter().any(|line| line.contains("--install Ubuntu-26.04")));
+    let resumed = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.contains("--install --no-distribution")).count(), 1);
+    fake.0.version_ok.set(true);
+    assert_eq!(executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap().state, RunState::Done);
+    assert!(fake.0.registry.borrow().is_empty());
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--install Ubuntu-26.04")));
+    let next = windows_preview(&fake, LAB);
+    assert!(next.steps.iter().any(|step| step.id == "distro"));
 }
 
 // ---------------------------------------------------------------- RealHost with fake scripts

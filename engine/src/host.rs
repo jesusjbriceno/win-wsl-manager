@@ -3,8 +3,10 @@
 //! [`RealHost`] runs the plan's programs on Windows: every argument is passed as an array, never
 //! through a shell, and any program other than the plan's `wsl.exe` and `powershell.exe` is
 //! refused. [`Executor`] keeps a durable journal (reusing [`Store`] and [`Journal`]) and runs the
-//! steps of one consented `planId`, with ownership, resume, removal and settlement rules. No
-//! command in this crate starts a real execution yet: the executor is a library.
+//! steps of one consented `planId`, with ownership, resume, removal and settlement rules. The
+//! opt-in native Windows API ([`preview_windows`], [`Executor::apply_windows`]) plans fresh with
+//! [`provision::prepare_windows`] and the authoritative registry; the CLI keeps its earlier path.
+//! No command in this crate starts a real execution yet: the executor is a library.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,8 +15,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::apply::Cancel;
-use crate::plan::Catalog;
-use crate::provision::{self, Expect, Step};
+use crate::plan::{Catalog, PlanError};
+use crate::provision::{self, Expect, Preparation, Step};
 use crate::store::{now_ms, sha256_hex, Journal, Store, StoreError, Result};
 use crate::{
     decode_windows_text, detect_with, run_captured, CommandOutput, Inventory, Probe, SystemProbe, MAX_COMMAND_BYTES,
@@ -443,11 +445,42 @@ pub fn detect_host(host: &dyn Host) -> Inventory {
     inventory
 }
 
+/// Native Windows preview: fresh detection, host facts and the host's authoritative registry fed
+/// to [`provision::prepare_windows`]. Opt-in library API; `wwm-plan` and [`Executor::apply`] keep
+/// their Linux/WSL path. A registry error becomes evidence for the planner (blocked as
+/// `registry-unreadable`), never an empty list.
+pub fn preview_windows(
+    host: &dyn Host,
+    catalog: &Catalog,
+    profile: &str,
+    name: &str,
+) -> std::result::Result<Preparation, PlanError> {
+    windows_plan(host, catalog, profile, name).map(|(preparation, _)| preparation)
+}
+
+fn windows_plan(
+    host: &dyn Host,
+    catalog: &Catalog,
+    profile: &str,
+    name: &str,
+) -> std::result::Result<(Preparation, Probe<Vec<Registered>>), PlanError> {
+    let registered = match host.registered() {
+        Ok(list) => Probe::Present(list),
+        Err(error) => Probe::Unknown(error),
+    };
+    let inventory = detect_host(host);
+    let facts = provision::probe_host(host);
+    let preparation = provision::prepare_windows(catalog, profile, &inventory, &facts, &registered, name)?;
+    Ok((preparation, registered))
+}
+
 /// How the executor runs one command of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Attached to the terminal: the user sees it, no timeout.
     Attached,
+    /// Visible console window of its own (the native Windows first-start prompt).
+    Console,
     /// With captured output and bytes on stdin (the guest program goes over stdin once).
     Stdin,
     /// Read-only and bounded.
@@ -458,13 +491,14 @@ impl Mode {
     fn label(self) -> &'static str {
         match self {
             Self::Attached => "attached",
+            Self::Console => "console",
             Self::Stdin => "stdin",
             Self::ReadOnly => "read-only",
         }
     }
 
     fn parse(label: &str) -> Option<Self> {
-        [Self::Attached, Self::Stdin, Self::ReadOnly]
+        [Self::Attached, Self::Console, Self::Stdin, Self::ReadOnly]
             .into_iter()
             .find(|mode| mode.label() == label)
     }
@@ -750,6 +784,50 @@ impl Executor {
             ));
         }
         let steps = exec_steps(&preparation.steps);
+        let id = self.store.create_run()?;
+        let mut journal = Journal::create(&self.journal_path(&id))?;
+        self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)
+            .map_err(|error| named(&id, error))?;
+        let data = self.load(&id)?.ok_or_else(corrupt)?;
+        self.execute(host, &id, data, journal, guest, cancel, observe).map_err(|error| named(&id, error))
+    }
+
+    /// Opt-in native Windows apply: replans fresh with [`preview_windows`], refuses a blocked
+    /// plan or a different `planId`, records everything durably, and then runs through the same
+    /// journal and executor. The `linux-user` prompt uses the visible console (never collected
+    /// credentials). The CLI still calls [`Executor::apply`].
+    pub fn apply_windows(
+        &self,
+        host: &dyn Host,
+        catalog: &Catalog,
+        profile: &str,
+        name: &str,
+        plan_id: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+    ) -> Result<Outcome> {
+        let _lock = self.store.lock()?;
+        check_guest(guest)?;
+        if let Some(run) = self.unsettled_run()? {
+            return Err(StoreError::new(
+                "unfinished-run",
+                format!("settle run {run} first: resume, close or remove it"),
+            ));
+        }
+        let (preparation, registered) = windows_plan(host, catalog, profile, name)
+            .map_err(|error| StoreError::new("plan-blocked", format!("{} ({})", error.code, error.message)))?;
+        if !preparation.problems.is_empty() {
+            let codes = preparation.problems.iter().map(|p| p.code).collect::<Vec<_>>().join(", ");
+            return Err(StoreError::new("plan-blocked", format!("the plan is blocked: {codes}")));
+        }
+        if preparation.plan_id() != plan_id {
+            return Err(StoreError::new("authorization-stale", "the plan changed since it was consented"));
+        }
+        let Probe::Present(registered) = registered else {
+            return Err(StoreError::new("registry-unreadable", "the registered distros could not be read"));
+        };
+        let steps = exec_steps_windows(&preparation.steps);
         let id = self.store.create_run()?;
         let mut journal = Journal::create(&self.journal_path(&id))?;
         self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)
@@ -1371,6 +1449,7 @@ impl Executor {
         };
         match mode {
             Mode::Attached => run(host.run_attached(args)),
+            Mode::Console => run(host.run_console(args)),
             Mode::Stdin => run(host.run_stdin(args, stdin, STDIN_TIMEOUT)),
             Mode::ReadOnly => run(host.run_read_only(args, CHECK_TIMEOUT)),
         }
@@ -1519,12 +1598,27 @@ fn corrupt() -> StoreError {
 
 /// Turns the planned steps into executable ones: commands with their mode and machine checks.
 fn exec_steps(steps: &[Step]) -> Vec<ExecStep> {
+    build_exec_steps(steps, false)
+}
+
+/// The native Windows path runs the interactive user prompt in its own visible console.
+fn exec_steps_windows(steps: &[Step]) -> Vec<ExecStep> {
+    build_exec_steps(steps, true)
+}
+
+fn build_exec_steps(steps: &[Step], windows_console: bool) -> Vec<ExecStep> {
     steps
         .iter()
         .map(|step| {
             let mut commands = Vec::new();
             if !step.command.is_empty() {
-                let mode = if step.stdin { Mode::Stdin } else { Mode::Attached };
+                let mode = if windows_console && step.interactive {
+                    Mode::Console
+                } else if step.stdin {
+                    Mode::Stdin
+                } else {
+                    Mode::Attached
+                };
                 commands.push((mode, step.command.clone()));
             }
             if let Some(run) = &step.run {
