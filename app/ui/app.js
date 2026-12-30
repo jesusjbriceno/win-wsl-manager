@@ -129,6 +129,7 @@ const TEXTS = {
     installTitle: 'Instalar lo que falta',
     installLegend: 'Marca las herramientas que faltan y quieres instalar',
     installOpen: 'Ver qué se instalaría',
+    installNoTools: 'Marca al menos una herramienta para ver qué se instalaría.',
     installPlanning: 'Comprobando qué se instalaría…',
     installPlanningCancel: 'Cancelar',
     installPlanTitle: 'Esto es lo que se instalaría:',
@@ -136,6 +137,7 @@ const TEXTS = {
     installCounts: (c) => installCountsSentence(c, {
       head: (n) => `apt añadiría ${n} ${n === 1 ? 'paquete nuevo' : 'paquetes nuevos'}`,
       connector: 'Además ',
+      alone: 'apt ',
       and: ' y ',
       update: (n) => `actualizaría ${n} ${n === 1 ? 'paquete' : 'paquetes'}`,
       downgrade: (n) => `bajaría de versión ${n} ${n === 1 ? 'paquete' : 'paquetes'}`,
@@ -310,6 +312,7 @@ const TEXTS = {
     installTitle: 'Install what is missing',
     installLegend: 'Tick the missing tools you want to install',
     installOpen: 'See what would be installed',
+    installNoTools: 'Tick at least one tool to see what would be installed.',
     installPlanning: 'Checking what would be installed…',
     installPlanningCancel: 'Cancel',
     installPlanTitle: 'This is what would be installed:',
@@ -317,6 +320,7 @@ const TEXTS = {
     installCounts: (c) => installCountsSentence(c, {
       head: (n) => `apt would add ${n} ${n === 1 ? 'new package' : 'new packages'}`,
       connector: 'It would also ',
+      alone: 'apt would ',
       and: ' and ',
       update: (n) => `update ${n} ${n === 1 ? 'package' : 'packages'}`,
       downgrade: (n) => `downgrade ${n} ${n === 1 ? 'package' : 'packages'}`,
@@ -447,6 +451,7 @@ const INSTALL_ERRORS = {
   'bad-language': ['El idioma de la página no se pudo usar para la instalación.', 'The page\'s language could not be used for the installation.'],
   'console-refused': ['No se pudo abrir la ventana de terminal; no se instaló nada.', 'The terminal window could not be opened; nothing was installed.'],
   'other-program-distro': ['Ese entorno pertenece a otro programa y no se completa.', 'That environment belongs to another program and is not completed.'],
+  'closing': ['La ventana se está cerrando.', 'The window is closing.'],
 };
 
 /** The counts sentence: whole sentences, correct singular and plural, and updates,
@@ -456,13 +461,19 @@ function installCountsSentence(c, words) {
   // apt's own simulation reports all four together; if any could not be read, none is
   // shown as a number (engine M6).
   if (!['added', 'updated', 'downgraded', 'removed'].every((key) => typeof c[key] === 'number')) return words.unknown;
-  const rest = [];
+  const extras = [];
   for (const [key, sentence] of [['updated', words.update], ['downgraded', words.downgrade], ['removed', words.remove]]) {
-    if (c[key] > 0) rest.push(sentence(c[key]));
+    if (c[key] > 0) extras.push(sentence(c[key]));
   }
-  if (!rest.length) return `${words.head(c.added)}.`;
-  const last = rest.pop();
-  return `${words.head(c.added)}. ${words.connector}${rest.length ? `${rest.join(', ')}${words.and}` : ''}${last}.`;
+  const joined = () => {
+    const last = extras.pop();
+    return `${extras.length ? `${extras.join(', ')}${words.and}` : ''}${last}`;
+  };
+  // Zero added packages are never said: with nothing else non-zero there is no sentence.
+  if (c.added === 0) return extras.length ? `${words.alone}${joined()}.` : '';
+  const head = `${words.head(c.added)}.`;
+  if (!extras.length) return head;
+  return `${head} ${words.connector}${joined()}.`;
 }
 
 /** Plain words for an install code, in the current language. */
@@ -581,10 +592,10 @@ function render() {
     $('next').textContent = nextText(wsl, distros, t);
     $('list').replaceChildren(...(distros || []).map((distro) => distroItem(distro, t)));
   }
-  // X1: the install step is offered only after a finished analysis with missing tools;
-  // creating an environment is still said as text, never as "installing not available".
+  // One place decides the only not-available text: creating an environment, once the page
+  // read the computer; installing is offered after an analysis with missing tools (X1).
   $('analysisNotYet').textContent = t.createNotYet;
-  $('analysisNotYet').hidden = state.kind !== 'ready' || Boolean(missingTools().length && $('install').getClientRects().length);
+  $('analysisNotYet').hidden = state.kind !== 'ready';
   $('analysisNotes').setAttribute('aria-label', t.notesLabel);
   renderBackup();
   renderAnalysis();
@@ -1142,9 +1153,6 @@ function renderAnalysis() {
   $('analysis').hidden = !visible;
   if (!visible) return;
   const focused = $('analysis').contains(document.activeElement) ? document.activeElement : null;
-  // Only creating an environment is still said as not available; installing is offered.
-  $('analysisNotYet').textContent = t.createNotYet;
-  $('analysisNotYet').hidden = false;
   say($('analysisPromise'), `${t.promiseNoChange} ${t.promiseOwnUser} ${t.promiseTime}`);
   const choosing = (phase === 'idle' || phase === 'error') && hasDistros;
   $('analysisChoose').hidden = !choosing;
@@ -1272,6 +1280,9 @@ $('envList').addEventListener('change', () => { discardInstall(); });
 
 /** True while an install request is on its way: a second one in that window is ignored. */
 let installStarting = false;
+// The install step always sends allowStart: false: it only works on the environment the
+// analysis already opened; a stopped environment gets the needs-start guidance instead.
+const INSTALL_ALLOW_START = false;
 
 $('installOpen').addEventListener('click', async () => {
   // Every preview needs its own confirmation: the consent tick of the last one is taken
@@ -1284,7 +1295,7 @@ $('installOpen').addEventListener('click', async () => {
   if (installStarting || !result || !ids.length) return;
   installStarting = true;
   try {
-    await actInstall('/api/install/preview', { guid: result.guid, ids, allowStart: false });
+    await actInstall('/api/install/preview', { guid: result.guid, ids, allowStart: INSTALL_ALLOW_START });
   } finally {
     installStarting = false;
   }
@@ -1318,7 +1329,7 @@ $('installStart').addEventListener('click', async () => {
   clearInstallConsent();
   try {
     // The language the terminal will speak travels here (X6, X7).
-    await actInstall('/api/install/start', { guid: result.guid, ids, previewId: preview.previewId, consent: true, lang, allowStart: false });
+    await actInstall('/api/install/start', { guid: result.guid, ids, previewId: preview.previewId, consent: true, lang, allowStart: INSTALL_ALLOW_START });
   } finally {
     installStarting = false;
   }
@@ -1339,6 +1350,7 @@ $('installTools').addEventListener('change', (event) => {
     clearInstallConsent();
     actInstall('/api/install/cancel', {});
   }
+  updateInstallOpen();
 });
 
 /** Discards any shown install preview or result with its consent and ticks: called when the
@@ -1461,10 +1473,8 @@ function installRefusalOf(preview) {
   if (preview.state === 'needs-start') return 'needs-start';
   const offered = (preview.tools || []).filter((tool) => tool.state === 'offered');
   if (!offered.length) return 'nothing-offered';
-  for (const note of preview.notes || []) {
-    if (NOTE_REFUSALS[note]) return NOTE_REFUSALS[note];
-    return 'unknown-note';
-  }
+  const note = (preview.notes || [])[0];
+  if (note !== undefined) return NOTE_REFUSALS[note] || 'unknown-note';
   // Engine J5: root true, or root false with sudo true, may go on; root false with sudo
   // false is no-privileges; everything unproven (null) is privileges-unknown.
   if (preview.root === true || preview.sudo === true) return null;
@@ -1516,6 +1526,7 @@ function renderInstall() {
   if ($('install').hidden) return;
   const focused = $('install').contains(document.activeElement) ? document.activeElement : null;
   buildInstallTools(missing);
+  updateInstallOpen();
   const choosing = phase === 'idle';
   $('installChoose').hidden = !choosing;
   $('installPlanning').hidden = phase !== 'planning';
@@ -1567,6 +1578,13 @@ function renderInstall() {
   }
 }
 
+/** With no tool ticked the preview button is disabled and a short visible note says why. */
+function updateInstallOpen() {
+  const any = document.querySelectorAll('#installTools input:checked').length > 0;
+  $('installOpen').disabled = !any;
+  say($('installNoTools'), any ? '' : TEXTS[lang].installNoTools);
+}
+
 function installFreshOf() {
   return installPollApplied || 0;
 }
@@ -1587,10 +1605,10 @@ function renderInstallPlan(t, preview) {
     if (tool.state === 'unknown') item.className = 'warn';
     list.append(item);
   }
-  $('installCounts').textContent = t.installCounts({
+  say($('installCounts'), t.installCounts({
     added: preview.extraPackages ?? '?', updated: preview.updatedPackages ?? '?',
     downgraded: preview.downgradedPackages ?? '?', removed: preview.removePackages ?? '?',
-  });
+  }));
   // X7: before consent, say truthfully who asks for the password: a root default user runs
   // as administrator with none; otherwise Linux may ask (sudo can remember it for a while),
   // hidden while typing and never seen by the application.
@@ -1607,7 +1625,6 @@ function renderInstallPlan(t, preview) {
   const refusal = installRefusalOf(preview);
   const refusalText = !refusal ? ''
     : refusal === 'needs-start' ? t.installNeedsStart
-    : refusal === 'privileges-unknown' ? installWords(refusal) || t.installUnknownError
     : installWords(refusal) || t.installUnknownError;
   $('installPlanRefusal').textContent = refusalText;
   $('installPlanRefusal').hidden = !refusal;

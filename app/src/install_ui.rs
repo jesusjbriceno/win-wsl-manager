@@ -17,6 +17,7 @@
 //! travels to the page: only the code, whose plain words live in the page (X12).
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -78,12 +79,29 @@ struct Shared {
     cancel_pending: bool,
     /// The cancel of the preview being computed (X2).
     planning_cancel: Option<Arc<Cancel>>,
+    /// True once the window has accepted closing (both parts agreed): a start that was
+    /// waiting must be refused and open nothing. A refusal does not set it.
+    closing: bool,
 }
 
 /// The state is replaced whole, so a thread that panicked while holding it left it valid;
 /// a poisoned lock must not take the window down with it.
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Starts a worker with `Builder::spawn`, so a failure to create the thread is a value
+/// (a result, never a panic). The seam lets tests force that failure without exhausting
+/// real threads.
+fn spawn_thread(
+    fail: &Arc<AtomicBool>,
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> Result<(), ()> {
+    if fail.load(Ordering::SeqCst) {
+        return Err(());
+    }
+    std::thread::Builder::new().name(name.to_string()).spawn(work).map(|_| ()).map_err(|_| ())
 }
 
 /// The install part of the application.
@@ -93,6 +111,8 @@ pub struct App {
     token: String,
     busy: Arc<Busy>,
     shared: Arc<Mutex<Shared>>,
+    /// Test seam: when set, starting a preview or run thread fails before a thread exists.
+    fail_spawn: Arc<AtomicBool>,
 }
 
 /// Every code the install part can answer with (X12): the page carries plain words for
@@ -124,17 +144,37 @@ pub const INSTALL_CODES: &[&str] = &[
     "unknown-note",
     "bad-language",
     "console-refused",
+    "closing",
 ];
 
 impl App {
     /// Builds the install part over the real host, the busy place shared with the backup
     /// and the analysis (X8), and the window's glue.
     pub fn new(host: Arc<dyn Host + Send + Sync>, busy: Arc<Busy>, glue: Glue) -> Self {
-        Self { host, glue, token: crate::backup_ui::token_of(), busy, shared: Arc::new(Mutex::new(Shared { phase: Phase::Idle, busy_claimed: false, cancel_pending: false, planning_cancel: None })) }
+        Self {
+            host,
+            glue,
+            token: crate::backup_ui::token_of(),
+            busy,
+            shared: Arc::new(Mutex::new(Shared {
+                phase: Phase::Idle,
+                busy_claimed: false,
+                cancel_pending: false,
+                planning_cancel: None,
+                closing: false,
+            })),
+            fail_spawn: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Test seam: makes the next thread starts fail without exhausting real threads.
+    pub fn set_spawn_failure(&self, fail: bool) {
+        self.fail_spawn.store(fail, Ordering::SeqCst);
     }
 
     /// True when the window may close now; an open terminal refuses it and the page says
-    /// to go on in that window (X9).
+    /// to go on in that window (X9). Accepting sets the closing flag under the same lock the
+    /// starts take; a refusal leaves it false so the window keeps working.
     pub fn request_close(&self) -> bool {
         let mut state = lock(&self.shared);
         match &mut state.phase {
@@ -142,7 +182,10 @@ impl App {
                 *close_requested = true;
                 false
             }
-            _ => true,
+            _ => {
+                state.closing = true;
+                true
+            }
         }
     }
 
@@ -206,8 +249,12 @@ impl App {
             return json_code("unknown-id");
         }
         let cancel = Arc::new(Cancel::default());
-        // Held until the phase is `Planning`, so two requests at once cannot start two jobs.
+        // Held until the phase is `Planning`, so two requests at once cannot start two jobs,
+        // and a close accepted meanwhile is seen under the same install lock (R4-002).
         let mut state = lock(&self.shared);
+        if state.closing {
+            return json_code("closing");
+        }
         if matches!(state.phase, Phase::Planning { .. } | Phase::Running { .. }) {
             return json_code("busy");
         }
@@ -216,15 +263,15 @@ impl App {
         if !self.busy.claim(BUSY_OWNER) {
             return json_code("busy");
         }
-        state.phase = Phase::Planning { started: (self.glue.now)() };
+        let previous = std::mem::replace(&mut state.phase, Phase::Planning { started: (self.glue.now)() });
+        let previous_cancel_pending = std::mem::replace(&mut state.cancel_pending, false);
+        let previous_planning_cancel = std::mem::replace(&mut state.planning_cancel, Some(cancel.clone()));
         state.busy_claimed = true;
-        state.cancel_pending = false;
-        state.planning_cancel = Some(cancel.clone());
         drop(state);
         let host = self.host.clone();
         let shared = self.shared.clone();
         let busy = self.busy.clone();
-        std::thread::spawn(move || {
+        let spawned = spawn_thread(&self.fail_spawn, "install-preview", move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 install::preview(&*host, &guid, &ids, allow_start, Limits::default(), &cancel)
             }));
@@ -251,6 +298,18 @@ impl App {
                 busy.release(BUSY_OWNER);
             }
         });
+        if spawned.is_err() {
+            // R4-001: the thread never started. Put the phase and the busy place back and
+            // answer internal-error; the window stays able to close and work.
+            let mut state = lock(&self.shared);
+            state.phase = previous;
+            state.cancel_pending = previous_cancel_pending;
+            state.planning_cancel = previous_planning_cancel;
+            state.busy_claimed = false;
+            drop(state);
+            self.busy.release(BUSY_OWNER);
+            return json_code("internal-error");
+        }
         ok_json()
     }
 
@@ -280,8 +339,12 @@ impl App {
         if !json_true(body, "consent") {
             return json_code("consent-missing");
         }
-        // Held until the phase is `Running`, so two requests at once cannot start two runs.
+        // Held until the phase is `Running`, so two requests at once cannot start two runs,
+        // and an accepted close is seen under the same install lock (R4-002).
         let mut state = lock(&self.shared);
+        if state.closing {
+            return json_code("closing");
+        }
         let shown = match &state.phase {
             Phase::Ready { preview } => preview.id.clone(),
             Phase::Planning { .. } | Phase::Running { .. } => return json_code("busy"),
@@ -296,16 +359,16 @@ impl App {
             return json_code("busy");
         }
         state.busy_claimed = true;
-        state.cancel_pending = false;
+        let previous_cancel_pending = std::mem::replace(&mut state.cancel_pending, false);
         let started = (self.glue.now)();
-        state.phase = Phase::Running { started, close_requested: false };
+        let previous = std::mem::replace(&mut state.phase, Phase::Running { started, close_requested: false });
         drop(state);
         let host = self.host.clone();
         let shared = self.shared.clone();
         let busy = self.busy.clone();
         let glue_now = self.glue.now.clone();
         let notify = self.glue.notify.clone();
-        std::thread::spawn(move || {
+        let spawned = spawn_thread(&self.fail_spawn, "install-run", move || {
             // The application never cancels an installation that has started (J10): the
             // cancel handed to the engine is one that is never cancelled, so the engine's
             // own pre-console refusals still work but nothing here pulls it.
@@ -348,6 +411,17 @@ impl App {
             // shows (X11).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(end, &lang)));
         });
+        if spawned.is_err() {
+            // R4-001: no thread started, so nothing opened and no notification is due. Put
+            // the shown preview and the busy place back; the window can close and work.
+            let mut state = lock(&self.shared);
+            state.phase = previous;
+            state.cancel_pending = previous_cancel_pending;
+            state.busy_claimed = false;
+            drop(state);
+            self.busy.release(BUSY_OWNER);
+            return json_code("internal-error");
+        }
         ok_json()
     }
 

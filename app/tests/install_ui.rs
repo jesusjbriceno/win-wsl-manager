@@ -15,7 +15,7 @@ use std::time::Duration;
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App as BackupApp, Drive, Glue, Request, RunEnd};
 use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
-use win_wsl_manager::Busy;
+use win_wsl_manager::{may_close, Busy};
 use win_wsl_manager_engine::analysis::ANALYSIS_SCRIPT;
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::host::{Host, Registered};
@@ -56,6 +56,8 @@ struct Inner {
     console_exit: Option<Option<i32>>,
     console_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
     console_panics: bool,
+    /// The backup's export blocks on this gate, so a backup run is Running for close tests.
+    export_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
 }
 
 impl Default for Inner {
@@ -71,6 +73,7 @@ impl Default for Inner {
             console_exit: Some(Some(0)),
             console_gate: None,
             console_panics: false,
+            export_gate: None,
         }
     }
 }
@@ -166,6 +169,12 @@ impl Fake {
     /// The NEXT preview script run panics (W6); later runs answer normally again.
     fn preview_panics(&self) -> &Self {
         *self.0.lock().unwrap().preview_mode.lock().unwrap() = PreviewMode::Panic;
+        self
+    }
+
+    /// The backup's export holds until the test releases the gate.
+    fn export_gate(&self, gate: Arc<(AtomicBool, AtomicBool)>) -> &Self {
+        self.0.lock().unwrap().export_gate = Some(gate);
         self
     }
 
@@ -289,6 +298,16 @@ impl Host for Fake {
         Some("C:".into())
     }
     fn export(&self, _: &str, _: &Path, _: &Cancel) -> Result<CommandOutput, String> {
+        let gate = self.0.lock().unwrap().export_gate.clone();
+        if let Some(gate) = gate {
+            gate.0.store(true, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while !gate.1.load(Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(10), "the export gate was never released");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return Err("stopped by the test".into());
+        }
         Err("no export prepared".into())
     }
 }
@@ -432,6 +451,24 @@ fn field(json: &str, key: &str) -> Option<String> {
 
 fn token(app: &InstallApp) -> String {
     field(&get(app).1, "token").expect("the install state carries the token")
+}
+
+/// Waits with a deadline for the notification callback, which runs after the phase change
+/// the poll already saw; returns once the expected entries are all there.
+fn wait_notes(notes: &Notes, expected: &[(RunEnd, &str)], what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let want: Vec<(RunEnd, String)> = expected.iter().map(|(end, lang)| (*end, lang.to_string())).collect();
+    loop {
+        let got = notes.lock().unwrap().clone();
+        if got.len() >= want.len() {
+            assert_eq!(got, want, "{what}");
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("{what}: the notification never arrived: {got:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Waits until the install phase is one of `until` (or the wait times out).
@@ -596,8 +633,7 @@ fn the_preview_is_shown_with_its_facts_and_the_run_reports_the_fresh_analysis() 
     assert!(result.contains("\"reason\":\"done\""), "{result}");
     assert!(result.contains("\"outcome\":\"installed\""), "{result}");
     assert!(result.contains("\"exitCode\":0"), "{result}");
-    let notes = f.notes.lock().unwrap().clone();
-    assert_eq!(notes, vec![(RunEnd::Done, "en".to_string())], "{notes:?}");
+    wait_notes(&f.notes, &[(RunEnd::Done, "en")], "done notification");
 }
 
 #[test]
@@ -775,8 +811,7 @@ fn a_panic_ends_as_an_error_and_frees_the_busy() {
     assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
     let json = poll(&f.install, "running", &["error"], 10);
     assert!(json.contains("\"error\":{\"code\":\"internal-error\"}"), "{json}");
-    let notes = f.notes.lock().unwrap().clone();
-    assert_eq!(notes, vec![(RunEnd::Failed, "en".to_string())], "{notes:?}");
+    wait_notes(&f.notes, &[(RunEnd::Failed, "en")], "panic notification");
     // And the busy place is free again.
     assert_eq!(ask_preview(&f.install), "{\"ok\":true}");
     poll(&f.install, "planning", &["ready"], 5);
@@ -787,9 +822,7 @@ fn a_panic_ends_as_an_error_and_frees_the_busy() {
 #[test]
 fn the_window_cannot_close_while_the_terminal_is_open() {
     let f = fixture("x9-close");
-    assert!(f.install.request_close(), "an idle install must not refuse closing");
     let preview_id = ready(&f.install);
-    assert!(f.install.request_close(), "a shown preview must not refuse closing");
     let console_gate = gate();
     f.fake.console_gate(console_gate.clone());
     assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
@@ -801,6 +834,12 @@ fn the_window_cannot_close_while_the_terminal_is_open() {
     poll(&f.install, "running", &["finished"], 10);
     assert!(f.install.request_close(), "a finished install must not refuse closing");
     assert!(get(&f.install).1.contains("\"closeRequested\":false"));
+    // An idle install and a shown preview also accept closing, each on its own window.
+    let idle = fixture("x9-close-idle");
+    assert!(idle.install.request_close(), "an idle install must not refuse closing");
+    let shown = fixture("x9-close-preview");
+    let _ = ready(&shown.install);
+    assert!(shown.install.request_close(), "a shown preview must not refuse closing");
 }
 
 // --- X10, X11: a bad end never reads as success --------------------------------
@@ -817,7 +856,7 @@ fn a_bad_end_never_reads_as_success() {
     let result = &json[json.find("\"result\":").unwrap()..];
     assert!(result.contains("\"reason\":\"not-finished\""), "{result}");
     assert!(result.contains("\"outcome\":\"installed\""), "{result}");
-    assert_eq!(*f.notes.lock().unwrap(), vec![(RunEnd::Failed, "en".to_string())]);
+    wait_notes(&f.notes, &[(RunEnd::Failed, "en")], "exit 12 notification");
     // Exit 14 is the script's own interrupted code, with its own reason (L123).
     let f = fixture("x10-exit14");
     f.fake.console_exit(Some(Some(14)));
@@ -825,7 +864,7 @@ fn a_bad_end_never_reads_as_success() {
     assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
     let json = poll(&f.install, "running", &["finished"], 10);
     assert!(json[json.find("\"result\":").unwrap()..].contains("\"reason\":\"interrupted\""), "{json}");
-    assert_eq!(*f.notes.lock().unwrap(), vec![(RunEnd::Failed, "en".to_string())]);
+    wait_notes(&f.notes, &[(RunEnd::Failed, "en")], "exit 14 notification");
     // Exit 0 but the tool is still missing: the fresh analysis decides, never the code (J9).
     let f = fixture("x10-still-missing");
     f.fake.still_missing();
@@ -836,7 +875,7 @@ fn a_bad_end_never_reads_as_success() {
     let result = &json[json.find("\"result\":").unwrap()..];
     assert!(result.contains("\"reason\":\"done\""), "{result}");
     assert!(result.contains("\"outcome\":\"still-missing\""), "{result}");
-    assert_eq!(*f.notes.lock().unwrap(), vec![(RunEnd::Failed, "en".to_string())]);
+    wait_notes(&f.notes, &[(RunEnd::Failed, "en")], "still-missing notification");
 }
 
 // --- X2, V9a: the elapsed time, measured with the injected clock ----------------
@@ -929,4 +968,185 @@ fn the_preview_relays_the_engine_notes_for_removal_and_downgrade_in_order() {
     let preview = &json[json.find("\"preview\":").unwrap()..];
     assert!(preview.contains("\"notes\":[\"would-remove\",\"would-downgrade\"]"), "{preview}");
     assert!(preview.contains("\"downgradedPackages\":1,\"removePackages\":1"), "{preview}");
+}
+
+// --- R4-002 closing flag, R4-001 spawn failure rollback, R2-* INSTALL_CODES -----
+
+#[test]
+fn an_accepted_close_refuses_a_waiting_start_and_opens_nothing() {
+    let f = fixture("close-accepted");
+    let preview_id = ready(&f.install);
+    assert!(f.install.request_close(), "an idle install accepts closing");
+    // The window has accepted closing: a start that arrives now is refused and opens nothing.
+    let answer = start_run(&f.install, &preview_id);
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"closing\"}", "{answer}");
+    assert!(f.fake.console_runs().is_empty(), "a start after accepted close opened the console");
+    let answer = ask_preview(&f.install);
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"closing\"}", "{answer}");
+    assert_eq!(field(&get(&f.install).1, "phase").as_deref(), Some("ready"), "the closing refusal changed the phase");
+}
+
+#[test]
+fn a_refused_close_while_running_does_not_mark_the_install_as_closing() {
+    let f = fixture("close-refused-running");
+    let preview_id = ready(&f.install);
+    let console_gate = gate();
+    f.fake.console_gate(console_gate.clone());
+    assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
+    wait_started(&console_gate, "the install console");
+    // Refused while running: only the page warning, never the accepted-closing flag.
+    assert!(!f.install.request_close());
+    assert!(get(&f.install).1.contains("\"closeRequested\":true"));
+    console_gate.1.store(true, Ordering::SeqCst);
+    poll(&f.install, "running", &["finished"], 10);
+    // Closing was never accepted, so a new preview still starts at once.
+    assert_eq!(ask_preview(&f.install), "{\"ok\":true}");
+    poll(&f.install, "planning", &["ready"], 5);
+}
+
+#[test]
+fn a_spawn_failure_restores_the_phase_and_the_busy_place() {
+    // Preview spawn failure from idle: answer internal-error, phase idle, busy free, close ok.
+    let f = fixture("spawn-fail-preview");
+    f.install.set_spawn_failure(true);
+    assert_eq!(ask_preview(&f.install), "{\"ok\":false,\"code\":\"internal-error\"}");
+    let (_, json) = get(&f.install);
+    assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
+    assert!(json.contains("\"preview\":null"), "{json}");
+    f.install.set_spawn_failure(false);
+    let preview_id = ready(&f.install);
+    // Preview spawn failure from ready: the shown preview stays, phase ready, busy free.
+    f.install.set_spawn_failure(true);
+    assert_eq!(ask_preview(&f.install), "{\"ok\":false,\"code\":\"internal-error\"}");
+    let (_, json) = get(&f.install);
+    assert_eq!(field(&json, "phase").as_deref(), Some("ready"), "{json}");
+    assert!(json.contains(&format!("\"previewId\":\"{preview_id}\"")), "{json}");
+    // Start spawn failure: no console opens, phase returns to ready, busy free, window closes.
+    assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":false,\"code\":\"internal-error\"}");
+    let (_, json) = get(&f.install);
+    assert_eq!(field(&json, "phase").as_deref(), Some("ready"), "{json}");
+    assert!(json.contains(&format!("\"previewId\":\"{preview_id}\"")), "{json}");
+    assert!(f.fake.console_runs().is_empty(), "a failed spawn opened the console");
+    f.install.set_spawn_failure(false);
+    // The busy place is free: the same preview starts and finishes normally.
+    assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
+    poll(&f.install, "running", &["finished"], 10);
+    // Right after a failed spawn (before any retry) the window can still close.
+    let closed_preview = fixture("spawn-fail-close-preview");
+    closed_preview.install.set_spawn_failure(true);
+    assert_eq!(ask_preview(&closed_preview.install), "{\"ok\":false,\"code\":\"internal-error\"}");
+    assert!(closed_preview.install.request_close(), "a failed preview spawn left the window unable to close");
+    let closed_start = fixture("spawn-fail-close-start");
+    let pid = ready(&closed_start.install);
+    closed_start.install.set_spawn_failure(true);
+    assert_eq!(start_run(&closed_start.install, &pid), "{\"ok\":false,\"code\":\"internal-error\"}");
+    assert!(closed_start.install.request_close(), "a failed start spawn left the window unable to close");
+}
+
+#[test]
+fn a_refused_close_by_the_backup_does_not_mark_the_install_as_closing() {
+    let f = fixture("close-backup-refuses");
+    let export_gate = gate();
+    f.fake.export_gate(export_gate.clone());
+    let btoken = {
+        let answer = f.backup.reply(Request { method: "GET", path: "/api/backup/state", origin: None, token: None, body: &[] });
+        field(&String::from_utf8(answer.body).unwrap(), "token").unwrap()
+    };
+    let backup_post = |path: &str, body: &str| {
+        let answer = f.backup.reply(Request { method: "POST", path, origin: Some("http://wwm.localhost"), token: Some(&btoken), body: body.as_bytes() });
+        String::from_utf8(answer.body).unwrap()
+    };
+    let backup_phase = || {
+        let answer = f.backup.reply(Request { method: "GET", path: "/api/backup/state", origin: None, token: None, body: &[] });
+        String::from_utf8(answer.body).unwrap()
+    };
+    assert_eq!(backup_post("/api/backup/preview", "{\"drive\":\"C\"}"), "{\"ok\":true}");
+    let plan = {
+        let start = std::time::Instant::now();
+        loop {
+            let json = backup_phase();
+            if field(&json, "phase").as_deref() == Some("ready") {
+                break json;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "backup preview never ready: {json}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let backup_id = field(&plan[plan.find("\"preview\":").unwrap()..], "backupId").unwrap();
+    assert_eq!(backup_post("/api/backup/start", &format!("{{\"backupId\":\"{backup_id}\",\"confirm\":true}}")), "{\"ok\":true}");
+    wait_started(&export_gate, "the backup export");
+    // The window asks the backup first; its refusal must leave the install unmarked.
+    assert!(!may_close(&f.backup, &f.install), "closing was accepted while the backup ran");
+    assert!(backup_phase().contains("\"closeRequested\":true"));
+    export_gate.1.store(true, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    loop {
+        let json = backup_phase();
+        if field(&json, "phase").as_deref() == Some("finished") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "backup never finished: {json}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The window stayed open and the install keeps working: not marked as closing.
+    assert_eq!(ask_preview(&f.install), "{\"ok\":true}");
+    poll(&f.install, "planning", &["ready"], 5);
+}
+
+/// Every code the install part can answer with has plain words in both languages.
+#[test]
+fn every_install_code_has_words_in_both_languages() {
+    let script = include_str!("../ui/app.js");
+    for code in win_wsl_manager::install_ui::INSTALL_CODES {
+        let mut found = false;
+        for line in script.lines() {
+            let line = line.trim();
+            if !(line.starts_with(&format!("'{code}':")) || line.starts_with(&format!("{code}:"))) {
+                continue;
+            }
+            let rest = line.split_once(':').unwrap().1.trim();
+            if !rest.starts_with('[') {
+                continue;
+            }
+            if two_languages(rest) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "the install code {code} has no two-language words in the page");
+    }
+}
+
+/// True when the JS array literal starts with two non-empty quoted strings.
+fn two_languages(array: &str) -> bool {
+    let mut rest = array.trim_start().trim_start_matches('[').trim_start();
+    let mut count = 0;
+    while let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
+        let mut chars = rest[quote.len_utf8()..].chars();
+        let mut value = String::new();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    value.push(next);
+                }
+            } else if ch == quote {
+                closed = true;
+                break;
+            } else {
+                value.push(ch);
+            }
+        }
+        if !closed || value.trim().is_empty() {
+            return false;
+        }
+        count += 1;
+        rest = chars.as_str().trim_start();
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after.trim_start();
+        } else {
+            break;
+        }
+    }
+    count >= 2
 }

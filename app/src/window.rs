@@ -18,7 +18,7 @@ use tao::window::{Icon, WindowBuilder};
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App, Drive, Glue, Request, RunEnd};
 use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
-use win_wsl_manager::{balloon_text, Busy, Notice};
+use win_wsl_manager::{balloon_text, may_close, Busy, Notice};
 use win_wsl_manager_engine::host::{Host, RealHost};
 use wry::http::Response;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
@@ -390,7 +390,7 @@ pub fn open() -> Result<(), String> {
                 // An analysis never blocks closing: the page's program ends with the window,
                 // and whether the Linux side stops at once is not proven; the script the
                 // program runs writes nothing itself, but the user's start-up files may.
-                if app_for_close.request_close() && install_for_close.request_close() {
+                if may_close(&app_for_close, &install_for_close) {
                     remove_tray(&handle_for_loop, &tray_for_loop, true);
                     *flow = ControlFlow::Exit;
                 }

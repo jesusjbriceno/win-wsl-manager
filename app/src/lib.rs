@@ -13,9 +13,10 @@ pub mod analysis_ui;
 pub mod backup_ui;
 pub mod install_ui;
 
-/// The one busy place shared by the backup and the analysis (W6): a request claims it under
-/// one lock, so two requests that arrive at the same moment cannot both start. Each changing
-/// part also keeps its own phase, but the claim is the final arbiter across both parts.
+/// The one busy place shared by the three changing parts — the backup, the analysis and the
+/// install (W6, X8): a request claims it under one lock, so two requests that arrive at the
+/// same moment cannot both start. Each changing part also keeps its own phase, but the claim
+/// is the final arbiter across all three.
 pub struct Busy {
     owner: Mutex<Option<&'static str>>,
 }
@@ -26,7 +27,8 @@ impl Busy {
         Self { owner: Mutex::new(None) }
     }
 
-    /// One busy place shared by every part of the window (W6).
+    /// One busy place shared by the three parts of the window: backup, analysis, install
+    /// (W6, X8).
     pub fn shared() -> Arc<Self> {
         Arc::new(Self::new())
     }
@@ -82,6 +84,13 @@ pub fn balloon_text(notice: Notice, end: RunEnd, lang: &str) -> (&'static str, &
         (Notice::Install, RunEnd::Cancelled, false) => ("Install", "The installation did not finish."),
         (Notice::Install, RunEnd::Failed, false) => ("Install", "The installation did not finish."),
     }
+}
+
+/// Asks both parts that can block closing whether the window may close: the backup first,
+/// then the install. Both decisions are short-circuited, so a refusal by one never calls the
+/// other and never leaves the other marked as closing; the window stays open and working.
+pub fn may_close(backup: &backup_ui::App, install: &install_ui::App) -> bool {
+    backup.request_close() && install.request_close()
 }
 
 /// The page may only load what the executable embeds.

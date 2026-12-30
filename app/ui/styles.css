@@ -100,7 +100,8 @@ label.confirm input { width: 18px; height: 18px; accent-color: var(--accent); }
 #installNotAttempted { color: var(--muted); }
 #installResultTools li { color: var(--text); }
 #installCloseWarning { font-weight: 600; }
-#installStart:disabled { opacity: 0.45; cursor: not-allowed; }
+#installStart:disabled, #installOpen:disabled { opacity: 0.45; cursor: not-allowed; }
+#installNoTools { color: var(--muted); margin: 8px 0 0; }
 #installErrorRow { margin-top: 8px; }
 @media (max-width: 500px) {
   main { padding: 24px 16px; }

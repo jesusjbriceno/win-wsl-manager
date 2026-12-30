@@ -1657,10 +1657,6 @@ def c_analysis_progress_and_result_without_inventory(browser, lang):
 INSTALL_WORDS = {"es": "Instalada", "en": "Installed"}
 
 
-def install_words(browser, key):
-    return browser.evaluate(f"TEXTS[document.documentElement.lang].{key}")
-
-
 def install_code_words(browser, code):
     """The page's own words for an install code, read from the real page script."""
     return browser.evaluate(f"installWords({code!r})")
@@ -2177,6 +2173,58 @@ def c_install_counts_fixture_and_mixed_null(browser, lang):
     check("1" in numeric and "2" in numeric, f"the numeric sentence lost its numbers: {numeric}")
     clicked(browser, "#installBack")
     check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back at the end")
+    # Zero added packages is never said: nothing else non-zero omits the sentence; other
+    # counts alone say only those.
+    zero = browser.evaluate("TEXTS[document.documentElement.lang].installCounts({added: 0, updated: 0, downgraded: 0, removed: 0})")
+    check(zero == "", f"zero added packages still says a sentence: {zero}")
+    only_updates = browser.evaluate("TEXTS[document.documentElement.lang].installCounts({added: 0, updated: 2, downgraded: 0, removed: 0})")
+    check("0 " not in only_updates and "2" in only_updates,
+          f"zero added packages is mentioned beside updates: {only_updates}")
+    whole = "apt actualizaría 2 paquetes." if lang == "es" else "apt would update 2 packages."
+    check(only_updates == whole, f"the sentence without added packages does not stand alone: {only_updates}")
+    preview = dict(preview)
+    preview.update({"previewId": "install-preview-zero", "extraPackages": 0, "updatedPackages": 0,
+                    "downgradedPackages": 0, "removePackages": 0})
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the zero-count plan never showed")
+    check(browser.wait("document.getElementById('installCounts').textContent === '' && document.getElementById('installCounts').hidden"),
+          "a zero-count preview still shows a counts line")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back after zero")
+
+
+def c_install_no_tools_ticked_disables_preview(browser, lang):
+    """X2/X6: with no tool ticked the preview button is disabled and a short visible
+    explanation says why, in the current language."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    browser.evaluate("document.querySelector('#installTools input[data-id=jq]').focus(); "
+                     "document.querySelector('#installTools input[data-id=jq]').click()")
+    check(browser.wait("document.getElementById('installOpen').disabled"),
+          "the preview button stayed enabled with no tool ticked")
+    check(browser.wait("!document.getElementById('installNoTools').hidden && "
+                       "document.getElementById('installNoTools').getClientRects().length > 0 && "
+                       "document.getElementById('installNoTools').textContent === "
+                       "TEXTS[document.documentElement.lang].installNoTools"),
+          "the no-tools explanation did not show")
+    before = len(control_state(browser)["installStarts"])
+    clicked(browser, "#installOpen")
+    time.sleep(0.4)
+    check(len(control_state(browser)["installStarts"]) == before,
+          "a disabled preview button still sent a request")
+    other = "en" if lang == "es" else "es"
+    try:
+        clicked(browser, f'[data-lang="{other}"]')
+        check(browser.wait("document.getElementById('installNoTools').textContent === "
+                           "TEXTS[document.documentElement.lang].installNoTools && "
+                           "document.getElementById('installOpen').disabled"),
+              "the no-tools explanation or disabled button was lost on the language change")
+    finally:
+        set_language(browser, lang)
+    browser.evaluate("document.querySelector('#installTools input[data-id=jq]').click()")
+    check(browser.wait("!document.getElementById('installOpen').disabled && "
+                       "document.getElementById('installNoTools').hidden"),
+          "ticking a tool did not enable the preview button and hide the explanation")
 
 
 def c_install_wording_is_natural(browser, lang):
@@ -2260,6 +2308,7 @@ CHECKS = [
     (c_install_tools_deselection_and_disabled_style, "install tools deselection and disabled style"),
     (c_install_wording_is_natural, "install wording is natural"),
     (c_install_counts_fixture_and_mixed_null, "install counts fixture and mixed null"),
+    (c_install_no_tools_ticked_disables_preview, "install no tools ticked disables preview"),
 ]
 
 
