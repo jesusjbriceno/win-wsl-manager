@@ -4,7 +4,7 @@ const TEXTS = {
   es: {
     title: 'Esto es lo que hay en tu equipo',
     lede: 'Antes de proponerte nada, comprobamos si ya tienes WSL y qué entornos hay.',
-    readOnly: 'Esta versión consulta el equipo y puede copiar todos los entornos en la unidad que elijas. No instala ni borra nada.',
+    readOnly: 'Esta versión consulta el equipo, puede copiar todos los entornos en la unidad que elijas y puede instalar lo que falte en el entorno que elijas, en su propia terminal. No borra nada y no instala nada sin que lo pidas.',
     distros: 'Entornos de Linux',
     again: 'Comprobar de nuevo',
     busy: 'Comprobando tu equipo…',
@@ -69,7 +69,6 @@ const TEXTS = {
     // The analysis of one environment (T5a, W1-W8).
     analysisTitle: 'Revisar un entorno',
     createNotYet: 'Crear un entorno nuevo: todavía no está disponible en esta versión.',
-    installNotYet: 'Instalar lo que falte: todavía no está disponible en esta versión.',
     envLegend: 'Elige el entorno que quieres revisar',
     envUnknown: 'No se pudo leer la lista de entornos. Pulsa «Comprobar de nuevo» arriba para intentarlo otra vez.',
     otherPrograms: 'Estos entornos pertenecen a otros programas y no se ofrecen:',
@@ -126,11 +125,66 @@ const TEXTS = {
     nvimConfigs: (list) => (list ? `Configuraciones de Neovim encontradas: ${list}. Ninguna está elegida.` : 'No se encontró ninguna configuración de Neovim.'),
     notesLabel: 'Notas',
     origins: { apt: 'apt', Homebrew: 'Homebrew', NVM: 'NVM', '/opt': '/opt', '/usr/local': '/usr/local', snap: 'snap', system: 'el sistema', 'user folder': 'tu carpeta de usuario' },
+    // The install step (T5b, X1-X12).
+    installTitle: 'Instalar lo que falta',
+    installLegend: 'Marca las herramientas que faltan y quieres instalar',
+    installOpen: 'Ver qué se instalaría',
+    installPlanning: 'Comprobando qué se instalaría…',
+    installPlanningCancel: 'Cancelar',
+    installPlanTitle: 'Esto es lo que se instalaría:',
+    installSharedLibs: 'Algunas herramientas comparten bibliotecas con otros programas: apt podría actualizarlas también.',
+    installCounts: (c) => installCountsSentence(c, {
+      head: (n) => `apt añadiría ${n} ${n === 1 ? 'paquete nuevo' : 'paquetes nuevos'}`,
+      connector: 'Además ',
+      and: ' y ',
+      update: (n) => `actualizaría ${n} ${n === 1 ? 'paquete' : 'paquetes'}`,
+      downgrade: (n) => `bajaría de versión ${n} ${n === 1 ? 'paquete' : 'paquetes'}`,
+      remove: (n) => `quitaría ${n} ${n === 1 ? 'paquete' : 'paquetes'}`,
+      unknown: 'No se pudo contar cuántos paquetes añadiría apt.',
+    }),
+    installTerminal: 'Se abrirá una ventana de terminal. Ahí te pedirá Linux la contraseña: no se ve mientras la escribes y la aplicación nunca la ve.',
+    installConsent: 'He leído qué se va a instalar y quiero seguir',
+    installBackupFirst: 'Antes de instalar se recomienda hacer una copia de seguridad de todos los entornos; no es obligatoria: ',
+    backupLink: 'ver la copia de seguridad',
+    installStart: 'Instalar',
+    installBack: 'Volver',
+    installRunning: 'La instalación sigue en su ventana de terminal. Avanza allí; cuando termine, esta aplicación comprobará qué se instaló.',
+    installCloseWarning: 'La instalación está en marcha en su ventana de terminal: no puedes cerrar esta ventana hasta que termine.',
+    installResultDone: 'Todo lo que se intentó instalar quedó instalado.',
+    installResultBad: 'La instalación no terminó bien.',
+    installReasonNext: 'Repite el análisis de arriba para ver qué quedó instalado; puedes volver a intentar la instalación cuando quieras.',
+    installOutcomes: { installed: 'Instalada', 'still-missing': 'Sigue faltando', 'not-checked': 'No se pudo comprobar', found: 'Está, pero la instalación no terminó bien' },
+    installNotAttempted: 'No se intentó con:',
+    installUnknownError: 'Algo falló al preparar o hacer la instalación. Vuelve a intentarlo desde la vista previa.',
+    installNeedsStart: 'El entorno está detenido. Para instalar hay que arrancarlo y analizarlo antes: vuelve al análisis y pulsa «Arrancarlo y revisar».',
+    installReasons: {
+      done: '',
+      'not-finished': 'La instalación no terminó: por ejemplo, respondiste que no o falló la conexión. Repite el análisis de arriba para ver qué quedó instalado; puedes volver a intentarlo cuando quieras.',
+      'no-privileges': 'Tu usuario no tiene permiso de administrador (sudo), o la contraseña no era correcta; no se instaló nada. Repite el análisis de arriba para ver qué quedó instalado.',
+      'update-failed': 'No se pudieron actualizar las listas de paquetes; no se instaló nada. Comprueba tu conexión y vuelve a mirar la vista previa.',
+      'changed-after-update': 'Al actualizar las listas, la instalación prevista cambió; no se instaló nada. Vuelve a mirar la vista previa y revisa la nueva.',
+      'closed-window': 'La ventana de terminal se cerró antes de terminar. Repite el análisis de arriba para ver qué quedó instalado.',
+      interrupted: 'La instalación se interrumpió: no se sabe hasta dónde llegó. Repite el análisis de arriba para ver qué quedó instalado.',
+      unknown: 'La instalación terminó de una manera no esperada. Repite el análisis de arriba para ver qué quedó instalado.',
+    },
+    installStates: {
+      offered: (v) => `versión ${v}`,
+      'no-package': 'no tiene paquete en apt',
+      'not-in-archive': 'no está en el archivo oficial de Ubuntu o Debian',
+      'third-party': 'solo la ofrece el repositorio de otro programa, así que no se ofrece',
+      'no-apt-get': 'no se pudo comprobar: falta el gestor de paquetes (apt-get)',
+      'no-apt-cache': 'no se pudo comprobar: falta la consulta de paquetes (apt-cache)',
+      'lists-never-downloaded': 'no se pudo comprobar: las listas de paquetes nunca se han descargado',
+      'already-installed': 'apt dice que ya está instalado, aunque el análisis no lo encontró',
+      'no-answer': 'no se pudo comprobar: apt no dio una respuesta fiable',
+      'timed-out': 'no se pudo comprobar: no hubo tiempo',
+      error: 'no se pudo comprobar',
+    },
   },
   en: {
     title: 'This is what your computer has',
     lede: 'Before suggesting anything, we check whether you already have WSL and which environments exist.',
-    readOnly: 'This version looks at the computer and can copy all the environments to the drive you choose. It does not install or delete anything.',
+    readOnly: 'This version looks at the computer, can copy all the environments to the drive you choose and can install what is missing in the environment you choose, in its own terminal. It deletes nothing and installs nothing unless you ask for it.',
     distros: 'Linux environments',
     again: 'Check again',
     busy: 'Checking your computer…',
@@ -195,7 +249,6 @@ const TEXTS = {
     // The analysis of one environment (T5a, W1-W8).
     analysisTitle: 'Review an environment',
     createNotYet: 'Create a new environment: it is not available in this version yet.',
-    installNotYet: 'Install what is missing: it is not available in this version yet.',
     envLegend: 'Choose the environment to review',
     envUnknown: 'The list of environments could not be read. Press "Check again" above to try once more.',
     otherPrograms: 'These environments belong to other programs and are not offered:',
@@ -252,14 +305,70 @@ const TEXTS = {
     nvimConfigs: (list) => (list ? `Neovim configurations found: ${list}. None is chosen.` : 'No Neovim configuration was found.'),
     notesLabel: 'Notes',
     origins: { apt: 'apt', Homebrew: 'Homebrew', NVM: 'NVM', '/opt': '/opt', '/usr/local': '/usr/local', snap: 'snap', system: 'the system', 'user folder': 'your user folder' },
+    // The install step (T5b, X1-X12).
+    installTitle: 'Install what is missing',
+    installLegend: 'Tick the missing tools you want to install',
+    installOpen: 'See what would be installed',
+    installPlanning: 'Checking what would be installed…',
+    installPlanningCancel: 'Cancel',
+    installPlanTitle: 'This is what would be installed:',
+    installSharedLibs: 'Some tools share libraries with other programs: apt may update those too.',
+    installCounts: (c) => installCountsSentence(c, {
+      head: (n) => `apt would add ${n} ${n === 1 ? 'new package' : 'new packages'}`,
+      connector: 'It would also ',
+      and: ' and ',
+      update: (n) => `update ${n} ${n === 1 ? 'package' : 'packages'}`,
+      downgrade: (n) => `downgrade ${n} ${n === 1 ? 'package' : 'packages'}`,
+      remove: (n) => `remove ${n} ${n === 1 ? 'package' : 'packages'}`,
+      unknown: 'How many packages apt would add could not be counted.',
+    }),
+    installTerminal: 'A terminal window opens. Linux asks for your password there: it is not shown while you type it, and the application never sees it.',
+    installConsent: 'I have read what would be installed and I want to go on',
+    installBackupFirst: 'Before installing, backing up all the environments is recommended; it is not required: ',
+    backupLink: 'see the backup',
+    installStart: 'Install',
+    installBack: 'Go back',
+    installRunning: 'The installation goes on in its terminal window. Carry on there; when it ends, this application checks what was installed.',
+    installCloseWarning: 'The installation is running in its terminal window: you cannot close this window until it ends.',
+    installResultDone: 'Everything attempted was installed.',
+    installResultBad: 'The installation did not end well.',
+    installReasonNext: 'Repeat the analysis above to see what was installed; you can try the installation again at any time.',
+    installOutcomes: { installed: 'Installed', 'still-missing': 'Still missing', 'not-checked': 'Could not be checked', found: 'Present, but the installation did not end well' },
+    installNotAttempted: 'Nothing was attempted for:',
+    installUnknownError: 'Something failed while preparing or making the installation. Try again from the preview.',
+    installNeedsStart: 'The environment is stopped. To install, it has to be started and analysed first: go back to the analysis and press "Start it and review".',
+    installReasons: {
+      done: '',
+      'not-finished': 'The installation did not finish: for example you answered no, or the internet connection failed. Repeat the analysis above to see what was installed; you can try again at any time.',
+      'no-privileges': 'Your user has no administrator permission (sudo), or the password was wrong; nothing was installed. Repeat the analysis above to see what was installed.',
+      'update-failed': 'The package lists could not be updated; nothing was installed. Check your connection and look at the preview again.',
+      'changed-after-update': 'After updating the lists, the planned installation changed; nothing was installed. Look at the preview again and review the new one.',
+      'closed-window': 'The terminal window was closed before it finished. Repeat the analysis above to see what was installed.',
+      interrupted: 'The installation was interrupted: how far it got is not known. Repeat the analysis above to see what was installed.',
+      unknown: 'The installation ended in an unexpected way. Repeat the analysis above to see what was installed.',
+    },
+    installStates: {
+      offered: (v) => `version ${v}`,
+      'no-package': 'has no package in apt',
+      'not-in-archive': 'is not in the official Ubuntu or Debian archive',
+      'third-party': "is only offered by another program's repository, so it is not offered",
+      'no-apt-get': 'could not be checked: the package manager is missing (apt-get)',
+      'no-apt-cache': 'could not be checked: the package query is missing (apt-cache)',
+      'lists-never-downloaded': 'could not be checked: the package lists have never been downloaded',
+      'already-installed': 'apt says it is already installed, although the analysis did not find it',
+      'no-answer': 'could not be checked: apt gave no reliable answer',
+      'timed-out': 'could not be checked: there was no time',
+      error: 'could not be checked',
+    },
   },
 };
+
 
 /** Plain words for every code the backup can answer with (V7): [Spanish, English]. */
 const ERRORS = {
   'program-inside-wsl': ['Este programa está dentro de un entorno de Linux. Copia su carpeta a Windows antes de hacer la copia de seguridad.', 'This program is inside a Linux environment. Copy its folder to Windows before backing up.'],
   'refused': ['La petición no viene de esta página.', 'The request does not come from this page.'],
-  'busy': ['Ya hay una copia (preparándose o en marcha) o un análisis en marcha. Espera o cancela.', 'A backup (being prepared or running) or an analysis is already going. Wait or cancel.'],
+  'busy': ['Ya hay una copia (preparándose o en marcha), un análisis o una instalación en marcha. Espera o cancela.', 'A backup (being prepared or running), an analysis or an install is already going. Wait or cancel.'],
   'no-preview': ['Primero elige una unidad y prepara la copia.', 'First choose a drive and prepare the backup.'],
   'no-drive': ['Esa unidad no está disponible.', 'That drive is not available.'],
   'confirm-missing': ['Marca la casilla para confirmar que guardaste tu trabajo.', 'Tick the box to confirm you saved your work.'],
@@ -315,6 +424,48 @@ function noteWords(note, configs) {
 /** Plain words for an analysis code, in the current language. */
 function analysisWords(code) {
   const entry = ANALYSIS_ERRORS[code] || ERRORS[code];
+  if (!entry) return null;
+  return lang === 'es' ? entry[0] : entry[1];
+}
+
+/** Plain words for the codes only the install part answers with (X12): [Spanish, English].
+ * Codes shared with the backup or the analysis keep their words there. */
+const INSTALL_ERRORS = {
+  'consent-missing': ['Marca la casilla para confirmar que quieres instalar.', 'Tick the box to confirm you want to install.'],
+  'no-preview': ['Primero mira qué se instalaría.', 'First see what would be installed.'],
+  'preview-stale': ['Lo que se instalaría cambió desde que lo miraste. Míralo de nuevo.', 'What would be installed changed since you looked at it. Look again.'],
+  'nothing-offered': ['El archivo oficial no ofrece nada de lo marcado.', 'The official archive offers nothing of what was ticked.'],
+  'no-privileges': ['Tu usuario no tiene permiso de administrador (sudo) en este entorno; nada se puede instalar.', 'Your user has no administrator permission (sudo) in this environment; nothing can be installed.'],
+  'privileges-unknown': ['No se pudo saber si tu usuario tiene permiso de administrador (sudo); vuelve a mirar la vista previa.', 'It could not be told whether your user has administrator permission (sudo); look at the preview again.'],
+  'removal-reported': ['apt quitaría algún programa para instalar esto; no se ofrece.', 'apt would remove some program to install this; it is not offered.'],
+  'simulation-failed': ['La prueba en seco del propio gestor de paquetes falló; no se ofrece.', "The package manager's own dry run failed; it is not offered."],
+  'extra-third-party': ['Entrarían paquetes de repositorios que no son oficiales; no se ofrece.', 'Packages from repositories that are not official would come in; it is not offered.'],
+  'would-downgrade': ['apt bajaría de versión algún programa; no se ofrece.', 'apt would take some program back to an older version; it is not offered.'],
+  'unknown-note': ['La consulta informa de algo que esta página no conoce; no se ofrece.', 'The answer reports something this page does not know; it is not offered.'],
+  'bad-language': ['El idioma de la página no se pudo usar para la instalación.', 'The page\'s language could not be used for the installation.'],
+  'console-refused': ['No se pudo abrir la ventana de terminal; no se instaló nada.', 'The terminal window could not be opened; nothing was installed.'],
+  'other-program-distro': ['Ese entorno pertenece a otro programa y no se completa.', 'That environment belongs to another program and is not completed.'],
+};
+
+/** The counts sentence: whole sentences, correct singular and plural, and updates,
+ * downgrades and removals only when they are not zero; a count that could not be read is
+ * said as such, never shown as a number. */
+function installCountsSentence(c, words) {
+  // apt's own simulation reports all four together; if any could not be read, none is
+  // shown as a number (engine M6).
+  if (!['added', 'updated', 'downgraded', 'removed'].every((key) => typeof c[key] === 'number')) return words.unknown;
+  const rest = [];
+  for (const [key, sentence] of [['updated', words.update], ['downgraded', words.downgrade], ['removed', words.remove]]) {
+    if (c[key] > 0) rest.push(sentence(c[key]));
+  }
+  if (!rest.length) return `${words.head(c.added)}.`;
+  const last = rest.pop();
+  return `${words.head(c.added)}. ${words.connector}${rest.length ? `${rest.join(', ')}${words.and}` : ''}${last}.`;
+}
+
+/** Plain words for an install code, in the current language. */
+function installWords(code) {
+  const entry = INSTALL_ERRORS[code] || ANALYSIS_ERRORS[code] || ERRORS[code];
   if (!entry) return null;
   return lang === 'es' ? entry[0] : entry[1];
 }
@@ -428,11 +579,14 @@ function render() {
     $('next').textContent = nextText(wsl, distros, t);
     $('list').replaceChildren(...(distros || []).map((distro) => distroItem(distro, t)));
   }
-  $('analysisNotYet').textContent = `${t.createNotYet} ${t.installNotYet}`;
-  $('analysisNotYet').hidden = state.kind !== 'ready';
+  // X1: the install step is offered only after a finished analysis with missing tools;
+  // creating an environment is still said as text, never as "installing not available".
+  $('analysisNotYet').textContent = t.createNotYet;
+  $('analysisNotYet').hidden = state.kind !== 'ready' || Boolean(missingTools().length && $('install').getClientRects().length);
   $('analysisNotes').setAttribute('aria-label', t.notesLabel);
   renderBackup();
   renderAnalysis();
+  renderInstall();
 }
 
 // --- The backup of every environment (T9, V2-V8) ------------------------------
@@ -762,11 +916,26 @@ async function pollAnalysis() {
       fetchEnvironments();
       analysisErrorSeenEpoch = epoch;
     }
+    const before = analysis && analysis.phase === 'done' && analysis.result
+      ? `${analysis.result.guid}|${analysis.result.state}` : null;
     analysis = next;
+    const after = next.phase === 'done' && next.result ? `${next.result.guid}|${next.result.state}` : null;
+    // Another environment, another analysis or a result that no longer has missing tools:
+    // a shown install preview or result belongs to the old analysis and is discarded (X6).
+    if (changed || before !== after) discardInstallIfStale();
   } catch {
     // The last state stays on the page; the next poll tries again.
   }
   renderAnalysis();
+}
+
+/** Discards an install preview or result when it no longer belongs to the shown analysis. */
+function discardInstallIfStale() {
+  if (!install || install.phase === 'idle' || install.phase === 'running') return;
+  const result = analysis && analysis.phase === 'done' && analysis.result;
+  const matches = result && result.state === 'analysed' && install.preview && install.preview.guid === result.guid
+    && missingTools().length > 0;
+  if (!matches) discardInstall();
 }
 
 /** True while a start request is on its way: a second start in that window is ignored, not
@@ -971,7 +1140,8 @@ function renderAnalysis() {
   $('analysis').hidden = !visible;
   if (!visible) return;
   const focused = $('analysis').contains(document.activeElement) ? document.activeElement : null;
-  $('analysisNotYet').textContent = `${t.createNotYet} ${t.installNotYet}`;
+  // Only creating an environment is still said as not available; installing is offered.
+  $('analysisNotYet').textContent = t.createNotYet;
   $('analysisNotYet').hidden = false;
   say($('analysisPromise'), `${t.promiseNoChange} ${t.promiseOwnUser} ${t.promiseTime}`);
   const choosing = (phase === 'idle' || phase === 'error') && hasDistros;
@@ -1067,6 +1237,7 @@ $('analysisStart').addEventListener('click', async () => {
   // The page sends only the GUID, known ids and, when the program asks for it, the consent of
   // this one request (W4, W7). A second start while one is in flight is ignored (W6).
   if (analysisStarting || (analysis && analysis.phase === 'checking')) return;
+  discardInstall();
   analysisStarting = true;
   const chosen = document.querySelector('input[name="analysisEnv"]:checked');
   const ids = Array.from(document.querySelectorAll('#compGroups input:checked')).map((input) => input.dataset.id);
@@ -1078,6 +1249,7 @@ $('analysisStartStopped').addEventListener('click', async () => {
   if (analysisStarting || (analysis && analysis.phase === 'checking')) return;
   const result = analysis && analysis.result;
   if (!result) return;
+  discardInstall();
   analysisStarting = true;
   // The consent travels with this one request, for this one environment (W4). The ids are
   // the ones the user chose: the program's result carries them (it survives a reload), and
@@ -1088,15 +1260,400 @@ $('analysisStartStopped').addEventListener('click', async () => {
   await actAnalysis('/api/analysis/start', { guid: result.guid, ids, allowStart: true });
   if (analysis && analysis.phase === 'checking') $('analysisStatus').focus();
 });
-$('analysisCancel').addEventListener('click', () => actAnalysis('/api/analysis/cancel', {}));
-$('analysisStopBack').addEventListener('click', () => actAnalysis('/api/analysis/cancel', {}));
-$('analysisBack').addEventListener('click', () => actAnalysis('/api/analysis/cancel', {}));
+$('analysisCancel').addEventListener('click', () => { discardInstall(); actAnalysis('/api/analysis/cancel', {}); });
+$('analysisStopBack').addEventListener('click', () => { discardInstall(); actAnalysis('/api/analysis/cancel', {}); });
+$('analysisBack').addEventListener('click', () => { discardInstall(); actAnalysis('/api/analysis/cancel', {}); });
+// Choosing another environment discards any install preview and consent of the old one (X6).
+$('envList').addEventListener('change', () => { discardInstall(); });
+
+// --- The install step's actions (T5b, X1-X12) ---------------------------------
+
+/** True while an install request is on its way: a second one in that window is ignored. */
+let installStarting = false;
+
+$('installOpen').addEventListener('click', async () => {
+  // Every preview needs its own confirmation: the consent tick of the last one is taken
+  // away here, whatever the preview id says (X6).
+  clearInstallConsent();
+  const result = analysis && analysis.phase === 'done' && analysis.result;
+  const ids = Array.from(document.querySelectorAll('#installTools input:checked')).map((input) => input.dataset.id);
+  // The page sends only the GUID of the analysed environment and the ticked ids — never
+  // package names or versions, which the engine derives from its own table (X1, X12).
+  if (installStarting || !result || !ids.length) return;
+  installStarting = true;
+  try {
+    await actInstall('/api/install/preview', { guid: result.guid, ids, allowStart: false });
+  } finally {
+    installStarting = false;
+  }
+});
+
+$('installCancel').addEventListener('click', () => actInstall('/api/install/cancel', {}));
+
+$('installConsent').addEventListener('change', () => {
+  // The consent tick is the only consent (X6): without it, nothing starts. It is given for
+  // the preview shown, so a change of tools or preview takes it away.
+  if (install && install.preview && $('installConsent').checked) installConsentFor = install.preview.previewId;
+  else installConsentFor = null;
+  $('installStart').disabled = !$('installConsent').checked;
+});
+
+$('installStart').addEventListener('click', async () => {
+  const result = analysis && analysis.phase === 'done' && analysis.result;
+  const preview = install && install.phase === 'ready' ? install.preview : null;
+  if (installStarting || !result || !preview) return;
+  const ids = Array.from(document.querySelectorAll('#installTools input:checked')).map((input) => input.dataset.id);
+  // The consent is bound to THIS preview id, this environment and these tools (X6): checked
+  // explicitly here, not only by the disabled button, so a stale plan sends nothing.
+  const previewIds = (preview.tools || []).map((tool) => tool.id);
+  if (!$('installConsent').checked || installConsentFor !== preview.previewId
+      || preview.guid !== result.guid || !ids.length || !ids.every((id) => previewIds.includes(id))) {
+    clearInstallConsent();
+    return;
+  }
+  installStarting = true;
+  // The consent is spent: a later preview of the same id needs a new tick.
+  clearInstallConsent();
+  try {
+    // The language the terminal will speak travels here (X6, X7).
+    await actInstall('/api/install/start', { guid: result.guid, ids, previewId: preview.previewId, consent: true, lang, allowStart: false });
+  } finally {
+    installStarting = false;
+  }
+  if (install && install.phase === 'running') $('installRunText').focus();
+});
+
+$('installBack').addEventListener('click', () => actInstall('/api/install/cancel', {}));
+$('installResultBack').addEventListener('click', () => actInstall('/api/install/cancel', {}));
+$('installErrorBack').addEventListener('click', () => actInstall('/api/install/cancel', {}));
+
+// Any change of tools while a preview is shown clears the consent (X6): the plan is left
+// and the shown preview is discarded, so a stale plan can never be started.
+$('installTools').addEventListener('change', (event) => {
+  const input = event.target.closest('input[data-id]');
+  if (!input) return;
+  if (input.checked) installTicks.add(input.dataset.id); else installTicks.delete(input.dataset.id);
+  if (install && install.phase === 'ready') {
+    clearInstallConsent();
+    actInstall('/api/install/cancel', {});
+  }
+});
+
+/** Discards any shown install preview or result with its consent and ticks: called when the
+ * analysis goes back, another environment is chosen or a new analysis starts (X6). */
+async function discardInstall() {
+  clearInstallConsent();
+  installTicks = null;
+  installTicksKey = null;
+  buildInstallTools.key = '';
+  if (install && ['ready', 'planning', 'finished', 'error'].includes(install.phase)) {
+    await actInstall('/api/install/cancel', {});
+  }
+}
+// --- The install step (T5b, X1-X12) -------------------------------------------
+
+let install = null;
+/** The ticked missing tools (X1): the page only ever sends ids the engine knows. */
+let installTicks = null;
+/** The missing tool ids the ticks were last initialised for, so a language change keeps
+ * deselections while a new set of missing tools starts ticked. */
+let installTicksKey = null;
+/** Writes the consent tick and the Start button back to "not given". */
+function clearInstallConsent() {
+  installConsentFor = null;
+  const tick = $('installConsent');
+  if (tick) tick.checked = false;
+  const start = $('installStart');
+  if (start) start.disabled = true;
+}
+/** The code of the last refused install request; it stays until the user tries again. */
+let installRefusal = null;
+/** The phase the page last saw, so a stale refusal dies with its step. */
+let installPhaseSeen = null;
+/** Every install action takes a new epoch before dispatch; a poll started before it (or
+ * older than one already applied) is discarded (X12, like the analysis). */
+let installEpoch = 0;
+let installPollApplied = 0;
+/** The preview id the consent tick was given for (X6): any change of tools or preview
+ * clears it, and a start only carries the consent of the preview shown. */
+let installConsentFor = null;
+/** What the result last showed, so an unchanged result is not drawn again every second. */
+let installDrawn = '';
+
+async function postInstall(path, body) {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Wwm-Token': install ? install.token : '' },
+    body: JSON.stringify(body),
+  });
+  try {
+    return await response.json();
+  } catch {
+    return { ok: false, code: 'refused' };
+  }
+}
+
+async function pollInstall() {
+  const asked = ++pollSeq;
+  const epoch = installEpoch;
+  try {
+    const response = await fetch('/api/install/state', { cache: 'no-store' });
+    if (!response.ok) return;
+    const next = await response.json();
+    if (epoch !== installEpoch || asked < installPollApplied) return;
+    installPollApplied = asked;
+    // A refusal belongs to the step it answered: when the phase moves on, it must not stay.
+    if (next.phase !== installPhaseSeen) {
+      installRefusal = null;
+      installPhaseSeen = next.phase;
+    }
+    install = next;
+  } catch {
+    // The last state stays on the page; the next poll tries again.
+  }
+  renderInstall();
+}
+
+/** Sends one install action and shows why it was refused, if it was. */
+async function actInstall(path, body) {
+  installRefusal = null;
+  const epoch = ++installEpoch;
+  try {
+    const answer = await postInstall(path, body);
+    if (epoch === installEpoch && !answer.ok) {
+      installRefusal = answer.code;
+      if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
+    }
+  } catch {
+    if (epoch === installEpoch) installRefusal = 'no-connection';
+  }
+  await pollInstall();
+}
+
+/** The missing tools of the finished analysis: the install step only appears for them
+ * (X1). An analysis still running, a needs-start answer or an error offer nothing. */
+function missingTools() {
+  const result = analysis && analysis.phase === 'done' && analysis.result;
+  if (!result || result.state !== 'analysed') return [];
+  return result.tools.filter((tool) => tool.state === 'missing');
+}
+
+/** The plain words for one tool of the preview: the exact version, or why it is not
+ * offered or not known — never a raw code (X3, X4). */
+function previewWords(tool) {
+  const t = TEXTS[lang].installStates;
+  if (tool.state === 'offered' && tool.version) return t.offered(tool.version);
+  return t[tool.reason] || t.error;
+}
+
+/** X4: when the engine would refuse, the install button is not offered and the reason is
+ * said. It mirrors engine install_run::run exactly: a stopped environment first, nothing
+ * offered, the preview's notes in their own order (the first decides), then root/sudo. */
+const NOTE_REFUSALS = {
+  'would-remove': 'removal-reported',
+  'simulation-failed': 'simulation-failed',
+  'extra-third-party': 'extra-third-party',
+  'would-downgrade': 'would-downgrade',
+};
+function installRefusalOf(preview) {
+  if (preview.state === 'needs-start') return 'needs-start';
+  const offered = (preview.tools || []).filter((tool) => tool.state === 'offered');
+  if (!offered.length) return 'nothing-offered';
+  for (const note of preview.notes || []) {
+    if (NOTE_REFUSALS[note]) return NOTE_REFUSALS[note];
+    return 'unknown-note';
+  }
+  // Engine J5: root true, or root false with sudo true, may go on; root false with sudo
+  // false is no-privileges; everything unproven (null) is privileges-unknown.
+  if (preview.root === true || preview.sudo === true) return null;
+  if (preview.root === false && preview.sudo === false) return 'no-privileges';
+  return 'privileges-unknown';
+}
+
+// --- The install step (T5b, X1-X12) -------------------------------------------
+
+/** The chooser of missing tools (X1): one tick per missing tool, all ticked by default.
+ * Built again when the analysis changes, so a redraw never undoes a new result's tools. */
+function buildInstallTools(missing) {
+  const t = TEXTS[lang];
+  const key = `${lang}|${missing.map((tool) => tool.id).join(',')}`;
+  if (key === buildInstallTools.key && $('installTools').children.length) return;
+  buildInstallTools.key = key;
+  // The ticks are reset only when the missing tools themselves change, never by a language
+  // change: a deselected tool stays deselected (X6).
+  const idsKey = missing.map((tool) => tool.id).join(',');
+  if (installTicks === null || installTicksKey !== idsKey) {
+    installTicks = new Set(missing.map((tool) => tool.id));
+    installTicksKey = idsKey;
+  }
+  const box = $('installTools');
+  const focused = box.contains(document.activeElement);
+  box.replaceChildren();
+  for (const tool of missing) {
+    const label = document.createElement('label');
+    label.className = 'choice';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset.id = tool.id;
+    input.checked = installTicks.has(tool.id);
+    label.append(input, document.createTextNode(` ${t.tools[tool.id] || tool.id}`));
+    box.append(label);
+  }
+  if (focused) box.querySelector('input')?.focus();
+}
+
+function renderInstall() {
+  const t = TEXTS[lang];
+  const missing = missingTools();
+  const phase = install ? install.phase : 'idle';
+  // X1: the step appears only after a finished analysis with at least one missing tool;
+  // a running preview, a shown plan, an open terminal, a result and an error stay visible
+  // on their own, without offering a stale chooser.
+  const visible = Boolean(missing.length || phase !== 'idle');
+  $('install').hidden = !visible;
+  if ($('install').hidden) return;
+  const focused = $('install').contains(document.activeElement) ? document.activeElement : null;
+  buildInstallTools(missing);
+  const choosing = phase === 'idle';
+  $('installChoose').hidden = !choosing;
+  $('installPlanning').hidden = phase !== 'planning';
+  $('installPlan').hidden = phase !== 'ready';
+  $('installRun').hidden = phase !== 'running';
+  $('installResult').hidden = phase !== 'finished';
+  $('installErrorRow').hidden = phase !== 'error';
+  $('installCloseWarning').hidden = !(phase === 'running' && install.closeRequested);
+  if (phase === 'planning') {
+    $('installElapsed').textContent = t.elapsed(install.elapsed || 0);
+  }
+  if (phase === 'running') {
+    $('installRunElapsed').textContent = t.elapsed(install.elapsed || 0);
+  }
+  if (phase === 'finished') {
+    $('installResultElapsed').textContent = t.elapsed(install.elapsed || 0);
+  }
+  // Consent lives only while its own ready plan is on screen (X6): leaving ready (running,
+  // idle, planning, finished, error) or arriving at a different preview id takes it away.
+  if (phase !== 'ready') clearInstallConsent();
+  if (phase === 'ready' && install.preview && installConsentFor !== install.preview.previewId) {
+    clearInstallConsent();
+  }
+  if (renderInstall.phase !== phase) {
+    renderInstall.phase = phase;
+    installDrawn = '';
+  }
+  if (phase === 'ready') renderInstallPlan(t, install.preview);
+  if (phase === 'finished') renderInstallResult(t, install.result);
+  // A busy refusal stays until fresh polls of both parts report nothing busy (X8, W6).
+  if (installRefusal === 'busy' && !busyRefusalStillTrue() &&
+      backupFresh > busyRefusedAt && installFreshOf() > busyRefusedAt) installRefusal = null;
+  const code = installRefusal || (phase === 'error' && install.error && install.error.code);
+  // An unknown code falls back to localized words, never to the raw code (X12).
+  say($('installError'), code ? installWords(code) || t.installUnknownError : '');
+  // The control in use may have just disappeared: the keyboard stays inside the section,
+  // on the Back when the plan or the error has one, never on a hidden button.
+  const active = document.activeElement;
+  const kept = active && $('install').contains(active) && active.getClientRects().length;
+  if (focused && !focused.getClientRects().length && !kept) {
+    const next = { planning: 'installStatus', running: 'installRunText', finished: 'installResultState', error: 'installErrorBack' }[phase];
+    if (next) {
+      $(next).focus();
+    } else if (phase === 'ready' && $('installGo').hidden) {
+      $('installBack').focus();
+    } else {
+      ($('installTools').querySelector('input:checked') || $('installOpen'))?.focus();
+    }
+  }
+}
+
+function installFreshOf() {
+  return installPollApplied || 0;
+}
+
+/** The shown preview (X3, X4, X5, X6, X7): per tool the exact version or plain words, the
+ * totals by apt's own simulation, the shared-libraries note, the backup recommendation, the
+ * terminal explanation and the consent tick bound to this preview id. When the engine
+ * would refuse, the reason is said and no install button is offered. */
+function renderInstallPlan(t, preview) {
+  const key = JSON.stringify([lang, preview]);
+  if (key === installDrawn) return;
+  installDrawn = key;
+  const list = $('installPlanTools');
+  list.replaceChildren();
+  for (const tool of preview.tools) {
+    const item = document.createElement('li');
+    item.textContent = `${t.tools[tool.id] || tool.id} — ${previewWords(tool)}`;
+    if (tool.state === 'unknown') item.className = 'warn';
+    list.append(item);
+  }
+  $('installCounts').textContent = t.installCounts({
+    added: preview.extraPackages ?? '?', updated: preview.updatedPackages ?? '?',
+    downgraded: preview.downgradedPackages ?? '?', removed: preview.removePackages ?? '?',
+  });
+  // X5: a backup is recommended before installing, never required — a link to that section.
+  const recommendation = $('installBackupFirst');
+  recommendation.replaceChildren(document.createTextNode(t.installBackupFirst));
+  const link = document.createElement('a');
+  link.href = '#backup';
+  link.textContent = t.backupLink;
+  recommendation.append(link);
+  // X4: the button is not offered when the engine would refuse; the reason is said (and
+  // an unknown refusal or the stopped environment gets its localized words, never a code).
+  const refusal = installRefusalOf(preview);
+  const refusalText = !refusal ? ''
+    : refusal === 'needs-start' ? t.installNeedsStart
+    : refusal === 'privileges-unknown' ? installWords(refusal) || t.installUnknownError
+    : installWords(refusal) || t.installUnknownError;
+  $('installPlanRefusal').textContent = refusalText;
+  $('installPlanRefusal').hidden = !refusal;
+  $('installGo').hidden = Boolean(refusal);
+  if (refusal) {
+    clearInstallConsent();
+  } else {
+    // The consent is bound to this preview id: any change of tools or preview clears it.
+    const tick = $('installConsent');
+    if (installConsentFor !== preview.previewId) clearInstallConsent();
+    $('installStart').disabled = !tick.checked;
+  }
+}
+
+/** The result of the fresh analysis (X10): success only when the run ended well AND every
+ * attempted tool is installed; a present tool after a bad end is said as found but not
+ * finished well; the tools nothing was attempted for are named. */
+function renderInstallResult(t, result) {
+  const key = JSON.stringify([lang, result]);
+  if (key === installDrawn) return;
+  installDrawn = key;
+  const attempted = result.tools || [];
+  const allInstalled = result.reason === 'done' && attempted.length > 0
+    && attempted.every((tool) => tool.outcome === 'installed');
+  say($('installResultState'), allInstalled ? t.installResultDone : t.installResultBad);
+  // The bad end always carries its reason and what to do next (X10).
+  const reason = t.installReasons[result.reason] || (allInstalled ? '' : t.installReasonNext);
+  say($('installResultReason'), allInstalled ? '' : reason);
+  const list = $('installResultTools');
+  list.replaceChildren();
+  for (const tool of attempted) {
+    const item = document.createElement('li');
+    const word = tool.outcome === 'installed' && !allInstalled ? t.installOutcomes.found : t.installOutcomes[tool.outcome];
+    item.textContent = `${t.tools[tool.id] || tool.id} — ${word}`;
+    list.append(item);
+  }
+  const notAttempted = $('installNotAttempted');
+  if (result.notAttempted && result.notAttempted.length) {
+    notAttempted.textContent = `${t.installNotAttempted} ${result.notAttempted.map((id) => t.tools[id] || id).join(', ')}.`;
+    notAttempted.hidden = false;
+  } else {
+    notAttempted.hidden = true;
+  }
+}
+
 /** One question at a time: a slow answer never piles up more of them. A drawing error must not
  * stop the polling; the next tick draws again. */
 async function follow() {
   try {
     await pollBackup();
     await pollAnalysis();
+    await pollInstall();
   } catch {
     // The next tick draws everything again, even if nothing changed.
     drawn = '';

@@ -88,6 +88,20 @@ label.confirm input { width: 18px; height: 18px; accent-color: var(--accent); }
 #backupError { color: var(--accent); font-weight: 600; }
 #backupError:empty { display: none; }
 #resultCopied li.head, #resultMissing li.head, #runCopied li { color: var(--muted); }
+#install { margin-top: 32px; }
+#install fieldset { margin: 16px 0; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+#install legend { color: var(--muted); font-weight: 600; padding: 0 6px; }
+#installPlanTools { margin: 8px 0; }
+#installCounts, #installSharedLibs, #installElapsed, #installRunElapsed, #installResultElapsed { color: var(--muted); }
+#installTerminal, #installBackupFirst { color: var(--muted); margin: 12px 0 0; }
+#installPlanRefusal, #installError { color: var(--accent); font-weight: 600; }
+#installPlanRefusal:empty, #installError:empty { display: none; }
+#installResultReason { color: var(--muted); }
+#installNotAttempted { color: var(--muted); }
+#installResultTools li { color: var(--text); }
+#installCloseWarning { font-weight: 600; }
+#installStart:disabled { opacity: 0.45; cursor: not-allowed; }
+#installErrorRow { margin-top: 8px; }
 @media (max-width: 500px) {
   main { padding: 24px 16px; }
   header, footer { padding: 12px 16px; }

@@ -85,6 +85,11 @@ DEFAULTS = {
     # Deterministic ordering hooks: hold the next accepted start response, or the next idle
     # analysis state GET, until the check releases it.
     "holdStartPost": False, "holdIdleGet": False, "idleGetHeld": False,
+    # The install step (X1-X12): its phase, the shown preview or result, the error, the
+    # close refusal, one refusal for the next install request, and the recorded starts.
+    "installPhase": "idle", "installPreview": None, "installResult": None, "installError": None,
+    "installCloseRequested": False, "installRefuseNext": None, "installStarts": [],
+    "installElapsed": 0, "installPlanData": None,
 }
 
 S = {}
@@ -156,6 +161,39 @@ def environments_json():
     return json.dumps({"ok": True, "unreadable": S["envUnreadable"], "environments": S["envs"]}).encode()
 
 
+# The install preview the engine would answer for the missing tools of `analysis_result`
+# (engine/src/install.rs): one offered with its exact version, one without a package, one
+# not in the archive, and one apt could not answer about.
+def install_preview():
+    data = S["installPlanData"] or {
+        "guid": "guid-example-1", "name": "Example-1", "state": "analysed", "started": False,
+        "aptGet": True, "root": False, "sudo": True, "lists": True,
+        "extraPackages": 1, "updatedPackages": 2, "downgradedPackages": 0, "removePackages": 0,
+        "notes": [],
+        "tools": [
+            {"id": "jq", "group": "basic", "package": "jq", "state": "offered", "version": "1.0-1", "reason": None},
+            {"id": "pip3", "group": "development", "package": None, "state": "not-offered", "version": None, "reason": "no-package"},
+            {"id": "fastfetch", "group": "terminal", "package": None, "state": "not-offered", "version": None, "reason": "not-in-archive"},
+            {"id": "dotnet", "group": "development", "package": None, "state": "unknown", "version": None, "reason": "lists-never-downloaded"},
+        ],
+        "previewId": "install-preview-abcdef0123456789",
+    }
+    return json.dumps(data).encode()
+
+
+def install_result(reason, outcomes, not_attempted=None):
+    tools = [{"id": one, "group": group_of(one), "outcome": outcome} for one, outcome in outcomes]
+    return json.dumps({"guid": "guid-example-1", "name": "Example-1", "exitCode": 0 if reason == "done" else 12,
+                       "reason": reason, "started": False, "tools": tools,
+                       "notAttempted": not_attempted or []}).encode()
+
+
+def install_state_json():
+    return json.dumps({"token": TOKEN, "phase": S["installPhase"], "elapsed": S["installElapsed"],
+                       "closeRequested": S["installCloseRequested"], "preview": S["installPreview"],
+                       "result": S["installResult"], "error": S["installError"]}).encode()
+
+
 def state_json():
     if S["freeDrift"]:
         for drive in S["drives"]:
@@ -183,7 +221,9 @@ def apply_control(**kw):
                 "analysisPhase", "analysisResult", "analysisError", "envs", "envUnreadable",
                 "analysisRefuseNext", "analysisStartErrors", "envFetches",
                 "noDistros", "wslAbsent", "wslUnknown", "distroState",
-                "holdStartPost", "holdIdleGet", "idleGetHeld"):
+                "holdStartPost", "holdIdleGet", "idleGetHeld", "installPhase",
+                "installPreview", "installResult", "installError", "installCloseRequested",
+                "installRefuseNext", "installStarts", "installElapsed", "installPlanData"):
         if key in kw:
             S[key] = kw[key]
     if "holdStartPost" in kw:
@@ -262,6 +302,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "application/json; charset=utf-8", analysis_state_json())
         if path == "/api/analysis/environments":
             return self.reply(200, "application/json; charset=utf-8", environments_json())
+        if path == "/api/install/state":
+            return self.reply(200, "application/json; charset=utf-8", install_state_json())
         self.reply(404, "text/plain; charset=utf-8", b"")
 
     def do_POST(self):
@@ -270,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8", "replace")
         if path == "/__control":
             return self.reply(200, "application/json; charset=utf-8", json.dumps(apply_control(**json.loads(body))).encode())
-        if not path.startswith("/api/backup/") and not path.startswith("/api/analysis/"):
+        if not path.startswith("/api/backup/") and not path.startswith("/api/analysis/") and not path.startswith("/api/install/"):
             return self.reply(404, "text/plain; charset=utf-8", b"")
         if S["failPosts"]:
             S["failPosts"] -= 1
@@ -280,6 +322,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, "application/json; charset=utf-8", refused("refused"))
         if path.startswith("/api/analysis/"):
             return self.reply(200, "application/json; charset=utf-8", self.analysis_post(path[len("/api/analysis/"):], body))
+        if path.startswith("/api/install/"):
+            return self.reply(200, "application/json; charset=utf-8", self.install_post(path[len("/api/install/"):], body))
         if S["refuseNext"]:
             code, S["refuseNext"] = S["refuseNext"], None
             return self.reply(200, "application/json; charset=utf-8", refused(code))
@@ -320,6 +364,57 @@ class Handler(BaseHTTPRequestHandler):
             S["analysisPhase"] = "idle"
             S["analysisResult"] = None
             S["analysisError"] = None
+            return json.dumps({"ok": True}).encode()
+        return refused("refused")
+
+    def install_post(self, action, body):
+        if S["installRefuseNext"]:
+            code, S["installRefuseNext"] = S["installRefuseNext"], None
+            return refused(code)
+        if action == "preview":
+            # The install shares one busy place with the backup and the analysis (X8).
+            if S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking" or S["installPhase"] == "running":
+                return refused("busy")
+            asked = json.loads(body or "{}")
+            if not (asked.get("guid") or "").strip():
+                return refused("unknown-distro")
+            known = [tool for group in GROUPS for tool in group["tools"]]
+            ids = asked.get("ids") or []
+            if not ids:
+                return refused("nothing-chosen")
+            if any(one not in known for one in ids):
+                return refused("unknown-id")
+            # The page may send only the GUID, the ticked ids and the consent for a stopped
+            # environment (X1, X12): whatever else travels is recorded.
+            S["installStarts"].append({"kind": "preview", **json.loads(body or "{}")})
+            S["installPhase"] = "planning"
+            timer = threading.Timer(0.15, lambda: S["installPhase"] == "planning" and S.update(
+                installPhase="ready", installPreview=json.loads(install_preview())))
+            timer.daemon = True
+            timer.start()
+            return json.dumps({"ok": True}).encode()
+        if action == "start":
+            asked = json.loads(body or "{}")
+            if S["installPhase"] == "running":
+                return refused("busy")
+            if S["installPhase"] != "ready" or not S["installPreview"]:
+                return refused("no-preview")
+            if asked.get("consent") is not True:
+                return refused("consent-missing")
+            if asked.get("previewId") != S["installPreview"]["previewId"]:
+                return refused("preview-stale")
+            # The page sends only the GUID, the ticked ids, the preview id, the consent and
+            # the language — never a package name or version (X1, X12).
+            S["installStarts"].append(json.loads(body or "{}"))
+            S["installPhase"] = "running"
+            return json.dumps({"ok": True}).encode()
+        if action == "cancel":
+            # While the terminal is open there is nothing to cancel (X9, J10).
+            if S["installPhase"] in ("planning", "ready", "finished", "error"):
+                S["installPhase"] = "idle"
+                S["installPreview"] = None
+                S["installResult"] = None
+                S["installError"] = None
             return json.dumps({"ok": True}).encode()
         return refused("refused")
 
@@ -880,8 +975,10 @@ def c_analysis_offered_by_the_real_state(browser, lang):
     check(browser.evaluate("document.getElementById('analysisTitle').textContent === TEXTS[document.documentElement.lang].analysisTitle"),
           "the review heading did not show")
     not_yet = browser.evaluate("document.getElementById('analysisNotYet').textContent")
-    check(TEXTS(browser, "createNotYet") in not_yet and TEXTS(browser, "installNotYet") in not_yet,
-          f"the not-available choices were not said as text: {not_yet}")
+    check(not_yet.strip() == TEXTS(browser, "createNotYet"),
+          f"the not-available text is not only creating the environment: {not_yet}")
+    check("instalar" not in not_yet.lower() and "install" not in not_yet.lower(),
+          f"installing is offered now and must not be called not available: {not_yet}")
     check(not browser.evaluate("!!document.querySelector('#analysisNotYet button')"), "a not-available choice became a button")
     # Without distros, or with WSL absent or unreadable, nothing is offered: the page learns
     # the new state when the user asks it to check again (W1). The not-available text stays,
@@ -1553,6 +1650,497 @@ def c_analysis_progress_and_result_without_inventory(browser, lang):
     check(browser.wait("!document.getElementById('analysis').hidden"), "the page did not go back to the environments")
 
 
+# --- The install step (T5b, X1-X12) --------------------------------------------
+
+INSTALL_WORDS = {"es": "Instalada", "en": "Installed"}
+
+
+def install_words(browser, key):
+    return browser.evaluate(f"TEXTS[document.documentElement.lang].{key}")
+
+
+def install_code_words(browser, code):
+    """The page's own words for an install code, read from the real page script."""
+    return browser.evaluate(f"installWords({code!r})")
+
+
+def install_analysis_on(browser, missing=True):
+    """Shows the finished analysis whose missing tools the install step follows (X1)."""
+    result = analysis_result()
+    if not missing:
+        for tool in result["tools"]:
+            tool["state"] = "ready"
+    control(browser, reset=True, analysisPhase="done", analysisResult=result)
+
+
+def c_install_offered_by_the_missing_tools(browser, lang):
+    """X1: the step appears only after a finished analysis with missing tools; creating
+    stays as text, and the old misleading "installing is not available" is gone everywhere."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('install').hidden && !document.getElementById('installChoose').hidden"),
+          "the install step did not appear with missing tools")
+    check(browser.wait("document.getElementById('analysisNotYet').textContent.trim() === "
+                       "TEXTS[document.documentElement.lang].createNotYet"),
+          "creating was not said as the only not-available text")
+    ticks = browser.evaluate("Array.from(document.querySelectorAll('#installTools input')).map(i => i.dataset.id)")
+    check(ticks == ["jq"], f"the missing tools are not the chooser: {ticks}")
+    check(browser.evaluate("Array.from(document.querySelectorAll('#installTools input:checked')).length") == 1,
+          "the missing tools were not ticked by default")
+    # Without missing tools there is no install step; installing is not called unavailable.
+    install_analysis_on(browser, missing=False)
+    check(browser.wait("document.getElementById('install').hidden"),
+          "the install step was offered without missing tools")
+    not_yet = browser.evaluate("document.getElementById('analysisNotYet').textContent")
+    check(not_yet.strip() == TEXTS(browser, "createNotYet"), f"old not-available install text stayed: {not_yet}")
+    check("no est\u00e1 disponible" not in not_yet.lower() or "crear" in not_yet.lower()
+          if lang == "es" else "not available" not in not_yet.lower() or "create" in not_yet.lower(),
+          f"misleading not-available text remained: {not_yet}")
+    check(not browser.evaluate("!!document.querySelector('#installChoose button')") or
+          browser.evaluate("document.getElementById('install').hidden"), "a dead install button was offered")
+
+
+def c_install_preview_words_and_counts(browser, lang):
+    """X2, X3: the preview shows the exact version, plain words for the rest, the totals,
+    and the shared-libraries note; raw codes never reach the reader."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlanning').hidden"), "the checking state never showed")
+    check(browser.evaluate("document.getElementById('installCancel').textContent === TEXTS[document.documentElement.lang].installPlanningCancel"),
+          "the cancel words are wrong")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the preview never appeared")
+    body_text = body(browser)
+    # The exact version, and plain words for not offered and unknown (X3).
+    check("1.0-1" in body_text, f"the exact version did not show: {body_text[:400]}")
+    check(TEXTS(browser, "installStates")["no-package"] in body_text, "the no-package words did not show")
+    check(TEXTS(browser, "installStates")["not-in-archive"] in body_text, "the not-in-archive words did not show")
+    # An unknown reason code the page does not know never reaches the reader either.
+    for raw in ["not-in-archive", "no-package", "lists-never-downloaded", "third-party"]:
+        check(f"'{raw}':" not in body_text and raw not in body_text, f"a raw code reached the reader: {raw}")
+    # Totals as whole sentences, with singular and plural, and only non-zero extras.
+    counts = browser.evaluate("installCountsSentence({added: 1, updated: 0, downgraded: 0, removed: 0}, "
+                              "{head: (n) => `H ${n}`, connector: 'A ', and: ' y ', update: (n) => `U ${n}`, "
+                              "downgrade: (n) => `D ${n}`, remove: (n) => `R ${n}`, unknown: 'X'})")
+    check(counts == "H 1." and "(s)" not in counts, f"the counts sentence is wrong: {counts}")
+    joiner = " y " if lang == "es" else " and "
+    plural = browser.evaluate("installCountsSentence({added: 3, updated: 2, downgraded: 1, removed: 4}, "
+                              "{head: (n) => `H ${n}`, connector: 'A ', and: " + repr(joiner) + ", update: (n) => `U ${n}`, "
+                              "downgrade: (n) => `D ${n}`, remove: (n) => `R ${n}`, unknown: 'X'})")
+    check(plural == "H 3. A U 2, D 1 y R 4." if lang == "es" else plural == "H 3. A U 2, D 1 and R 4.",
+          f"the counts sentence with extras is wrong: {plural}")
+    # A zero extra is never mentioned: the sentence stops after the added packages.
+    real = browser.evaluate('TEXTS[document.documentElement.lang].installCounts({"added": 2, "updated": 0, "downgraded": 0, "removed": 0})')
+    check(real.count("0") == 0 and real.count("2") == 1, f"the real counts sentence is wrong: {real}")
+    check(TEXTS(browser, "installSharedLibs") in body_text, "the shared-libraries note did not show (J7)")
+    unknown_line = browser.evaluate("installCountsSentence({added: '?'}, "
+                                    "{head: (n) => `H ${n}`, connector: 'A ', and: ' y ', update: (n) => `U ${n}`, "
+                                    "downgrade: (n) => `D ${n}`, remove: (n) => `R ${n}`, unknown: 'X'})")
+    check(unknown_line == "X", f"an unknown count was shown as a number: {unknown_line}")
+
+
+def c_install_consent_terminal_and_start(browser, lang):
+    """X6, X7: the terminal explanation, the consent tick that enables the button, the
+    backup recommendation with its link, and what the start request carries."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the preview never appeared")
+    check(browser.evaluate("document.getElementById('installStart').disabled"), "Start was enabled without the tick")
+    check(TEXTS(browser, "installTerminal") in body(browser), "the terminal explanation did not show (X7)")
+    check(TEXTS(browser, "installConsent") in body(browser), "the consent words did not show")
+    check(TEXTS(browser, "installBackupFirst") in body(browser), "the backup recommendation did not show (X5)")
+    check(browser.evaluate("document.getElementById('installBackupFirst').querySelector('a')?.href.endsWith('#backup')"),
+          "the backup recommendation has no link to its section")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the tick did not enable Start")
+    clicked(browser, "#installStart")
+    check(browser.wait("!document.getElementById('installRun').hidden"), "the install did not start")
+    starts = control_state(browser)["installStarts"]
+    start = starts[-1]
+    check(set(start.keys()) == {"guid", "ids", "previewId", "consent", "lang", "allowStart"},
+          f"the page sent more than GUID, ids, preview id, consent and language: {start}")
+    check(start["previewId"] == "install-preview-abcdef0123456789" and start["consent"] is True and start["lang"] == lang,
+          f"the start request is wrong: {start}")
+    check("jq" in start["ids"] and "package" not in json.dumps(start) and "1.0-1" not in json.dumps(start),
+          "a package name or version travelled from the page (X1)")
+    # X9: while the terminal is open there is no cancel button, and the words say so.
+    check(not browser.evaluate("!!document.querySelector('#installRun button')"), "a cancel button was offered while the terminal is open")
+    check(TEXTS(browser, "installRunning") in body(browser), "the running words did not say to go on in the terminal")
+    check(browser.evaluate("document.activeElement && document.activeElement.id === 'installRunText'"),
+          f"the focus left the running text: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+
+
+def c_install_close_refused_and_elapsed(browser, lang):
+    """X9: closing is refused with its words; the elapsed time shows while it runs."""
+    control(browser, installPhase="running", installCloseRequested=True, installElapsed=95)
+    check(browser.wait("!document.getElementById('installCloseWarning').hidden && "
+                       "document.getElementById('installCloseWarning').textContent === TEXTS[document.documentElement.lang].installCloseWarning"),
+          "the close warning did not show")
+    check(browser.evaluate("document.getElementById('installRunElapsed').textContent === TEXTS[document.documentElement.lang].elapsed(95)"),
+          "the elapsed time did not show during the run")
+    control(browser, installCloseRequested=False)
+    check(browser.wait("document.getElementById('installCloseWarning').hidden"), "the close warning did not clear")
+
+
+def c_install_consent_bound_and_requests_recover(browser, lang):
+    """X6: any change of tools clears the consent and discards the plan; a refused request
+    resets the page so the next one works; the consent of another preview id refuses."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the preview never appeared")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the tick did not enable Start")
+    # A change of tools clears the consent and leaves the plan (X6).
+    browser.evaluate("document.querySelector('#installTools input[data-id=jq]').click()")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "a change of tools did not leave the plan")
+    check(browser.evaluate("document.getElementById('installConsent').checked") is False, "the consent survived the change of tools")
+    # A refusal resets the page: the next request works (and installStarting is not stuck).
+    # The ticked tool was unticked by the change above: tick it again first.
+    browser.evaluate("document.querySelector('#installTools input[data-id=jq]').click()")
+    control(browser, installRefuseNext="busy")
+    clicked(browser, "#installOpen")
+    check(browser.wait(f"document.getElementById('installError').textContent === {install_code_words(browser, 'busy')!r}"),
+          "the busy refusal did not show")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back after the refusal")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "a refused request left the page stuck")
+    check(browser.evaluate("document.getElementById('installError').textContent === ''"), "the old refusal stayed")
+    clicked(browser, "#installConsent")
+    clicked(browser, "#installStart")
+    check(browser.wait("!document.getElementById('installRun').hidden"), "the start after the refusal did not work")
+    # The consent of another preview id refuses with its words (X6). Coming back from a
+    # run, the consent is gone and a new tick is needed for the fresh plan.
+    control(browser, installPhase="ready")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the plan did not come back")
+    check(browser.evaluate("!document.getElementById('installStart').disabled") is False,
+          "Start was enabled without a new tick after the run")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the fresh tick did not enable Start")
+    control(browser, installRefuseNext="preview-stale")
+    clicked(browser, "#installStart")
+    check(browser.wait(f"document.getElementById('installError').textContent === {install_code_words(browser, 'preview-stale')!r}"),
+          "the stale-preview refusal did not show")
+
+
+def c_install_engine_refusals_say_no_button(browser, lang):
+    """X4: when the engine would refuse, the reason is said and no install button is
+    offered; the refusals of the run show with their words too."""
+    install_analysis_on(browser, missing=True)
+    # apt would remove something: the reason is said, the button is not offered.
+    preview = json.loads(install_preview())
+    preview["notes"] = ["would-remove"]
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the preview never appeared")
+    check(browser.wait("!document.getElementById('installPlanRefusal').hidden && "
+                       "document.getElementById('installPlanRefusal').textContent === " + repr(install_code_words(browser, "removal-reported"))),
+          "the removal reason did not show")
+    check(browser.evaluate("document.getElementById('installGo').hidden"), "an install button was offered for a refused preview")
+    # No privileges: plain words, with the technical word in brackets.
+    preview = json.loads(install_preview())
+    preview["notes"] = []
+    preview["root"] = False
+    preview["sudo"] = False
+    control(browser, installPreview=preview)
+    check(browser.wait("document.getElementById('installPlanRefusal').textContent === " + repr(install_code_words(browser, "no-privileges"))),
+          "the no-privileges reason did not show")
+    check("sudo" not in browser.evaluate("document.getElementById('installPlanRefusal').textContent").split("(")[0],
+          "the plain words did not come first")
+    # The engine refused at start: the code's words show, without raw text.
+    control(browser, installPhase="error", installError={"code": "console-refused"}, installPreview=None)
+    check(browser.wait(f"document.getElementById('installError').textContent === {install_code_words(browser, 'console-refused')!r}"),
+          "the console-refused words did not show")
+    check(not browser.evaluate("!!document.querySelector('#installRun button')"), "a cancel button appeared for an error")
+
+
+def c_install_result_states(browser, lang):
+    """X10: success only when the run ended well AND everything attempted is installed;
+    a present tool after a bad end is said as found but not finished well; a bad end always
+    carries its reason and what to do next; nothing is said as installed when the final
+    analysis could not answer; the tools nothing was attempted for are named."""
+    install_analysis_on(browser, missing=True)
+    outcomes = browser.evaluate("TEXTS[document.documentElement.lang].installOutcomes")
+    # The good end.
+    control(browser, installPhase="finished",
+            installResult=json.loads(install_result("done", [("jq", "installed")])), installElapsed=61)
+    check(browser.wait(f"document.getElementById('installResultState').textContent === TEXTS[document.documentElement.lang].installResultDone"),
+          "the good end did not show")
+    check(INSTALL_WORDS[lang] in browser.evaluate("document.getElementById('installResultTools').textContent"),
+          "the installed word did not show in the install result")
+    check(browser.evaluate("document.getElementById('installResultElapsed').textContent === TEXTS[document.documentElement.lang].elapsed(61)"),
+          "the elapsed time was not kept in the result")
+    # A bad end with the tool present: found, but not finished well, and the reason said.
+    control(browser, installResult=json.loads(install_result("not-finished", [("jq", "installed")])))
+    check(browser.wait(f"document.getElementById('installResultTools').textContent.indexOf({outcomes['found']!r}) !== -1"),
+          "the found-but-not-finished words did not show")
+    check(browser.evaluate("document.getElementById('installResultState').textContent === TEXTS[document.documentElement.lang].installResultBad"),
+          "the bad end read as success")
+    check(TEXTS(browser, "installReasons")["not-finished"] in browser.evaluate("document.getElementById('installResult').textContent"),
+          "the reason did not follow the bad end")
+    # Exit 0 but the analysis still finds it missing: never success, and the next step said.
+    control(browser, installResult=json.loads(install_result("done", [("jq", "still-missing")])))
+    check(browser.wait(f"document.getElementById('installResultTools').textContent.indexOf({outcomes['still-missing']!r}) !== -1"),
+          "the still-missing word did not show")
+    check(browser.evaluate("document.getElementById('installResultState').textContent === TEXTS[document.documentElement.lang].installResultBad"),
+          "a still-missing tool read as success")
+    check(TEXTS(browser, "installReasonNext") in browser.evaluate("document.getElementById('installResult').textContent"),
+          "the next step did not follow the bad end")
+    # The final analysis could not answer: nothing is said as installed. The not-checked
+    # word also appears in the analysis result, so the wait goes for the unique reason.
+    control(browser, installResult=json.loads(install_result("interrupted", [("jq", "not-checked")])))
+    check(browser.wait("document.body.innerText.indexOf(TEXTS[document.documentElement.lang].installReasons['interrupted']) !== -1"),
+          "the interrupted reason did not show")
+    tools_text = browser.evaluate("document.getElementById('installResultTools').textContent")
+    check(outcomes["not-checked"] in tools_text, "the not-checked word did not show")
+    check(browser.evaluate("document.getElementById('installResultState').textContent === TEXTS[document.documentElement.lang].installResultBad"),
+          "a failed analysis read as success")
+    check(INSTALL_WORDS[lang] not in tools_text and outcomes["found"] not in tools_text,
+          "something was said as installed when the analysis could not answer")
+    check(TEXTS(browser, "installReasons")["interrupted"] in browser.evaluate("document.getElementById('installResult').textContent"),
+          "the interrupted reason did not show")
+    # The tools nothing was attempted for are named, never as installed.
+    control(browser, installResult=json.loads(install_result("done", [("jq", "installed")], ["pip3"])))
+    check(browser.wait(f"document.getElementById('installResultState').textContent === TEXTS[document.documentElement.lang].installResultDone"), "the not-attempted step did not end well")
+    check(TEXTS(browser, "installNotAttempted") in body(browser) and browser.evaluate("TEXTS[document.documentElement.lang].tools['pip3']") in body(browser),
+          "the not-attempted tools were not named")
+
+
+def c_install_420_and_focus(browser, lang):
+    """W8: the install step fits at 420 px and going back keeps the keyboard inside."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the preview never appeared")
+    browser.call("Emulation.setDeviceMetricsOverride", width=420, height=800, deviceScaleFactor=1, mobile=False)
+    try:
+        time.sleep(1.2)
+        check(browser.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"),
+              f"horizontal scroll at 420 px: {browser.evaluate('document.documentElement.scrollWidth')}")
+    finally:
+        browser.call("Emulation.clearDeviceMetricsOverride")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "going back did not return to the chooser")
+    check(browser.evaluate("!!document.activeElement && document.getElementById('install').contains(document.activeElement)"),
+          "the focus was lost after going back")
+
+
+def c_install_refused_plan_and_error_have_visible_back(browser, lang):
+    """X4/X12: a refused preview and the error phase both have a visible, keyboard-focusable
+    Back, no install button; unknown codes get localized words; a stopped environment gives
+    needs-start guidance instead of a dead end."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    preview = json.loads(install_preview())
+    preview["notes"] = ["would-remove"]
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the refused plan never showed")
+    check(browser.evaluate("document.getElementById('installGo').hidden"), "an install form was offered for a refused preview")
+    check(browser.wait("!document.getElementById('installBack').hidden && document.getElementById('installBack').getClientRects().length > 0"),
+          "no visible Back in a refused preview")
+    check(browser.evaluate("!document.getElementById('installBack').disabled"), "the Back of a refused preview is disabled")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "Back from a refused preview did not return to the chooser")
+    check(browser.evaluate("install && install.phase === 'idle'"), "the refused preview was not discarded")
+    # A stopped environment: proper needs-start guidance, no install button, visible Back.
+    preview = json.loads(install_preview())
+    preview["state"] = "needs-start"
+    preview["tools"] = []
+    preview["root"] = None
+    preview["sudo"] = None
+    preview["notes"] = []
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the needs-start preview never showed")
+    refusal = browser.evaluate("document.getElementById('installPlanRefusal').textContent")
+    check(("detenido" in refusal if lang == "es" else "stopped" in refusal.lower()),
+          f"no needs-start guidance: {refusal}")
+    check(browser.evaluate("document.getElementById('installGo').hidden"), "an install form was offered for a stopped environment")
+    check(browser.wait("!document.getElementById('installBack').hidden && document.getElementById('installBack').getClientRects().length > 0"),
+          "no Back with the needs-start guidance")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "Back from needs-start did not return")
+    # An unknown error code: localized fallback, never the raw code; visible Back.
+    control(browser, installPhase="error", installError={"code": "not-a-real-code"}, installPreview=None)
+    check(browser.wait("document.getElementById('installError').textContent.length > 10"), "the error did not show")
+    err = browser.evaluate("document.getElementById('installError').textContent")
+    check("not-a-real-code" not in err and len(err) > 10, f"unknown error code reached the reader: {err}")
+    check(browser.wait("!document.getElementById('installErrorBack').hidden && document.getElementById('installErrorBack').getClientRects().length > 0"),
+          "no visible Back in the error phase")
+    check(browser.evaluate("!document.getElementById('installErrorBack').disabled"), "the Back of the error is disabled")
+    clicked(browser, "#installErrorBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "Back from the error did not return to the chooser")
+    check(browser.evaluate("document.getElementById('installError').textContent === ''"), "the error stayed after going back")
+
+
+def c_install_preview_matches_engine_refusals(browser, lang):
+    """X4/X12: the page decides refusals exactly as the engine does: root/sudo unknown,
+    notes in order, unknown notes, and null counts never shown as numbers."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    base = json.loads(install_preview())
+    cases = [
+        ({"root": None, "sudo": None}, "privileges-unknown"),
+        ({"root": False, "sudo": None}, "privileges-unknown"),
+        ({"root": False, "sudo": False}, "no-privileges"),
+        ({"root": False, "sudo": True}, None),
+        ({"notes": ["would-remove"]}, "removal-reported"),
+        ({"notes": ["simulation-failed"]}, "simulation-failed"),
+        ({"notes": ["extra-third-party"]}, "extra-third-party"),
+        ({"notes": ["would-downgrade"]}, "would-downgrade"),
+        # The first note in the preview's own order decides, as engine refuse_notes does.
+        ({"notes": ["would-downgrade", "would-remove"]}, "would-downgrade"),
+        ({"notes": ["future-note"]}, "unknown-note"),
+    ]
+    for changes, code in cases:
+        preview = dict(base)
+        preview.update(changes)
+        control(browser, installPhase="ready", installPreview=preview)
+        check(browser.wait("!document.getElementById('installPlan').hidden"), f"the plan never showed for {changes}")
+        if code is None:
+            check(browser.wait("!document.getElementById('installGo').hidden"), f"the install button was hidden for {changes}")
+        else:
+            words = install_code_words(browser, code)
+            check(browser.wait("document.getElementById('installPlanRefusal').textContent === " + repr(words)),
+                  f"refusal for {changes} did not show {code} words: {browser.evaluate('document.getElementById(\'installPlanRefusal\').textContent')}")
+            check(browser.evaluate("document.getElementById('installGo').hidden"), f"the install button was offered for {changes}")
+            check(browser.wait("!document.getElementById('installBack').hidden && document.getElementById('installBack').getClientRects().length > 0"),
+                  f"no Back in the refused plan for {changes}")
+        clicked(browser, "#installBack")
+        check(browser.wait("!document.getElementById('installChoose').hidden"), f"Back failed after {changes}")
+    # Counts that apt could not read are said as unknown, never as 0 or a placeholder.
+    preview = dict(base)
+    preview.update({"root": False, "sudo": True, "notes": [],
+                    "extraPackages": None, "updatedPackages": None, "downgradedPackages": None, "removePackages": None})
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the plan with unknown counts never showed")
+    expected = browser.evaluate("TEXTS[document.documentElement.lang].installCounts({added: null, updated: null, downgraded: null, removed: null})")
+    check(browser.wait("document.getElementById('installCounts').textContent === " + repr(expected)),
+          f"unknown counts are not said as unknown: {browser.evaluate('document.getElementById(\'installCounts\').textContent')}")
+    check("?" not in expected and "0" not in expected, f"unknown counts showed a placeholder or zero: {expected}")
+    clicked(browser, "#installBack")
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser did not come back at the end")
+
+
+def c_install_discards_preview_on_analysis_change(browser, lang):
+    """X6: Analysis Back and a different chosen environment discard the install preview and
+    clear consent even when the same ids come back; consent is never carried across
+    running to ready with the same preview id; a new preview id clears the tick."""
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the plan never showed")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the tick did not enable Start")
+    clicked(browser, "#analysisBack")
+    check(browser.wait("install && install.phase === 'idle'"), "Analysis Back kept the install preview")
+    check(browser.wait("analysis && analysis.phase === 'idle'"), "Analysis Back did not end the analysis")
+    check(browser.evaluate("installConsentFor === null && !document.getElementById('installConsent').checked"),
+          "consent survived Analysis Back")
+    # The same analysis comes again: the preview was not reused and no consent carries over.
+    control(browser, analysisPhase="done", analysisResult=analysis_result())
+    check(browser.wait("analysis && analysis.phase === 'done' && !document.getElementById('install').hidden && "
+                       "!document.getElementById('installChoose').hidden"),
+          "the preview came back by itself after the same analysis")
+    check(not browser.evaluate("document.getElementById('installConsent').checked"), "the tick survived")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the fresh plan never showed")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the fresh tick did not enable Start")
+    # Choosing another environment discards the preview and its consent.
+    browser.evaluate("document.querySelector('input[name=\"analysisEnv\"][value=\"guid-hostile\"]').focus(); "
+                     "document.querySelector('input[name=\"analysisEnv\"][value=\"guid-hostile\"]').click()")
+    check(browser.wait("install && install.phase === 'idle'"), "changing the environment kept the install preview")
+    check(browser.evaluate("installConsentFor === null && !document.getElementById('installConsent').checked"),
+          "consent survived the environment change")
+    # Consent is not carried across running to ready, even with the same deterministic id.
+    install_analysis_on(browser, missing=True)
+    check(browser.wait("analysis && analysis.phase === 'done' && !document.getElementById('install').hidden && "
+                       "!document.getElementById('installChoose').hidden"), "the chooser did not return")
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the plan did not show again")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the tick did not enable Start")
+    clicked(browser, "#installStart")
+    check(browser.wait("!document.getElementById('installRun').hidden"), "the run did not start")
+    preview = json.loads(install_preview())
+    control(browser, installPhase="ready", installPreview=preview)
+    check(browser.wait("install && install.phase === 'ready' && !document.getElementById('installPlan').hidden"),
+          "the plan did not come back after the run")
+    check(browser.evaluate("!document.getElementById('installConsent').checked && document.getElementById('installStart').disabled && installConsentFor === null"),
+          "consent carried across running to ready")
+    # Ticking for this plan then receiving a different preview id clears the tick and
+    # clicking Start sends nothing.
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the new tick did not enable")
+    preview2 = dict(preview)
+    preview2["previewId"] = "install-preview-other-id"
+    control(browser, installPreview=preview2)
+    check(browser.wait("!document.getElementById('installConsent').checked && document.getElementById('installStart').disabled"),
+          "the tick survived a new preview id")
+    before = len(control_state(browser)["installStarts"])
+    clicked(browser, "#installStart")
+    time.sleep(0.6)
+    check(len(control_state(browser)["installStarts"]) == before, "a stale plan sent a start request")
+
+
+def c_install_tools_deselection_and_disabled_style(browser, lang):
+    """X6/X12: a deselected tool survives a language change; a disabled install button looks
+    disabled; the bound preview id is checked at click."""
+    result = analysis_result()
+    for tool in result["tools"]:
+        if tool["id"] in ("jq", "fd"):
+            tool["state"] = "missing"
+    control(browser, reset=True, analysisPhase="done", analysisResult=result)
+    check(browser.wait("!document.getElementById('installChoose').hidden"), "the chooser never filled")
+    check(browser.evaluate("Array.from(document.querySelectorAll('#installTools input:checked')).length") == 2,
+          "both missing tools were not ticked by default")
+    browser.evaluate("document.querySelector('#installTools input[data-id=fd]').focus(); "
+                     "document.querySelector('#installTools input[data-id=fd]').click()")
+    other = "en" if lang == "es" else "es"
+    try:
+        clicked(browser, f'[data-lang="{other}"]')
+        check(browser.wait("document.querySelector('#installTools input[data-id=jq]').checked && "
+                           "!document.querySelector('#installTools input[data-id=fd]').checked"),
+              "the deselected tool came back after the language change")
+        clicked(browser, f'[data-lang="{lang}"]')
+        check(browser.wait("document.querySelector('#installTools input[data-id=jq]').checked && "
+                           "!document.querySelector('#installTools input[data-id=fd]').checked"),
+              "the deselection did not survive the language change back")
+    finally:
+        set_language(browser, lang)
+    # A disabled install button is visually distinguished from an enabled one.
+    clicked(browser, "#installOpen")
+    check(browser.wait("!document.getElementById('installPlan').hidden"), "the plan never showed")
+    disabled_opacity = float(browser.evaluate("getComputedStyle(document.getElementById('installStart')).opacity"))
+    check(disabled_opacity < 0.9, f"the disabled install button looks enabled: opacity {disabled_opacity}")
+    clicked(browser, "#installConsent")
+    check(browser.wait("!document.getElementById('installStart').disabled"), "the tick did not enable Start")
+    enabled_opacity = float(browser.evaluate("getComputedStyle(document.getElementById('installStart')).opacity"))
+    check(enabled_opacity > disabled_opacity, f"enabled and disabled look the same: {enabled_opacity} vs {disabled_opacity}")
+
+
+def c_install_wording_is_natural(browser, lang):
+    """X3/X7/X10 wording: Spanish without "rebajaría", a natural terminal and password
+    explanation, and a simple result sentence; English in step."""
+    counts = browser.evaluate("TEXTS[document.documentElement.lang].installCounts({added: 1, updated: 2, downgraded: 1, removed: 0})")
+    check("rebajar" not in counts.lower(), f"the counts wording is still unnatural: {counts}")
+    if lang == "es":
+        check("bajaría de versión 1 paquete" in counts, f"downgrade wording is wrong: {counts}")
+        check("1 paquete nuevo" in counts and "2 paquetes" in counts, f"counts wording is wrong: {counts}")
+    else:
+        check("downgrade 1 package" in counts and "update 2 packages" in counts, f"counts wording is wrong: {counts}")
+    terminal = TEXTS(browser, "installTerminal")
+    if lang == "es":
+        check("ventana de terminal" in terminal and "contraseña" in terminal and "nunca la ve" in terminal,
+              f"the terminal explanation is not natural: {terminal}")
+        check("propia" not in terminal, f"the terminal explanation still reads stiff: {terminal}")
+    else:
+        check("terminal window" in terminal and "password" in terminal and "never sees" in terminal,
+              f"the terminal explanation is not natural: {terminal}")
+    done = TEXTS(browser, "installResultDone")
+    check(done == ("Todo lo que se intentó instalar quedó instalado." if lang == "es" else "Everything attempted was installed."),
+          f"the result sentence is not the simple one: {done}")
+
+
 CHECKS = [
     (c_chosen_drive_kept_across_refreshes, "chosen drive kept across refreshes"),
     (c_tick_required_for_each_preview, "tick required for each preview"),
@@ -1585,6 +2173,19 @@ CHECKS = [
     (c_analysis_codes_and_notes_have_words, "analysis codes and notes have words"),
     (c_analysis_start_sends_only_what_is_allowed, "analysis sends only GUID, ids and consent"),
     (c_analysis_420_and_focus, "analysis at 420 px and focus"),
+    (c_install_offered_by_the_missing_tools, "install offered by the missing tools"),
+    (c_install_preview_words_and_counts, "install preview words and counts"),
+    (c_install_consent_terminal_and_start, "install consent, terminal and start"),
+    (c_install_close_refused_and_elapsed, "install close refused and elapsed"),
+    (c_install_consent_bound_and_requests_recover, "install consent bound and requests recover"),
+    (c_install_engine_refusals_say_no_button, "install engine refusals say and hide the button"),
+    (c_install_result_states, "install result states"),
+    (c_install_420_and_focus, "install at 420 px and focus"),
+    (c_install_refused_plan_and_error_have_visible_back, "install refused plan and error have visible Back"),
+    (c_install_preview_matches_engine_refusals, "install preview refusals match the engine"),
+    (c_install_discards_preview_on_analysis_change, "install discards preview on analysis change"),
+    (c_install_tools_deselection_and_disabled_style, "install tools deselection and disabled style"),
+    (c_install_wording_is_natural, "install wording is natural"),
 ]
 
 

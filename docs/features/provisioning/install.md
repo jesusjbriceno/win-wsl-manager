@@ -2,7 +2,7 @@
 
 *[Español](#instalar-las-herramientas-que-faltan-t5b-parte-del-motor)*
 
-After the [analysis](analysis.md), the engine can install the tools an **existing distro** lacks: first a preview that changes nothing, then the installation in a terminal window the user sees. **Nothing here has been run against a real distro or a real Windows yet**, and the application window does not offer it yet.
+After the [analysis](analysis.md), the engine can install the tools an **existing distro** lacks: first a preview that changes nothing, then the installation in a terminal window the user sees. The application window now offers both steps. **Nothing has been INSTALLED in a real distro yet**, and the terminal window has not been tried on a real Windows: the preview was only tried against the real apt in simulation mode.
 
 ## What is offered
 
@@ -54,7 +54,7 @@ Checked with imitations of `sudo`, `apt-get` and `wsl.exe`, and with the real ap
 
 *[English](#installing-the-missing-tools-t5b-engine-part)*
 
-Tras el [análisis](analysis.md#análisis-de-una-distro-existente-t5a), el motor puede instalar las herramientas que le faltan a una **distro existente**: primero una vista previa que no cambia nada y después la instalación en una ventana de terminal que el usuario ve. **Todavía no se ha ejecutado nada de esto en una distro real ni en un Windows real**, y la ventana de la aplicación aún no lo ofrece.
+Tras el [análisis](analysis.md#análisis-de-una-distro-existente-t5a), el motor puede instalar las herramientas que le faltan a una **distro existente**: primero una vista previa que no cambia nada y después la instalación en una ventana de terminal que el usuario ve. La ventana de la aplicación ya ofrece los dos pasos. **Todavía no se ha INSTALADO nada en una distro real**, y la ventana de terminal no se ha probado en un Windows real: la vista previa solo se probó con el apt real en modo simulación.
 
 ## Qué se ofrece
 

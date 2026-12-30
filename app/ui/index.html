@@ -73,6 +73,62 @@
     </div>
     <p id="analysisError" role="alert"></p>
   </section>
+  <section id="install" aria-labelledby="installTitle" hidden>
+    <h2 id="installTitle" data-text="installTitle"></h2>
+    <div id="installChoose" hidden>
+      <fieldset>
+        <legend data-text="installLegend"></legend>
+        <div id="installTools"></div>
+      </fieldset>
+      <div class="row">
+        <button type="button" id="installOpen" data-text="installOpen"></button>
+      </div>
+    </div>
+    <div id="installPlanning" hidden>
+      <p id="installStatus" role="status" aria-live="polite" tabindex="-1" data-text="installPlanning"></p>
+      <p id="installElapsed"></p>
+      <div class="row">
+        <button type="button" id="installCancel" data-text="installPlanningCancel"></button>
+      </div>
+    </div>
+    <div id="installPlan" hidden>
+      <p data-text="installPlanTitle"></p>
+      <ul id="installPlanTools"></ul>
+      <p id="installCounts"></p>
+      <p id="installSharedLibs" data-text="installSharedLibs"></p>
+      <p id="installPlanRefusal" role="alert" hidden></p>
+      <div id="installGo" hidden>
+        <p id="installTerminal" data-text="installTerminal"></p>
+        <p id="installBackupFirst"></p>
+        <label class="confirm"><input type="checkbox" id="installConsent"> <span data-text="installConsent"></span></label>
+        <div class="row">
+          <button type="button" id="installStart" data-text="installStart" disabled></button>
+        </div>
+      </div>
+      <div class="row">
+        <button type="button" id="installBack" data-text="installBack"></button>
+      </div>
+    </div>
+    <div id="installRun" hidden>
+      <p id="installRunText" role="status" aria-live="polite" tabindex="-1" data-text="installRunning"></p>
+      <p id="installRunElapsed"></p>
+      <p id="installCloseWarning" role="alert" data-text="installCloseWarning" hidden></p>
+    </div>
+    <div id="installResult" hidden>
+      <p id="installResultState" role="status" aria-live="polite" tabindex="-1"></p>
+      <p id="installResultReason"></p>
+      <p id="installResultElapsed"></p>
+      <ul id="installResultTools"></ul>
+      <p id="installNotAttempted" hidden></p>
+      <div class="row">
+        <button type="button" id="installResultBack" data-text="installBack"></button>
+      </div>
+    </div>
+    <p id="installError" role="alert"></p>
+    <div class="row" id="installErrorRow" hidden>
+      <button type="button" id="installErrorBack" data-text="installBack"></button>
+    </div>
+  </section>
   <section id="backup" aria-labelledby="backupTitle" hidden>
     <h2 id="backupTitle" data-text="backupTitle"></h2>
     <div id="result" hidden>
