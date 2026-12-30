@@ -335,6 +335,9 @@ pub enum Reason {
     NotFinished,
     /// After the update, apt would no longer do the same install (R6).
     ChangedAfterUpdate,
+    /// The privileged shell was interrupted: how far the installation got is not known
+    /// (L123, the script's own exit 14).
+    Interrupted,
     Unknown,
 }
 
@@ -347,6 +350,7 @@ impl Reason {
             Reason::UpdateFailed => "update-failed",
             Reason::NotFinished => "not-finished",
             Reason::ChangedAfterUpdate => "changed-after-update",
+            Reason::Interrupted => "interrupted",
             Reason::Unknown => "unknown",
         }
     }
@@ -573,6 +577,8 @@ pub fn run(
         Some(11) => Reason::UpdateFailed,
         Some(12) => Reason::NotFinished,
         Some(13) => Reason::ChangedAfterUpdate,
+        // The script's own interrupted code: how far it got is not known (L123).
+        Some(14) => Reason::Interrupted,
         // Windows ends a closed console or Ctrl+C with STATUS_CONTROL_C_EXIT
         // (0xC000013A, negative as i32); a real `None` stays closed-window too (R1).
         Some(-1073741510) => Reason::ClosedWindow,

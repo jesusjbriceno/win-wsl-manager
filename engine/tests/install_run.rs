@@ -888,6 +888,19 @@ fn closed_window_reports_closed_window() {
     assert_eq!(result.tools[0].outcome, ToolOutcome::StillMissing);
 }
 
+/// The interrupted run gets its own reason (L123 R4-002): the script's exit 14 means the
+/// privileged shell was cut, so how far it got is not known — never `unknown`.
+#[test]
+fn interrupted_exit_has_its_own_reason() {
+    let (_temp, fake) = Fake::new();
+    fake.set_analyses(vec![AnalysisMode::MissingAll, AnalysisMode::MissingAll]);
+    fake.set_console_exit(Some(Some(14)));
+    let result = run_ok(&fake, &[TOOL]).expect("an interrupted run is still a result");
+    assert_eq!(result.reason, Reason::Interrupted);
+    assert_eq!(result.reason.as_str(), "interrupted");
+    assert!(result.to_json().contains("\"reason\":\"interrupted\""));
+}
+
 /// The script's own codes map to the small fixed set of reasons.
 #[test]
 fn exit_codes_map_to_the_fixed_reasons() {
