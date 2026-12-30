@@ -41,7 +41,10 @@ pub const WSL_PACKAGE_EXE: &str = r"C:\Program Files\WSL\wsl.exe";
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const WSL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The PowerShell version probe reached through Linux/WSL interop.
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The PowerShell version probe run natively on Windows (L134: can take more than 10 s).
+const WINDOWS_POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POWERSHELL_SCRIPT: &str = r#"$ErrorActionPreference='Stop';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$p=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion';function E($k,$v){if($null -ne $v){Write-Output ($k+'='+$v)}};E 'product_name' $p.ProductName;E 'edition' $p.EditionID;E 'display_version' $p.DisplayVersion;E 'build' ($p.CurrentBuild.ToString()+'.'+$p.UBR.ToString());E 'architecture' $env:PROCESSOR_ARCHITECTURE"#;
 
@@ -369,7 +372,7 @@ pub fn detect_with<S: SystemProbe + ?Sized>(system: &S) -> Inventory {
 
     let (windows_host, wsl, running_distro) = match &in_wsl {
         Probe::Present(true) => {
-            let windows_host = probe_windows_host(system);
+            let windows_host = probe_windows_host(system, POWERSHELL_TIMEOUT);
             let wsl = probe_wsl(system);
             let running_distro = probe_running_distro(system, &wsl);
             (windows_host, wsl, running_distro)
@@ -417,14 +420,14 @@ fn detect_windows<S: SystemProbe + ?Sized>(system: &S, os: String) -> Inventory 
     };
     Inventory {
         platform: PlatformInfo { os, in_wsl: Probe::Present(false) },
-        windows_host: probe_windows_host(system),
+        windows_host: probe_windows_host(system, WINDOWS_POWERSHELL_TIMEOUT),
         wsl,
         running_distro: Probe::Absent,
         tools: Probe::Unknown("tools are inspected inside each distro".to_string()),
     }
 }
 
-fn probe_windows_host<S: SystemProbe + ?Sized>(system: &S) -> Probe<WindowsHost> {
+fn probe_windows_host<S: SystemProbe + ?Sized>(system: &S, timeout: Duration) -> Probe<WindowsHost> {
     match system.file_exists(POWERSHELL_EXE) {
         Ok(false) => {
             return Probe::Unknown(format!("interop executable not found: {POWERSHELL_EXE}"))
@@ -439,12 +442,7 @@ fn probe_windows_host<S: SystemProbe + ?Sized>(system: &S) -> Probe<WindowsHost>
         "-Command",
         POWERSHELL_SCRIPT,
     ];
-    match system.run_bounded(
-        POWERSHELL_EXE,
-        &args,
-        POWERSHELL_TIMEOUT,
-        MAX_COMMAND_BYTES,
-    ) {
+    match system.run_bounded(POWERSHELL_EXE, &args, timeout, MAX_COMMAND_BYTES) {
         Ok(output) => match command_text(&output) {
             Ok(text) => match parse_windows_host(&text) {
                 Ok(host) => Probe::Present(host),

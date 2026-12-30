@@ -15,6 +15,7 @@ struct Fixture {
     runs: HashMap<String, Result<CommandOutput, String>>,
     reads: RefCell<Vec<String>>,
     commands: RefCell<Vec<(String, Vec<String>)>>,
+    timeouts: RefCell<Vec<(String, Vec<String>, Duration)>>,
     checks: RefCell<Vec<String>>,
 }
 
@@ -94,13 +95,13 @@ impl SystemProbe for Fixture {
         &self,
         absolute_program: &str,
         args: &[&str],
-        _timeout: Duration,
+        timeout: Duration,
         _max_bytes: usize,
     ) -> Result<CommandOutput, String> {
-        self.commands
-            .borrow_mut()
-            .push((absolute_program.to_string(), args.iter().map(|s| s.to_string()).collect()));
         let exact = run_key(absolute_program, args);
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        self.commands.borrow_mut().push((absolute_program.to_string(), args.clone()));
+        self.timeouts.borrow_mut().push((absolute_program.to_string(), args, timeout));
         if let Some(result) = self.runs.get(&exact) {
             return result.clone();
         }
@@ -407,6 +408,66 @@ fn windows_is_inspected_without_a_distro() {
     assert_eq!(inv.running_distro, Probe::Absent);
     assert!(matches!(inv.tools, Probe::Unknown(_)), "tools are inside each distro");
     assert!(f.reads.borrow().is_empty(), "no Linux file is read");
+}
+
+/// The Windows-native PowerShell probe has 30 s (L134): the mandatory Windows version query
+/// can take longer than 10 s on a cold or sandboxed machine.
+#[test]
+fn windows_native_powershell_version_probe_allows_thirty_seconds() {
+    let mut f = Fixture { os: "windows".to_string(), ..Default::default() };
+    f.existing.extend([WSL_EXE, WSL_PACKAGE_EXE, POWERSHELL_EXE].map(String::from));
+    f.set_run_by_program(POWERSHELL_EXE, Ok(out(b"product_name=Windows 11 Pro\nbuild=26200.1\n")));
+    f.set_run(WSL_EXE, &["--version"], Ok(out(b"WSL version: 3.0.5.0\n")));
+    f.set_run(WSL_EXE, &["--list", "--verbose"], Ok(out(b"  NAME  STATE  VERSION\n* Ubuntu  Stopped  2\n")));
+    let inv = detect_with(&f);
+    assert!(matches!(inv.windows_host, Probe::Present(_)));
+    let timeouts = f.timeouts.borrow();
+    let ps = timeouts
+        .iter()
+        .find(|(program, _, _)| program == POWERSHELL_EXE)
+        .expect("the Windows version probe ran");
+    assert_eq!(ps.2, Duration::from_secs(30));
+    for (_, _, timeout) in timeouts.iter().filter(|(program, _, _)| program == WSL_EXE) {
+        assert_eq!(*timeout, Duration::from_secs(5), "WSL probes keep their bound");
+    }
+    drop(timeouts);
+
+    let mut failed = Fixture { os: "windows".to_string(), ..Default::default() };
+    failed.existing.extend([WSL_EXE, WSL_PACKAGE_EXE, POWERSHELL_EXE].map(String::from));
+    failed.set_run_by_program(
+        POWERSHELL_EXE,
+        Ok(CommandOutput { exit_code: None, stdout: Vec::new(), stderr: Vec::new(), timed_out: true, truncated: false }),
+    );
+    failed.set_run(WSL_EXE, &["--version"], Ok(out(b"WSL version: 3.0.5.0\n")));
+    failed.set_run(WSL_EXE, &["--list", "--verbose"], Ok(out(b"  NAME  STATE  VERSION\n* Ubuntu  Stopped  2\n")));
+    let inv = detect_with(&failed);
+    assert!(
+        matches!(inv.windows_host, Probe::Unknown(ref reason) if reason.contains("timed out")),
+        "a timed-out probe stays unknown, not present: {:?}",
+        inv.windows_host
+    );
+}
+
+/// The PowerShell probe reached through Linux/WSL interop keeps its 10 s bound (shared function,
+/// only the Windows-native probe is widened).
+#[test]
+fn linux_wsl_interop_powershell_version_probe_keeps_ten_seconds() {
+    let mut f = Fixture::linux_wsl();
+    f.texts.insert(DPKG_STATUS_PATH.to_string(), String::new());
+    f.set_run(WSL_EXE, &["--version"], Ok(out(&utf16le_bom("WSL version: 2.4.13.0\r\n"))));
+    f.set_run(
+        WSL_EXE,
+        &["--list", "--verbose"],
+        Ok(out(&utf16le_bom("  NAME  STATE  VERSION\r\n* Ubuntu  Running  2\r\n"))),
+    );
+    f.set_run_by_program(POWERSHELL_EXE, Ok(powershell_output()));
+    assert!(matches!(detect_with(&f).windows_host, Probe::Present(_)));
+    let timeouts = f.timeouts.borrow();
+    let ps = timeouts
+        .iter()
+        .find(|(program, _, _)| program == POWERSHELL_EXE)
+        .expect("the interop version probe ran");
+    assert_eq!(ps.2, Duration::from_secs(10));
 }
 
 /// Windows ships a placeholder `wsl.exe` that offers to install WSL: it must not be started.

@@ -47,6 +47,9 @@ extern "system" {
         total_free_bytes: *mut u64,
     ) -> i32;
 }
+/// The registry listing probe run during detection (L134: can take more than 10 s).
+const REGISTERED_TIMEOUT: Duration = Duration::from_secs(30);
+/// The per-distro disk size and drive registry probes keep the earlier bound.
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first check after a stop also starts the distro.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
@@ -201,26 +204,7 @@ impl SystemProbe for RealHost {
 
 impl Host for RealHost {
     fn registered(&self) -> std::result::Result<Vec<Registered>, String> {
-        let args: Vec<String> = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", REGISTRY_SCRIPT]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
-        let output = run_captured(
-            &self.powershell,
-            &args,
-            None,
-            Some(REGISTRY_TIMEOUT),
-            self.dir.as_deref(),
-            MAX_COMMAND_BYTES,
-            None,
-        )?;
-        if output.timed_out || output.truncated {
-            return Err("incomplete registry output".to_string());
-        }
-        if output.exit_code != Some(0) {
-            return Err(format!("registry query exited with {:?}", output.exit_code));
-        }
-        parse_registry(&decode_windows_text(&output.stdout))
+        read_registered(self)
     }
 
     fn run_attached(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
@@ -391,6 +375,20 @@ impl Host for RealHost {
         let args = vec!["--export".to_string(), distro.to_string(), target.to_string_lossy().into_owned()];
         run_captured(&self.wsl, &args, None, None, self.dir.as_deref(), MAX_COMMAND_BYTES, Some(cancel))
     }
+}
+
+/// Reads the registered distros through the host's PowerShell probe, bounded and with fixed
+/// argv. Timed-out, truncated or failing output is an error, never a guess.
+fn read_registered<S: SystemProbe + ?Sized>(probe: &S) -> std::result::Result<Vec<Registered>, String> {
+    let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", REGISTRY_SCRIPT];
+    let output = probe.run_bounded(POWERSHELL_EXE, &args, REGISTERED_TIMEOUT, MAX_COMMAND_BYTES)?;
+    if output.timed_out || output.truncated {
+        return Err("incomplete registry output".to_string());
+    }
+    if output.exit_code != Some(0) {
+        return Err(format!("registry query exited with {:?}", output.exit_code));
+    }
+    parse_registry(&decode_windows_text(&output.stdout))
 }
 
 /// Parses the registry query output: an optional `default=<guid>` line and `<guid>=<name>` lines.
@@ -1880,6 +1878,101 @@ mod tests {
         let tiny = Tiny { restarted: Cell::new(true), registered: RefCell::default() };
         let error = executor.resume(&tiny, &run, b"guest", &Cancel::default(), &mut |_| {}).unwrap_err();
         assert_eq!(error.code, "plan-changed");
+    }
+}
+
+/// The registry listing query (detection) allows 30 s (L134); the per-distro disk size and
+/// drive queries keep their earlier bound.
+#[cfg(test)]
+mod registry_probe {
+    use std::cell::RefCell;
+    use std::time::Duration;
+    use crate::{CommandOutput, SystemProbe, MAX_COMMAND_BYTES, POWERSHELL_EXE};
+    use super::{read_registered, Registered};
+
+    struct Fake {
+        answer: RefCell<CommandOutput>,
+        calls: RefCell<Vec<(String, Vec<String>, Duration, usize)>>,
+    }
+
+    impl SystemProbe for Fake {
+        fn os(&self) -> String {
+            "windows".to_string()
+        }
+        fn env_var(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn file_exists(&self, _: &str) -> std::result::Result<bool, String> {
+            Ok(true)
+        }
+        fn read_text_bounded(&self, _: &str, _: usize) -> std::result::Result<String, String> {
+            Err("unused".to_string())
+        }
+        fn run_bounded(
+            &self,
+            program: &str,
+            args: &[&str],
+            timeout: Duration,
+            max_bytes: usize,
+        ) -> std::result::Result<CommandOutput, String> {
+            self.calls.borrow_mut().push((
+                program.to_string(),
+                args.iter().map(|arg| arg.to_string()).collect(),
+                timeout,
+                max_bytes,
+            ));
+            Ok(self.answer.borrow().clone())
+        }
+    }
+
+    fn output(exit: Option<i32>, timed_out: bool, truncated: bool, stdout: &str) -> CommandOutput {
+        CommandOutput {
+            exit_code: exit,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            timed_out,
+            truncated,
+        }
+    }
+
+    #[test]
+    fn registry_read_allows_thirty_seconds_and_keeps_bounded_failures() {
+        let fake = Fake {
+            answer: RefCell::new(output(
+                Some(0),
+                false,
+                false,
+                "default=aaaaaaaa-0001-0002-0003-000000000001\naaaaaaaa-0001-0002-0003-000000000001=Ubuntu-26.04\n",
+            )),
+            calls: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            read_registered(&fake).unwrap(),
+            vec![Registered {
+                guid: "aaaaaaaa-0001-0002-0003-000000000001".to_string(),
+                name: "Ubuntu-26.04".to_string(),
+            }]
+        );
+        {
+            let calls = fake.calls.borrow();
+            assert_eq!(calls.len(), 1);
+            let (program, args, timeout, max_bytes) = &calls[0];
+            assert_eq!(program, POWERSHELL_EXE);
+            assert_eq!(&args[..4], ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+            assert_eq!(args.len(), 5);
+            assert_eq!(*timeout, Duration::from_secs(30));
+            assert_eq!(*max_bytes, MAX_COMMAND_BYTES);
+        }
+        for (answer, expected) in [
+            (output(None, true, false, ""), "incomplete registry output"),
+            (output(Some(0), false, true, ""), "incomplete registry output"),
+            (output(Some(3), false, false, ""), "registry query exited with Some(3)"),
+            (output(Some(0), false, false, "oops\n"), "unexpected registry line"),
+        ] {
+            *fake.answer.borrow_mut() = answer;
+            let error = read_registered(&fake).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }
 
