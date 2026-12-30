@@ -25,6 +25,11 @@ const HELP: &str = "    --install [Distro] [Options...]\n        Opciones:\n    
 const ONLINE: &str = "Lista de distribuciones.\n\nNAME            FRIENDLY NAME\nUbuntu          Ubuntu\nUbuntu-26.04    Ubuntu 26.04 LTS\n";
 const WINDOWS_PROBE: &str = "product_name=Windows 11 Pro\nbuild=19045.1000\n";
 const OS_RELEASE: &str = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nVERSION_ID=\"26.04\"\n";
+const LATE_GUID: &str = "bbbbbbbb-0001-0002-0003-000000000009";
+const TARGET_LATE_GUID: &str = "cccccccc-0001-0002-0003-000000000009";
+const DUP_GUID: &str = "dddddddd-0001-0002-0003-000000000009";
+const PRIOR_BRACED: &str = "{EEEEEEEE-0001-0002-0003-000000000009}";
+const PRIOR_LOWER: &str = "eeeeeeee-0001-0002-0003-000000000009";
 
 /// What the simulated user does in the first-start window.
 #[derive(Clone, Copy, PartialEq)]
@@ -63,6 +68,10 @@ struct Inner {
     base: PathBuf,
     /// WSL_DISTRO_NAME as the engine's host reports it.
     env_distro: RefCell<String>,
+    /// Entries injected in the registry when the online list is probed.
+    online_registered: RefCell<Vec<(String, String)>>,
+    /// After a clean install, substitute this prior GUID spelling for the target name.
+    substitute_after_install: RefCell<Option<(String, String)>>,
 }
 
 #[derive(Clone)]
@@ -108,6 +117,8 @@ impl Fake {
             next_guid: Cell::new(2),
             base: base.clone(),
             env_distro: RefCell::new(DEVTOP.to_string()),
+            online_registered: RefCell::default(),
+            substitute_after_install: RefCell::default(),
         };
         (Temp(base), Fake(Rc::new(inner)))
     }
@@ -144,14 +155,18 @@ impl Fake {
         let g = self.0.next_guid.get();
         self.0.next_guid.set(g + 1);
         let guid = format!("aaaaaaaa-{:04x}-{:04x}-{:04x}-{:012x}", g, g, g, g);
-        self.0.registry.borrow_mut().push((guid.clone(), name.to_string()));
+        self.add_registered(&guid, name);
+        guid
+    }
+
+    fn add_registered(&self, guid: &str, name: &str) {
+        self.0.registry.borrow_mut().push((guid.to_string(), name.to_string()));
         fs::create_dir_all(self.distro_root(name).join("etc")).unwrap();
         fs::write(self.distro_root(name).join("etc/os-release"), OS_RELEASE).unwrap();
         if let Some(conf) = self.0.preenabled_conf.borrow().clone() {
             fs::write(self.distro_root(name).join("etc/wsl.conf"), conf).unwrap();
         }
         self.0.uid.borrow_mut().insert(name.to_string(), 0);
-        guid
     }
 
     fn unregister(&self, name: &str) {
@@ -213,7 +228,13 @@ impl Fake {
             }
             ["--list", "--verbose"] if self.0.list_fails.get() => self.out(1, ""),
             ["--list", "--verbose"] => self.out(0, &self.list_verbose()),
-            ["--list", "--online"] => self.out(0, ONLINE),
+            ["--list", "--online"] => {
+                let adds: Vec<(String, String)> = self.0.online_registered.borrow_mut().drain(..).collect();
+                for (guid, name) in adds {
+                    self.add_registered(&guid, &name);
+                }
+                self.out(0, ONLINE)
+            }
             ["--help"] => {
                 if self.0.wsl_installed.get() {
                     self.out(0, HELP)
@@ -234,7 +255,24 @@ impl Fake {
                 if failed && !self.0.create_on_fail.get() {
                     return self.out(1, "");
                 }
-                let _guid = self.register(name);
+                let fresh = self.register(name);
+                if let Some((old, new)) = self.0.substitute_after_install.borrow_mut().take() {
+                    let key = |g: &str| g.trim_start_matches('{').trim_end_matches('}').to_ascii_lowercase();
+                    let old_key = key(&old);
+                    let mut registry = self.0.registry.borrow_mut();
+                    registry.retain(|(guid, known)| !(guid == &fresh && known == name));
+                    let mut found = false;
+                    for (guid, known) in registry.iter_mut() {
+                        if key(guid) == old_key {
+                            *guid = new.clone();
+                            *known = name.to_string();
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        registry.push((new.clone(), name.to_string()));
+                    }
+                }
                 if failed {
                     self.out(1, "")
                 } else {
@@ -1635,7 +1673,7 @@ fn native_windows_preview_and_apply_prompt_in_console_and_own_only_the_new_guid(
 }
 
 #[test]
-fn native_windows_apply_refuses_a_wrong_or_changed_plan_before_any_command() {
+fn native_windows_apply_refuses_a_wrong_or_changed_plan_before_any_state_change() {
     let (_temp, fake) = windows_fake("win-stale");
     let executor = Executor::open(&_temp.0.join("state")).unwrap();
     for other in [None, Some("wwm-other")] {
@@ -1645,7 +1683,7 @@ fn native_windows_apply_refuses_a_wrong_or_changed_plan_before_any_command() {
             .unwrap_err();
         assert_eq!(error.code, "authorization-stale", "{other:?}");
         assert!(executor.runs().unwrap().is_empty());
-        assert!(state_commands(&fake).is_empty(), "no step command ran");
+        assert!(state_commands(&fake).is_empty(), "refused before any state change");
     }
     let plan = windows_preview(&fake, LAB);
     let other = fake.register("wwm-other");
@@ -1674,6 +1712,9 @@ fn native_windows_apply_blocks_occupied_names_contradictions_and_missing_registr
         }
         let plan = windows_preview(&fake, LAB);
         assert!(plan.problems.iter().any(|p| p.code == blocker), "{case}: {:?}", plan.problems);
+        if case == "contradiction" {
+            assert!(plan.problems.iter().all(|p| !p.detail.contains("too old")), "{:?}", plan.problems);
+        }
         assert!(plan.steps.is_empty());
         let executor = Executor::open(&_temp.0.join("state")).unwrap();
         let error = executor
@@ -1682,8 +1723,13 @@ fn native_windows_apply_blocks_occupied_names_contradictions_and_missing_registr
         assert_eq!(error.code, "plan-blocked", "{case}");
         assert!(error.detail.contains(blocker), "{case}: {error}");
         assert!(executor.runs().unwrap().is_empty());
-        assert!(state_commands(&fake).is_empty(), "{case}: nothing changed state");
+        assert!(state_commands(&fake).is_empty(), "{case}: refused before any state change");
     }
+    let (_temp, fake) = windows_fake("win-absent-registry");
+    fake.0.wsl_installed.set(false);
+    *fake.0.registry_error.borrow_mut() = Some("access denied".into());
+    let plan = windows_preview(&fake, LAB);
+    assert_eq!(plan.problems.iter().map(|p| p.code).collect::<Vec<_>>(), ["registry-unreadable"]);
     let (_temp, fake) = Fake::new("win-not-native");
     assert_eq!(preview_windows(&fake, &Catalog::builtin(), "wsl-base", LAB).unwrap_err().code, "not-native-windows");
     let executor = Executor::open(&_temp.0.join("state")).unwrap();
@@ -1743,6 +1789,143 @@ fn native_windows_platform_only_install_waits_for_a_manual_restart_and_replan() 
     assert!(!fake.wsl_commands().iter().any(|line| line.contains("--install Ubuntu-26.04")));
     let next = windows_preview(&fake, LAB);
     assert!(next.steps.iter().any(|step| step.id == "distro"));
+}
+
+#[test]
+fn native_windows_apply_refuses_a_guid_that_arrived_during_online_probing() {
+    let (_temp, fake) = windows_fake("win-late-online");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan_id = windows_preview(&fake, LAB).plan_id();
+    *fake.0.online_registered.borrow_mut() = vec![(LATE_GUID.into(), "prior".into())];
+    *fake.0.substitute_after_install.borrow_mut() = Some((LATE_GUID.into(), LATE_GUID.into()));
+    let error = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "plan-blocked");
+    assert!(executor.runs().unwrap().is_empty(), "refused before any state change");
+    assert!(state_commands(&fake).is_empty(), "refused before any state change");
+    assert!(!fake.0.registry.borrow().iter().any(|(_, name)| name == LAB), "target was not created");
+    assert_eq!(fake.0.registry.borrow()[0].0, fake.0.default.borrow().clone());
+}
+
+#[test]
+fn native_windows_apply_refuses_a_target_that_arrived_during_probing() {
+    let (_temp, fake) = windows_fake("win-late-target");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan_id = windows_preview(&fake, LAB).plan_id();
+    *fake.0.online_registered.borrow_mut() = vec![(TARGET_LATE_GUID.into(), LAB.into())];
+    let error = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan_id, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "plan-blocked");
+    assert!(error.detail.contains("distro-exists"), "{error}");
+    assert!(executor.runs().unwrap().is_empty(), "refused before any state change");
+    assert!(state_commands(&fake).is_empty(), "refused before any state change");
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+}
+
+#[test]
+fn native_windows_duplicate_name_after_ownership_blocks_the_prompt_and_guest() {
+    let (_temp, fake) = windows_fake("win-dup-apply");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let adding = fake.clone();
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "distro") {
+                adding.add_registered(DUP_GUID, "WWM-LAB");
+            }
+        })
+        .unwrap();
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec!["registry-unreadable"]));
+    let commands = fake.wsl_commands();
+    assert!(
+        !commands.iter().any(|line| line.contains("console") || line.contains("--user root") || line.contains("--terminate")),
+        "{commands:?}"
+    );
+    let run = outcome.run.unwrap();
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "registry-unreadable");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--unregister")));
+    let journal = records(&state, &run);
+    assert!(journal.iter().all(|r| r[0] != "answer" && r[0] != "removed"));
+}
+
+#[test]
+fn native_windows_resume_and_removal_refuse_a_duplicate_name_after_ownership() {
+    let (_temp, fake) = windows_fake("win-dup-name");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let cancel = Cancel::default();
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "distro") {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert_eq!(first.state, RunState::Cancelled);
+    let run = first.run.unwrap();
+    fake.add_registered(DUP_GUID, "WWM-LAB");
+    let before = fake.wsl_commands().len();
+    let resumed = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec!["registry-unreadable"]));
+    let after = &fake.wsl_commands()[before..];
+    assert!(!after.iter().any(|line| line.contains("console") || line.contains("--user root") || line.contains("--terminate")), "{after:?}");
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "registry-unreadable");
+    fake.unregister("WWM-LAB");
+    let removal = executor.removal(&fake, &run).unwrap();
+    fake.add_registered(DUP_GUID, "WWM-LAB");
+    assert_eq!(executor.remove(&fake, &removal, &mut |_| {}).unwrap_err().code, "registry-unreadable");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--unregister")));
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == "WWM-LAB"));
+}
+
+#[test]
+fn native_windows_duplicate_guid_spellings_fail_closed_after_ownership() {
+    let (_temp, fake) = windows_fake("win-dup-guid");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let cancel = Cancel::default();
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "distro") {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    let run = first.run.unwrap();
+    let owned = records(&state, &run).iter().find(|r| r[0] == "owned").unwrap()[1].clone();
+    fake.add_registered(&format!("{{{}}}", owned.to_uppercase()), "alias");
+    let resumed = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec!["registry-unreadable"]));
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "registry-unreadable");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("console") || line.contains("--unregister")));
+}
+
+#[test]
+fn native_windows_apply_does_not_adopt_a_prior_registered_guid_after_substitution() {
+    let (_temp, fake) = windows_fake("win-substitute");
+    let state = _temp.0.join("state");
+    fake.add_registered(PRIOR_BRACED, "prior");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    *fake.0.substitute_after_install.borrow_mut() = Some((PRIOR_BRACED.into(), PRIOR_LOWER.into()));
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Uncertain, vec!["distro-unowned"]));
+    let run = outcome.run.unwrap();
+    let journal = records(&state, &run);
+    assert!(journal.iter().all(|r| r[0] != "owned"), "the prior GUID is not adopted");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("console") || line.contains("--user root") || line.contains("--terminate")));
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "not-owned");
+    assert!(fake.0.registry.borrow().iter().any(|(guid, name)| guid == PRIOR_LOWER && name == LAB));
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == DEVTOP));
 }
 
 // ---------------------------------------------------------------- RealHost with fake scripts

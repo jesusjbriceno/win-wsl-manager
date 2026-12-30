@@ -416,6 +416,39 @@ fn parse_registry(text: &str) -> std::result::Result<Vec<Registered>, String> {
     Ok(out)
 }
 
+/// Normalized GUID identity: case and surrounding braces do not change who a distro is.
+fn guid_key(text: &str) -> String {
+    text.trim_start_matches('{').trim_end_matches('}').to_ascii_lowercase()
+}
+
+fn same_guid(a: &str, b: &str) -> bool {
+    guid_key(a) == guid_key(b)
+}
+
+/// Duplicate or ambiguous names are grouped the same way the Windows planner groups them.
+fn same_or_ambiguous_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || (!a.is_empty() && a.to_lowercase() == b.to_lowercase())
+        || (!a.is_empty() && a.to_uppercase() == b.to_uppercase())
+}
+
+/// Registry evidence is only usable when every identifier and name is unique and non-empty.
+fn validate_registered(registered: &[Registered]) -> std::result::Result<(), String> {
+    let mut guids = BTreeSet::new();
+    let mut names: Vec<&str> = Vec::new();
+    for entry in registered {
+        let key = guid_key(&entry.guid);
+        if key.is_empty() || !guids.insert(key) {
+            return Err("the registry contains duplicate or empty distro identifiers".to_string());
+        }
+        if entry.name.is_empty() || names.iter().any(|name| same_or_ambiguous_name(name, &entry.name)) {
+            return Err("the registry contains duplicate or empty distro names".to_string());
+        }
+        names.push(&entry.name);
+    }
+    Ok(())
+}
+
 /// The registry stores GUIDs with or without braces; both spellings are accepted.
 fn valid_guid(text: &str) -> bool {
     let text = text.trim_start_matches('{').trim_end_matches('}');
@@ -464,12 +497,21 @@ fn windows_plan(
     profile: &str,
     name: &str,
 ) -> std::result::Result<(Preparation, Probe<Vec<Registered>>), PlanError> {
+    let mut inventory = detect_with(host);
+    let facts = provision::probe_host(host);
+    // The authoritative registry is read after probing, so a distro that arrived during the
+    // probes is part of the evidence used for planning and the pre-existing GUIDs.
     let registered = match host.registered() {
         Ok(list) => Probe::Present(list),
         Err(error) => Probe::Unknown(error),
     };
-    let inventory = detect_host(host);
-    let facts = provision::probe_host(host);
+    // Normalize only the reliably empty WSL list with a fresh empty registry; never use the
+    // registry to turn an absent WSL into an "old WSL" diagnostic.
+    if let (Probe::Present(info), Probe::Present(list)) = (&mut inventory.wsl, &registered) {
+        if matches!(info.distros, Probe::Unknown(_)) && list.is_empty() {
+            info.distros = Probe::Present(Vec::new());
+        }
+    }
     let preparation = provision::prepare_windows(catalog, profile, &inventory, &facts, &registered, name)?;
     Ok((preparation, registered))
 }
@@ -929,10 +971,8 @@ impl Executor {
             if let Some(code) = output.exit_code {
                 journal.append(&["remove-exit", &code.to_string()])?;
             }
-            let registered = host
-                .registered()
-                .map_err(|error| StoreError::new("registry-unreadable", error))?;
-            if registered.iter().any(|entry| entry.guid == removal.guid) {
+            let registered = self.checked_registered(host)?;
+            if registered.iter().any(|entry| same_guid(&entry.guid, &removal.guid)) {
                 journal.append(&["end", RunState::RemovalIncomplete.label(), &now_ms().to_string()])?;
                 observe(&Event::Failed(REMOVAL_STEP.to_string(), "removal-incomplete".to_string()));
                 return Ok(Outcome {
@@ -1273,7 +1313,7 @@ impl Executor {
             Err(stop) => return Ok(Err(stop)),
         };
         match listed.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro)) {
-            Some(entry) if Some(&entry.guid) == data.owned.as_ref() => {
+            Some(entry) if data.owned.as_deref().is_some_and(|owned| same_guid(owned, &entry.guid)) => {
                 // Owned and present: never run the command again, only finish the checks.
                 return match self.run_checks(host, index, data)? {
                     None => self.mark_checked(index, data, journal, observe),
@@ -1283,7 +1323,7 @@ impl Executor {
             // The name appeared, but this run does not own it: nothing is adopted (D5).
             Some(_) => return Ok(Err(Stop::new("distro-unowned", RunState::Uncertain))),
             // The owned distro still exists under another name: installing would make a second one.
-            None if listed.iter().any(|entry| Some(&entry.guid) == data.owned.as_ref()) => {
+            None if data.owned.as_deref().is_some_and(|owned| listed.iter().any(|entry| same_guid(owned, &entry.guid))) => {
                 return Ok(Err(Stop::new("distro-changed", RunState::Partial)));
             }
             // Only run, or run again, while the name is absent (D6). A distro owned earlier is gone.
@@ -1308,7 +1348,7 @@ impl Executor {
         let claimed = listed.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro));
         match claimed {
             Some(entry)
-                if exited_clean && !data.pre_guids.contains(&entry.guid) =>
+                if exited_clean && !data.pre_guids.iter().any(|known| same_guid(known, &entry.guid)) =>
             {
                 // Ownership is durable before any check runs (D5).
                 journal.append(&["owned", &entry.guid, &now_ms().to_string()])?;
@@ -1330,10 +1370,22 @@ impl Executor {
         &self,
         host: &dyn Host,
     ) -> std::result::Result<Vec<Registered>, Stop> {
-        host.registered().map_err(|_| Stop {
+        let listed = host.registered().map_err(|_| Stop {
             code: REGISTRY_UNREADABLE.to_string(),
             state: RunState::Partial,
-        })
+        })?;
+        if validate_registered(&listed).is_err() {
+            return Err(Stop { code: REGISTRY_UNREADABLE.to_string(), state: RunState::Partial });
+        }
+        Ok(listed)
+    }
+
+    fn checked_registered(&self, host: &dyn Host) -> Result<Vec<Registered>> {
+        let listed = host
+            .registered()
+            .map_err(|error| StoreError::new("registry-unreadable", error))?;
+        validate_registered(&listed).map_err(|detail| StoreError::new("registry-unreadable", detail))?;
+        Ok(listed)
     }
 
     /// Every later command or check that names the distro needs the ownership to still hold (D5).
@@ -1343,7 +1395,7 @@ impl Executor {
         };
         let registered = self.registered_or_stop(host)?;
         match registered.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro)) {
-            Some(entry) if entry.guid == *owned => Ok(()),
+            Some(entry) if same_guid(&entry.guid, owned) => Ok(()),
             _ => Err(Stop::new("distro-changed", RunState::Partial)),
         }
     }
@@ -1351,21 +1403,19 @@ impl Executor {
     /// The removal rules shared by `removal` and `remove` (D11). Returns whether the distro is
     /// still there to be removed.
     fn still_registered(&self, host: &dyn Host, data: &RunData, guid: &str) -> Result<bool> {
-        if data.pre_guids.iter().any(|known| known == guid) {
+        if data.pre_guids.iter().any(|known| same_guid(known, guid)) {
             return Err(StoreError::new("pre-existing", "the distro existed before this run"));
         }
         if host.env_var("WSL_DISTRO_NAME").is_some_and(|name| name.trim().eq_ignore_ascii_case(&data.distro)) {
             return Err(StoreError::new("running-distro", "the engine runs inside that distro"));
         }
-        let registered = host
-            .registered()
-            .map_err(|error| StoreError::new("registry-unreadable", error))?;
+        let registered = self.checked_registered(host)?;
         let named = registered.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro));
+        let owned_left = registered.iter().any(|entry| same_guid(&entry.guid, guid));
         match named {
-            Some(entry) if entry.guid == guid => Ok(true),
+            Some(entry) if same_guid(&entry.guid, guid) => Ok(true),
             // Gone: expected once a removal started, whoever uses the name now.
-            _ if registered.iter().all(|entry| entry.guid != guid)
-                && (named.is_none() || data.state == RunState::RemovalIncomplete) => Ok(false),
+            _ if !owned_left && (named.is_none() || data.state == RunState::RemovalIncomplete) => Ok(false),
             _ => Err(StoreError::new("distro-changed", "the name no longer belongs to the owned distro")),
         }
     }
