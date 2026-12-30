@@ -1036,7 +1036,7 @@ fn a_consented_plan_runs_in_order_and_finishes_done() {
     // And no restart step was skipped.
     assert!(journal.iter().all(|r| r[0] != "skipped"));
     // Ownership was re-verified before every later command that names the distro (D5).
-    assert_eq!(fake.registry_reads(), 14, "apply + distro pre/post + three verifications");
+    assert_eq!(fake.registry_reads(), 15, "apply + distro pre/refresh/post + three verifications");
 }
 
 #[test]
@@ -1926,6 +1926,61 @@ fn native_windows_apply_does_not_adopt_a_prior_registered_guid_after_substitutio
     assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "not-owned");
     assert!(fake.0.registry.borrow().iter().any(|(guid, name)| guid == PRIOR_LOWER && name == LAB));
     assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == DEVTOP));
+}
+
+#[test]
+fn retry_sees_prior_guid() {
+    let (_temp, fake) = windows_fake("retry-prior");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    fake.fail_next("distro");
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(first.state, RunState::Partial);
+    let run = first.run.unwrap();
+    fake.add_registered(LATE_GUID, "prior");
+    *fake.0.substitute_after_install.borrow_mut() = Some((LATE_GUID.into(), LATE_GUID.into()));
+    let resumed = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::Uncertain, vec!["distro-unowned"]));
+    let journal = records(&state, &run);
+    let pre: Vec<&str> = journal.iter().filter(|r| r[0] == "pre").map(|r| r[1].as_str()).collect();
+    assert!(pre.iter().any(|guid| guid.eq_ignore_ascii_case(LATE_GUID)), "{pre:?}");
+    assert!(journal.iter().all(|r| r[0] != "owned"), "nothing is adopted");
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("console") || line.contains("--user root") || line.contains("--terminate")));
+    assert_eq!(executor.removal(&fake, &run).unwrap_err().code, "not-owned");
+}
+
+#[test]
+fn remove_rechecks_after_progress() {
+    let (_temp, fake) = windows_fake("remove-recheck-progress");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Done);
+    let run = outcome.run.unwrap();
+    let removal = executor.removal(&fake, &run).unwrap();
+    let owned_guid = removal.guid().to_string();
+    let replacing = fake.clone();
+    let mut events = Vec::new();
+    let error = executor
+        .remove(&fake, &removal, &mut |event| {
+            events.push(event.clone());
+            if matches!(event, Event::Started(step) if step == "remove") {
+                replacing.rename_to_new_guid(LAB);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "distro-changed");
+    assert!(events.contains(&Event::Started("remove".to_string())));
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--unregister")));
+    let registry = fake.0.registry.borrow();
+    assert_eq!(registry.len(), 2);
+    assert!(registry.iter().any(|(guid, name)| name == LAB && !guid.eq_ignore_ascii_case(&owned_guid)));
+    assert!(registry.iter().any(|(_, name)| name == DEVTOP));
 }
 
 // ---------------------------------------------------------------- RealHost with fake scripts

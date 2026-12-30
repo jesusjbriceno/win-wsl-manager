@@ -966,6 +966,30 @@ impl Executor {
             }
             journal.append(&["remove", &now_ms().to_string()])?;
             observe(&Event::Started(REMOVAL_STEP.to_string()));
+            // The progress callback may have changed the registry: revalidate identity
+            // immediately before the destructive command.
+            let registered = self.checked_registered(host)?;
+            let named = registered.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro));
+            let owned_left = registered.iter().any(|entry| same_guid(&entry.guid, &removal.guid));
+            match named {
+                Some(entry) if same_guid(&entry.guid, &removal.guid) => {}
+                None if !owned_left => {
+                    journal.append(&["removed", &now_ms().to_string()])?;
+                    journal.append(&["end", RunState::Removed.label(), &now_ms().to_string()])?;
+                    observe(&Event::Checked(REMOVAL_STEP.to_string()));
+                    return Ok(Outcome {
+                        state: RunState::Removed,
+                        run: Some(removal.run.clone()),
+                        problems: Vec::new(),
+                    });
+                }
+                _ => {
+                    return Err(StoreError::new(
+                        "distro-changed",
+                        "the name no longer belongs to the owned distro",
+                    ))
+                }
+            }
             let argv = [provision::WSL_PROGRAM.to_string(), "--unregister".to_string(), data.distro.clone()];
             let output = self.wsl_command(host, Mode::Stdin, &argv, &[])?;
             if let Some(code) = output.exit_code {
@@ -1334,6 +1358,21 @@ impl Executor {
             }
         }
         self.mark_started(index, data, journal, observe)?;
+        // Re-read after any progress callback and before every install attempt (first attempt,
+        // retry or resume): record all current GUIDs durably as prior exclusions before running.
+        let listed = match self.registered_or_stop(host) {
+            Ok(listed) => listed,
+            Err(stop) => return Ok(Err(stop)),
+        };
+        if listed.iter().any(|entry| entry.name.eq_ignore_ascii_case(&data.distro)) {
+            return Ok(Err(Stop::new("distro-unowned", RunState::Uncertain)));
+        }
+        for entry in &listed {
+            if !data.pre_guids.iter().any(|known| same_guid(known, &entry.guid)) {
+                journal.append(&["pre", &entry.guid])?;
+                data.pre_guids.push(entry.guid.clone());
+            }
+        }
         let Some((mode, argv)) = data.steps[index].commands.first().cloned() else {
             return Err(StoreError::new("internal", "the distro step has no command"));
         };
