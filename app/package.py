@@ -39,6 +39,50 @@ def check_no_personal_paths(exe):
                 sys.exit("the executable contains a folder of this computer")
 
 
+def check_guest_elf(guest):
+    """The embedded guest must be a static x86_64 Linux ELF with the wwm-guest markers."""
+    def fail(reason):
+        sys.exit(f"the embedded guest is not a static x86_64 Linux ELF: {reason}")
+    if len(guest) < 64:
+        fail("truncated ELF header")
+    if guest[:4] != b"\x7fELF":
+        fail("bad magic")
+    if guest[4] != 2 or guest[5] != 1:
+        fail("not ELF64 little-endian")
+    if int.from_bytes(guest[18:20], "little") != 62:
+        fail("not x86_64")
+    offset = int.from_bytes(guest[32:40], "little")
+    entry_size = int.from_bytes(guest[54:56], "little")
+    count = int.from_bytes(guest[56:58], "little")
+    if entry_size != 56 or offset + count * entry_size > len(guest):
+        fail("invalid program header table")
+    executable_load = False
+    for index in range(count):
+        start = offset + index * entry_size
+        kind = int.from_bytes(guest[start:start + 4], "little")
+        flags = int.from_bytes(guest[start + 4:start + 8], "little")
+        if kind == 3:
+            fail("asks for a dynamic interpreter")
+        if kind == 1 and flags & 1:
+            executable_load = True
+    if not executable_load:
+        fail("has no executable load segment")
+    if b"wwm-guest 0.1.0" not in guest or b"WSL_DISTRO_NAME" not in guest:
+        fail("does not contain the wwm-guest program markers")
+
+
+def check_embedded_guest(exe, guest):
+    """The guest must appear byte for byte in the executable, not as a name or a prefix."""
+    if not guest or guest not in exe.read_bytes():
+        sys.exit(f"the executable does not contain the embedded guest: {exe}")
+
+
+def check_no_sibling_guest(folder):
+    for name in ("wwm-guest", "wwm-guest.exe"):
+        if (Path(folder) / name).exists():
+            sys.exit(f"{folder} carries the guest as a separate file: {name}")
+
+
 def library_notices():
     """The crates inside Rust's own standard library, which `cargo tree` does not list."""
     root = subprocess.run(["rustc", "--print", "sysroot"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
@@ -86,14 +130,20 @@ def main():
         sys.exit(f"{out} is not empty")
     text, library = notices(), library_notices()
     messages = cargo("build", "--locked", "--release", "--target", TARGET, "--message-format", "json")
-    exe = loader = None
+    exe = loader = app_out = None
     for message in map(json.loads, messages.splitlines()):
         if message["reason"] == "compiler-artifact" and message.get("executable"):
             exe = Path(message["executable"])
-        if message["reason"] == "build-script-executed" and "webview2-com-sys" in message["package_id"]:
-            loader = Path(message["out_dir"]) / "x64/WebView2Loader.dll"
-    if not exe or not loader:
-        sys.exit("the build did not produce the executable and the WebView2 loader")
+        if message["reason"] == "build-script-executed":
+            if "webview2-com-sys" in message["package_id"]:
+                loader = Path(message["out_dir"]) / "x64/WebView2Loader.dll"
+            elif "#win-wsl-manager@" in message["package_id"]:
+                app_out = Path(message["out_dir"])
+    guest_file = app_out / "wwm-guest" if app_out else None
+    if not exe or not loader or not guest_file or not guest_file.is_file():
+        sys.exit("the build did not produce the executable, the WebView2 loader and the embedded guest")
+    guest = guest_file.read_bytes()
+    check_guest_elf(guest)
     check_no_personal_paths(exe)
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy(exe, out)
@@ -101,7 +151,10 @@ def main():
     shutil.copy(APP.parent / "LICENSE", out / "LICENSE.txt")
     (out / "THIRD-PARTY-NOTICES.txt").write_text(text, encoding="utf-8", newline="\r\n")
     shutil.copyfile(library, out / "RUST-LIBRARY-NOTICES.html")
+    check_embedded_guest(out / exe.name, guest)
+    check_no_sibling_guest(out)
     print(out, *sorted(os.listdir(out)), sep="\n  ")
 
 
-main()
+if __name__ == "__main__":
+    main()

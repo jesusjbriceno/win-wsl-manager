@@ -11,6 +11,8 @@ use crate::backup_ui::RunEnd;
 
 pub mod analysis_ui;
 pub mod backup_ui;
+#[cfg(windows)]
+pub mod embedded_guest;
 pub mod install_ui;
 
 /// The one busy place shared by the three changing parts — the backup, the analysis and the

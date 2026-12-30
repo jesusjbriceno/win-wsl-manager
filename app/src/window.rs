@@ -291,6 +291,9 @@ fn glue(window_handle: Arc<Mutex<Option<isize>>>, tray_shown: Arc<Mutex<bool>>) 
 }
 
 pub fn open() -> Result<(), String> {
+    // Keep the embedded Linux guest in the release executable despite link-time garbage collection
+    // and stripping; the native executor will read it from there in a later slice.
+    std::hint::black_box(win_wsl_manager::embedded_guest::GUEST);
     let text = |error: &dyn std::fmt::Display| error.to_string();
     let events = EventLoop::new();
     let window = WindowBuilder::new()
