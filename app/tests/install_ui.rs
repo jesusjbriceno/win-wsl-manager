@@ -995,13 +995,22 @@ fn a_refused_close_while_running_does_not_mark_the_install_as_closing() {
     assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
     wait_started(&console_gate, "the install console");
     // Refused while running: only the page warning, never the accepted-closing flag.
-    assert!(!f.install.request_close());
+    assert!(!may_close(&f.backup, &f.install));
     assert!(get(&f.install).1.contains("\"closeRequested\":true"));
     console_gate.1.store(true, Ordering::SeqCst);
     poll(&f.install, "running", &["finished"], 10);
     // Closing was never accepted, so a new preview still starts at once.
     assert_eq!(ask_preview(&f.install), "{\"ok\":true}");
     poll(&f.install, "planning", &["ready"], 5);
+    let install_token = field(&get(&f.install).1, "token").unwrap();
+    assert_eq!(post(&f.install, "/api/install/cancel", "{}", Some(&install_token), None).1, "{\"ok\":true}");
+    // The backup agreed to the refused close, and it still works.
+    let backup = |method: &str, path: &str, token: Option<&str>, body: &str| {
+        let answer = f.backup.reply(Request { method, path, origin: None, token, body: body.as_bytes() });
+        String::from_utf8(answer.body).unwrap()
+    };
+    let token = field(&backup("GET", "/api/backup/state", None, ""), "token").unwrap();
+    assert_eq!(backup("POST", "/api/backup/preview", Some(&token), "{\"drive\":\"C\"}"), "{\"ok\":true}");
 }
 
 #[test]

@@ -87,8 +87,9 @@ pub fn balloon_text(notice: Notice, end: RunEnd, lang: &str) -> (&'static str, &
 }
 
 /// Asks both parts that can block closing whether the window may close: the backup first,
-/// then the install. Both decisions are short-circuited, so a refusal by one never calls the
-/// other and never leaves the other marked as closing; the window stays open and working.
+/// then the install. A refusal by the backup never asks the install, the only part that
+/// remembers an accepted close; the backup keeps nothing when it accepts, so a refusal by the
+/// install leaves it working. The order matters.
 pub fn may_close(backup: &backup_ui::App, install: &install_ui::App) -> bool {
     backup.request_close() && install.request_close()
 }
