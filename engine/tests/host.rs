@@ -72,6 +72,8 @@ struct Inner {
     online_registered: RefCell<Vec<(String, String)>>,
     /// After a clean install, substitute this prior GUID spelling for the target name.
     substitute_after_install: RefCell<Option<(String, String)>>,
+    /// The next elevated platform invocation fails with this error (UAC decline, launch or wait).
+    elevation_error: RefCell<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -119,6 +121,7 @@ impl Fake {
             env_distro: RefCell::new(DEVTOP.to_string()),
             online_registered: RefCell::default(),
             substitute_after_install: RefCell::default(),
+            elevation_error: RefCell::default(),
         };
         (Temp(base), Fake(Rc::new(inner)))
     }
@@ -419,6 +422,20 @@ impl Host for Fake {
         Ok(self.wsl(args, None, "console"))
     }
 
+    fn run_elevated_platform_install(&self) -> Result<CommandOutput, String> {
+        if let Some(error) = self.0.elevation_error.borrow_mut().take() {
+            return Err(error);
+        }
+        if self.0.cannot_start.get() {
+            return Err("spawn wsl.exe: not found".to_string());
+        }
+        Ok(self.wsl(
+            &["--install".to_string(), "--no-distribution".to_string()],
+            None,
+            "elevated",
+        ))
+    }
+
     fn run_read_only(&self, args: &[String], _: Duration) -> Result<CommandOutput, String> {
         Ok(self.wsl(args, None, "readonly"))
     }
@@ -451,8 +468,56 @@ fn windows_preview(host: &Fake, name: &str) -> Preparation {
 fn state_commands(fake: &Fake) -> Vec<String> {
     fake.wsl_commands()
         .into_iter()
-        .filter(|line| line.starts_with("attached") || line.starts_with("stdin") || line.starts_with("console"))
+        .filter(|line| {
+            line.starts_with("attached")
+                || line.starts_with("stdin")
+                || line.starts_with("console")
+                || line.starts_with("elevated")
+        })
         .collect()
+}
+
+fn windows_platform_fake(name: &str) -> (Temp, Fake) {
+    let (temp, fake) = windows_fake(name);
+    fake.0.wsl_installed.set(false);
+    fake.0.registry.borrow_mut().clear();
+    fake.0.version_ok.set(false);
+    (temp, fake)
+}
+
+/// Writes a one-step journal in the public `host-1` grammar with a matching fingerprint.
+fn craft_single_step_journal(
+    state: &Path,
+    step_id: &str,
+    commands: &[(&str, Vec<String>)],
+) -> String {
+    let _ = Store::open(state).unwrap();
+    let id = "run-0000000000000-0-0";
+    let dir = state.join("runs").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let mut journal = Journal::create(&dir.join("journal")).unwrap();
+    let mut text = format!("{}:{step_id}\n", step_id.len());
+    for (mode, argv) in commands {
+        text.push_str(&format!("{mode} {}\n", argv.join("\u{1f}")));
+    }
+    let hash = sha256_hex(text.as_bytes());
+    journal
+        .append(&["begin", "host-1", "plan-id", "wsl-base", LAB, &hash, "0"])
+        .unwrap();
+    journal.append(&["step", "0", step_id]).unwrap();
+    for (seq, (mode, argv)) in commands.iter().enumerate() {
+        let mut fields = vec![
+            "plan".to_string(),
+            "0".to_string(),
+            seq.to_string(),
+            mode.to_string(),
+            argv.len().to_string(),
+        ];
+        fields.extend(argv.iter().cloned());
+        journal.append(&fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+    }
+    journal.append(&["prepared", "0"]).unwrap();
+    id.to_string()
 }
 
 fn apply(host: &Fake, executor: &Executor, name: &str) -> win_wsl_manager_engine::host::Outcome {
@@ -473,6 +538,10 @@ fn apply_with(
 
 fn resume(host: &Fake, executor: &Executor, run: &str) -> win_wsl_manager_engine::host::Outcome {
     outcome(executor.resume(host, run, GUEST, &Cancel::default(), &mut |_| {}))
+}
+
+fn resume_native(host: &Fake, executor: &Executor, run: &str) -> win_wsl_manager_engine::host::Outcome {
+    outcome(executor.resume_windows(host, run, GUEST, &Cancel::default(), &mut |_| {}))
 }
 
 fn apply_remove(
@@ -1780,15 +1849,227 @@ fn native_windows_platform_only_install_waits_for_a_manual_restart_and_replan() 
     let commands = fake.wsl_commands();
     assert!(commands.iter().any(|line| line.contains("--install --no-distribution")));
     assert!(!commands.iter().any(|line| line.contains("--install Ubuntu-26.04")));
-    let resumed = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    let resumed = resume_native(&fake, &executor, &run);
     assert_eq!(resumed.state, RunState::PendingRestart);
     assert_eq!(fake.wsl_commands().iter().filter(|line| line.contains("--install --no-distribution")).count(), 1);
     fake.0.version_ok.set(true);
-    assert_eq!(executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap().state, RunState::Done);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
     assert!(fake.0.registry.borrow().is_empty());
     assert!(!fake.wsl_commands().iter().any(|line| line.contains("--install Ubuntu-26.04")));
     let next = windows_preview(&fake, LAB);
     assert!(next.steps.iter().any(|step| step.id == "distro"));
+}
+
+#[test]
+fn native_windows_platform_install_is_elevated_and_persisted_across_resume() {
+    let (_temp, fake) = windows_platform_fake("win-elevated");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    assert_eq!(plan.steps.iter().map(|step| step.id).collect::<Vec<_>>(), ["wsl2"]);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    let run = outcome.run.unwrap();
+    let commands = fake.wsl_commands();
+    assert_eq!(
+        commands.iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(),
+        1,
+        "{commands:?}"
+    );
+    assert!(!commands.iter().any(|line| line.starts_with("attached --install")), "{commands:?}");
+    let journal = records(&state, &run);
+    assert!(
+        journal.iter().any(|r| r[0] == "plan" && r[1] == "0" && r[3] == "elevated"),
+        "the elevated mode is journalled: {journal:?}"
+    );
+    // A manual restart rechecks without repeating the elevated command.
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(), 1);
+    fake.0.version_ok.set(true);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(), 1);
+}
+
+#[test]
+fn generic_resume_and_cli_refuse_elevated_journal_before_changing_state() {
+    let (_temp, fake) = windows_platform_fake("elevated-generic-refusal");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    let run = outcome.run.unwrap();
+    let journal_before = fs::read(journal_path(&state, &run)).unwrap();
+    let commands_before = fake.wsl_commands().len();
+
+    let error = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "native-resume-required", "{error}");
+    assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), journal_before);
+    assert_eq!(fake.wsl_commands().len(), commands_before, "generic resume ran nothing");
+
+    let (code, out, err) = cli(&fake, &state, &["--resume", &run]);
+    assert_eq!(code, 1, "{out} {err}");
+    assert_eq!(out, "");
+    assert!(err.contains("native-resume-required"), "{err}");
+    assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), journal_before);
+    assert_eq!(fake.wsl_commands().len(), commands_before, "CLI resume ran nothing");
+
+    // Only the explicit native opt-in continues the run, rechecking without repeating.
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(), 1);
+    assert_eq!(records(&state, &run).iter().filter(|r| r[0] == "resume").count(), 1);
+    fake.0.version_ok.set(true);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(), 1);
+}
+
+#[test]
+fn native_windows_elevation_failures_are_not_success_and_only_retry_on_explicit_resume() {
+    for (case, message) in [
+        ("declined", "elevation was declined"),
+        ("launch", "could not start the elevated WSL install (error 2)"),
+        ("missing", "the elevated process handle is missing"),
+        ("wait", "waiting for the elevated process failed (4294967295)"),
+    ] {
+        let (_temp, fake) = windows_platform_fake(&format!("win-elevation-{case}"));
+        *fake.0.elevation_error.borrow_mut() = Some(message.to_string());
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let error = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.code, "command-failed", "{case}");
+        assert!(error.detail.contains(message), "{case}: {error}");
+        assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{case}");
+        assert_eq!(fake.0.registry.borrow().len(), 0, "{case}: nothing was installed");
+        let runs = executor.runs().unwrap();
+        assert_eq!(runs.len(), 1, "{case}");
+        assert_eq!(runs[0].state, RunState::Interrupted, "{case}");
+        // No automatic retry happened. An explicit native resume uses the recorded elevated mode.
+        let run = runs[0].id.clone();
+        let resumed = resume_native(&fake, &executor, &run);
+        assert_eq!(resumed.state, RunState::PendingRestart, "{case}");
+        let commands = fake.wsl_commands();
+        assert_eq!(
+            commands.iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(),
+            1,
+            "{case}: {commands:?}"
+        );
+        assert!(!commands.iter().any(|line| line.starts_with("attached --install")), "{case}: {commands:?}");
+    }
+}
+
+#[test]
+fn native_windows_elevates_only_the_platform_install_never_other_steps_or_removal() {
+    let (_temp, fake) = windows_fake("win-no-other-elevation");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Done);
+    let run = outcome.run.unwrap();
+    let journal = records(&state, &run);
+    assert!(journal.iter().all(|r| r[0] != "plan" || r[3] != "elevated"), "{journal:?}");
+    assert!(journal.iter().any(|r| r[0] == "plan" && r[3] == "attached"));
+    assert!(journal.iter().any(|r| r[0] == "plan" && r[3] == "console"));
+    assert!(journal.iter().any(|r| r[0] == "plan" && r[3] == "stdin"));
+    assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{:?}", fake.wsl_commands());
+    let removal = executor.removal(&fake, &run).unwrap();
+    assert_eq!(apply_remove(&executor, &fake, &removal).state, RunState::Removed);
+    assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{:?}", fake.wsl_commands());
+}
+
+#[test]
+fn old_attached_platform_journal_still_resumes_without_elevation() {
+    let (_temp, fake) = windows_platform_fake("old-attached-journal");
+    let state = _temp.0.join("state");
+    let commands = [(
+        "attached",
+        vec![
+            r"C:\Windows\System32\wsl.exe".to_string(),
+            "--install".to_string(),
+            "--no-distribution".to_string(),
+        ],
+    )];
+    let run = craft_single_step_journal(&state, "wsl2", &commands);
+    let executor = Executor::open(&state).unwrap();
+    let outcome = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap();
+    assert_eq!(outcome.state, RunState::Done);
+    assert!(fake.wsl_commands().iter().any(|line| line.as_str() == "attached --install --no-distribution"), "{:?}", fake.wsl_commands());
+    assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{:?}", fake.wsl_commands());
+}
+
+#[test]
+fn malformed_elevated_journals_are_refused_before_dispatch() {
+    let wsl = r"C:\Windows\System32\wsl.exe".to_string();
+    let cases: Vec<(&str, &str, Vec<(&str, Vec<String>)>)> = vec![
+        (
+            "other-step",
+            "distro",
+            vec![("elevated", vec![wsl.clone(), "--install".into(), "--no-distribution".into()])],
+        ),
+        (
+            "wrong-program",
+            "wsl2",
+            vec![("elevated", vec![r"C:\Temp\wsl.exe".into(), "--install".into(), "--no-distribution".into()])],
+        ),
+        (
+            "extra-arg",
+            "wsl2",
+            vec![("elevated", vec![wsl.clone(), "--install".into(), "--no-distribution".into(), "--extra".into()])],
+        ),
+        (
+            "missing-arg",
+            "wsl2",
+            vec![("elevated", vec![wsl.clone(), "--install".into()])],
+        ),
+        (
+            "two-commands",
+            "wsl2",
+            vec![
+                ("elevated", vec![wsl.clone(), "--install".into(), "--no-distribution".into()]),
+                ("attached", vec![wsl.clone(), "--version".into()]),
+            ],
+        ),
+    ];
+    for (case, step_id, commands) in cases {
+        let (_temp, fake) = windows_platform_fake(&format!("bad-elevated-{case}"));
+        let state = _temp.0.join("state");
+        let run = craft_single_step_journal(&state, step_id, &commands);
+        let executor = Executor::open(&state).unwrap();
+        let before = fake.wsl_commands().len();
+        let error = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap_err();
+        assert_eq!(error.code, "journal-corrupt", "{case}: {error}");
+        assert_eq!(fake.wsl_commands().len(), before, "{case}: nothing may run");
+        assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{case}");
+    }
+}
+
+#[test]
+fn cli_platform_install_keeps_the_old_attached_mode() {
+    let (_temp, fake) = windows_platform_fake("cli-attached");
+    let state = _temp.0.join("state");
+    let plan = consented_plan_id(&fake, LAB);
+    let (code, out, err) = cli(
+        &fake,
+        &state,
+        &["--profile", "wsl-base", "--new-distro", LAB, "--plan", &plan],
+    );
+    assert_eq!(err, "", "{out}");
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(out.lines().next(), Some("started wsl2"), "{out}");
+    assert!(out.starts_with("started wsl2\nfailed wsl2 pending-restart\n"), "{out}");
+    assert!(fake.wsl_commands().iter().any(|line| line.as_str() == "attached --install --no-distribution"), "{:?}", fake.wsl_commands());
+    assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{:?}", fake.wsl_commands());
 }
 
 #[test]
@@ -2085,6 +2366,8 @@ fn hosts_without_the_backup_methods_report_them_unavailable() {
     assert!(fake.disk_size("aaaaaaaa-0001-0002-0003-000000000001").is_err());
     assert!(fake.free_space(Path::new("/tmp")).is_err());
     assert!(fake.export(DEVTOP, Path::new("/tmp/x.tar"), &Cancel::default()).is_err());
+    #[cfg(not(windows))]
+    assert!(RealHost::default().run_elevated_platform_install().is_err());
 }
 
 /// `disk_size` passes the GUID as a separate argument and the script measures the virtual disk

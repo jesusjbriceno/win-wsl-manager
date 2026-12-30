@@ -6,7 +6,13 @@
 //! steps of one consented `planId`, with ownership, resume, removal and settlement rules. The
 //! opt-in native Windows API ([`preview_windows`], [`Executor::apply_windows`]) plans fresh with
 //! [`provision::prepare_windows`] and the authoritative registry; the CLI keeps its earlier path.
-//! No command in this crate starts a real execution yet: the executor is a library.
+//! Only that opt-in native path can mark the exact `wsl2` platform install as elevated, and only
+//! Windows [`RealHost`] implements the dedicated no-argument UAC method. Generic [`Executor::resume`]
+//! refuses elevated journals before writing anything; [`Executor::resume_windows`] is the explicit
+//! native opt-in that may continue them. No command in this crate starts a real execution yet:
+//! the executor is a library.
+
+mod elevation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -98,6 +104,13 @@ pub trait Host: SystemProbe {
     fn run_console(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
         let _ = args;
         Err("this backend has no visible console".to_string())
+    }
+
+    /// Runs only the fixed platform install `wsl.exe --install --no-distribution` elevated
+    /// through UAC, with no arguments from the caller or journal. The default refuses, so no
+    /// backend (and none of the CLI or Linux paths) can elevate by accident.
+    fn run_elevated_platform_install(&self) -> std::result::Result<CommandOutput, String> {
+        Err("this backend has no elevation".to_string())
     }
 
     /// Size in bytes of the distro's virtual disk, an estimate of its export's size — never an
@@ -278,6 +291,11 @@ impl Host for RealHost {
     #[cfg(not(windows))]
     fn run_console(&self, _args: &[String]) -> std::result::Result<CommandOutput, String> {
         Err("the visible console needs Windows".to_string())
+    }
+
+    /// Only Windows can elevate, through the fixed `ShellExecuteExW` command in `elevation`.
+    fn run_elevated_platform_install(&self) -> std::result::Result<CommandOutput, String> {
+        elevation::run_elevated_platform_install()
     }
 
     /// The virtual disk behind the GUID, read from its `Lxss` key's `BasePath` (B3). The value
@@ -527,6 +545,9 @@ enum Mode {
     Stdin,
     /// Read-only and bounded.
     ReadOnly,
+    /// The exact native Windows platform install, elevated through UAC. Only `wsl2` step id
+    /// with the fixed program and arguments may carry it; old journals never do.
+    Elevated,
 }
 
 impl Mode {
@@ -536,11 +557,12 @@ impl Mode {
             Self::Console => "console",
             Self::Stdin => "stdin",
             Self::ReadOnly => "read-only",
+            Self::Elevated => "elevated",
         }
     }
 
     fn parse(label: &str) -> Option<Self> {
-        [Self::Attached, Self::Console, Self::Stdin, Self::ReadOnly]
+        [Self::Attached, Self::Console, Self::Stdin, Self::ReadOnly, Self::Elevated]
             .into_iter()
             .find(|mode| mode.label() == label)
     }
@@ -837,7 +859,8 @@ impl Executor {
     /// Opt-in native Windows apply: replans fresh with [`preview_windows`], refuses a blocked
     /// plan or a different `planId`, records everything durably, and then runs through the same
     /// journal and executor. The `linux-user` prompt uses the visible console (never collected
-    /// credentials). The CLI still calls [`Executor::apply`].
+    /// credentials). The CLI still calls [`Executor::apply`]. A run whose exact platform install
+    /// is elevated may only be continued through [`Executor::resume_windows`].
     pub fn apply_windows(
         &self,
         host: &dyn Host,
@@ -879,7 +902,9 @@ impl Executor {
     }
 
     /// Continues an interrupted, partial, cancelled, pending-restart or uncertain run from its
-    /// journal (D6). The recorded steps must still hash to the recorded value.
+    /// journal (D6). The recorded steps must still hash to the recorded value. A journal with
+    /// the exact elevated platform install is refused before any write: only the explicit
+    /// native opt-in [`Executor::resume_windows`] may continue it.
     pub fn resume(
         &self,
         host: &dyn Host,
@@ -888,9 +913,41 @@ impl Executor {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
+        self.resume_with(host, run, guest, cancel, observe, false)
+    }
+
+    /// Opt-in native Windows resume: same as [`Executor::resume`], and also permits a journal
+    /// whose exact platform install step is elevated (created by [`Executor::apply_windows`]).
+    /// Generic resume and the CLI never use this entry point.
+    pub fn resume_windows(
+        &self,
+        host: &dyn Host,
+        run: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+    ) -> Result<Outcome> {
+        self.resume_with(host, run, guest, cancel, observe, true)
+    }
+
+    fn resume_with(
+        &self,
+        host: &dyn Host,
+        run: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+        allow_elevated: bool,
+    ) -> Result<Outcome> {
         let _lock = self.store.lock()?;
         check_guest(guest)?;
         let data = self.load(run)?.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
+        if !allow_elevated && has_elevated_steps(&data.steps) {
+            return Err(StoreError::new(
+                "native-resume-required",
+                "elevated runs must be resumed through the native Windows API",
+            ));
+        }
         match data.state {
             RunState::Interrupted
             | RunState::Partial
@@ -1211,7 +1268,18 @@ impl Executor {
         }
         self.mark_started(index, data, journal, observe)?;
         if let Some((mode, argv)) = data.steps[index].commands.first().cloned() {
-            let output = self.run_command(host, mode, &argv, &[])?;
+            let output = if mode == Mode::Elevated {
+                if !is_elevated_platform_step(&data.steps[index], &argv) {
+                    return Err(StoreError::new(
+                        "unsafe-program",
+                        "elevation is only allowed for the exact platform install",
+                    ));
+                }
+                host.run_elevated_platform_install()
+                    .map_err(|error| StoreError::new("command-failed", error))?
+            } else {
+                self.run_command(host, mode, &argv, &[])?
+            };
             self.record_exit(journal, index, 0, output.exit_code)?;
             data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
         }
@@ -1541,6 +1609,10 @@ impl Executor {
             Mode::Console => run(host.run_console(args)),
             Mode::Stdin => run(host.run_stdin(args, stdin, STDIN_TIMEOUT)),
             Mode::ReadOnly => run(host.run_read_only(args, CHECK_TIMEOUT)),
+            Mode::Elevated => Err(StoreError::new(
+                "unsafe-mode",
+                "elevation is only allowed for the platform install step",
+            )),
         }
     }
 
@@ -1646,6 +1718,9 @@ impl Executor {
                 _ => return Err(corrupt()),
             }
         }
+        if !valid_elevated_steps(&data.steps) {
+            return Err(corrupt());
+        }
         Ok(prepared.then_some(data))
     }
 }
@@ -1695,13 +1770,47 @@ fn exec_steps_windows(steps: &[Step]) -> Vec<ExecStep> {
     build_exec_steps(steps, true)
 }
 
-fn build_exec_steps(steps: &[Step], windows_console: bool) -> Vec<ExecStep> {
+/// True only for the exact platform install step, program and arguments.
+fn is_elevated_platform_step(step: &ExecStep, argv: &[String]) -> bool {
+    step.id == "wsl2"
+        && step.commands.len() == 1
+        && elevation::is_platform_install_argv(argv)
+}
+
+/// True when the journal records the exact elevated platform install.
+fn has_elevated_steps(steps: &[ExecStep]) -> bool {
+    steps.iter().any(|step| step.commands.iter().any(|(mode, _)| *mode == Mode::Elevated))
+}
+
+/// Malformed journals fail closed: elevated mode belongs only to the exact platform install.
+fn valid_elevated_steps(steps: &[ExecStep]) -> bool {
+    steps.iter().all(|step| {
+        step.commands.iter().enumerate().all(|(seq, (mode, argv))| {
+            *mode != Mode::Elevated
+                || (seq == 0
+                    && step.id == "wsl2"
+                    && step.commands.len() == 1
+                    && elevation::is_platform_install_argv(argv))
+        })
+    })
+}
+
+fn build_exec_steps(steps: &[Step], windows: bool) -> Vec<ExecStep> {
     steps
         .iter()
         .map(|step| {
             let mut commands = Vec::new();
             if !step.command.is_empty() {
-                let mode = if windows_console && step.interactive {
+                let elevated = windows
+                    && step.id == "wsl2"
+                    && step.needs_admin
+                    && step.run.is_none()
+                    && !step.stdin
+                    && !step.interactive
+                    && elevation::is_platform_install_argv(&step.command);
+                let mode = if elevated {
+                    Mode::Elevated
+                } else if windows && step.interactive {
                     Mode::Console
                 } else if step.stdin {
                     Mode::Stdin
@@ -2032,6 +2141,12 @@ mod tests {
         assert_eq!(outcome.state, RunState::PendingRestart, "the second attempt exits with 0");
         let records = Journal::read(&path).unwrap();
         assert_eq!(records.iter().filter(|record| record[0] == "exit").count(), 2);
+    }
+
+    #[test]
+    fn the_default_elevation_method_refuses() {
+        let tiny = Tiny { restarted: Cell::new(false), registered: RefCell::default() };
+        assert!(tiny.run_elevated_platform_install().is_err());
     }
 
     #[test]
