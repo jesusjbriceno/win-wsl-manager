@@ -24,6 +24,17 @@ The plan has either steps or problems, never both. These block it: a name alread
 
 Left out, with the reason in the output: `.wslconfig` (shared by every distro; applying it stops them all) and the distro backup (a new one has nothing to back up). The profile's tools belong to G4 and are listed as `laterComponents`.
 
+## Native Windows preview (library)
+
+`prepare_windows(catalog, profile, inventory, facts, registered, name)` in `engine/src/provision.rs` plans the same steps on native Windows, where `running_distro` is absent. It is a preview API only: `wwm-plan`, `wwm-run` and the executor still call `prepare`, which keeps its Linux/WSL rules, and the executor refuses native Windows plans until the next slice.
+
+The registry list (`Probe<Vec<Registered>>`, GUID and name) is authoritative evidence. Duplicate GUIDs, duplicate names in any letter case, or unreadable/absent registry evidence block with `registry-unreadable`. A name already registered is refused (`distro-exists`, any letter case). The WSL list must be known (`Present`), have unique names in any letter case, at most one default that is registered, and agree with the registry; otherwise it blocks with `distro-list-unknown`. `detect_host` already normalizes a reliably empty registry with a failed `wsl --list` into a known empty list; `prepare_windows` never infers empty from an unknown or absent list.
+
+- A listed WSL2 distro proves WSL2; `wsl --version` alone never does. A non-empty list with no WSL2 distro stays blocked (`wsl2-unproven`).
+- A reliably empty known list (empty registry plus a known empty list) plans the first distro and adds a non-blocking `warnings` entry with code `wsl2-unproven`: virtualization is not proven from `--version` alone. Warnings appear in the JSON only when present and are covered by `planId`.
+- The default distro, when listed, stays in the `distro` check; two listed defaults block.
+- Without WSL installed, the plan still has only the `wsl2` platform step (`--install --no-distribution`, administrator, possible restart), with `replanAfter` true; an unreadable registry blocks (`registry-unreadable`) and registered distros without WSL are contradictory and block (`wsl-unknown`) without proposing that global install. Windows restarts and replanning are manual.
+
 ## Decision: two journals
 
 G2 restores files byte by byte. Installing WSL or creating a distro cannot be undone that way, so those steps do not go through it.
@@ -58,7 +69,7 @@ The executor is `engine/src/host.rs`, and its command `engine/src/run_cli.rs`. `
 
 ## Limits
 
-- Detection runs inside WSL, so it cannot see a Windows without WSL. That case is planned and tested with simulated data (including the `pending-restart` mechanics, driven by a crafted journal in the unit tests); a Windows build of the engine is needed for the real path.
+- Native Windows detection and the `prepare_windows` preview exist, but the commands and the executor do not use the preview yet: `wwm-plan` and `wwm-run` keep the Linux/WSL path. Native Windows execution (console for `linux-user`, elevation, embedded `wwm-guest`, progress) belongs to the next slice, as does the window.
 - The executor has only been tested against a simulated `wsl.exe`, never a real one, and has not been compiled for Windows.
 - If another program changes the distros between the ownership check and the next command (normally milliseconds), the executor cannot notice.
 - The contents of `wwm-guest` are not part of the `planId`: whatever command runs the plan must supply its own copy.
@@ -95,6 +106,17 @@ El plan tiene pasos o problemas, nunca ambos. Lo bloquean: un nombre ya en uso, 
 
 Quedan fuera, con el motivo en la salida: `.wslconfig` (lo comparten todas las distros y aplicarlo las detiene) y la copia de la distro (una nueva no tiene nada que copiar). Las herramientas del perfil corresponden a G4 y aparecen en `laterComponents`.
 
+## Vista previa nativa en Windows (biblioteca)
+
+`prepare_windows(catalog, profile, inventory, facts, registered, name)` en `engine/src/provision.rs` planifica los mismos pasos en Windows nativo, donde `running_distro` no existe. Es solo una API de vista previa: `wwm-plan`, `wwm-run` y el ejecutor siguen usando `prepare`, que conserva sus reglas de Linux/WSL, y el ejecutor rechaza los planes nativos de Windows hasta el siguiente corte.
+
+La lista del registro (`Probe<Vec<Registered>>`, GUID y nombre) es la evidencia autoritativa. GUID duplicados, nombres duplicados sin distinguir mayúsculas o evidencia de registro ilegible/ausente bloquean con `registry-unreadable`. Un nombre ya registrado se rechaza (`distro-exists`, sin distinguir mayúsculas). La lista de WSL debe ser conocida (`Present`), tener nombres únicos sin distinguir mayúsculas, como mucho una distro predeterminada que esté registrada y coincidir con el registro; si no, bloquea con `distro-list-unknown`. `detect_host` ya normaliza un registro fiablemente vacío con un `wsl --list` fallido a una lista vacía conocida; `prepare_windows` nunca deduce vacío de una lista desconocida o ausente.
+
+- Una distro WSL2 listada demuestra WSL2; `wsl --version` por sí solo nunca lo hace. Una lista no vacía sin ninguna distro WSL2 sigue bloqueada (`wsl2-unproven`).
+- Una lista conocida fiablemente vacía (registro vacío más lista vacía conocida) planifica la primera distro y añade un aviso no bloqueante en `warnings` con código `wsl2-unproven`: la virtualización no queda demostrada solo por `--version`. Los avisos aparecen en el JSON solo si existen y quedan cubiertos por `planId`.
+- La distro predeterminada, si está listada, se conserva en la comprobación de `distro`; dos distros predeterminadas listadas bloquean.
+- Sin WSL instalado, el plan sigue teniendo solo el paso de plataforma `wsl2` (`--install --no-distribution`, administrador, posible reinicio), con `replanAfter` verdadero; un registro ilegible bloquea (`registry-unreadable`) y distros registradas sin WSL son contradictorias y bloquean (`wsl-unknown`) sin proponer esa instalación global. El reinicio de Windows y volver a planificar son manuales.
+
 ## Decisión: dos registros
 
 G2 restaura archivos byte a byte. Instalar WSL o crear una distro no se puede deshacer así, por lo que esos pasos no pasan por él.
@@ -129,7 +151,7 @@ El ejecutor es `engine/src/host.rs`, y su comando `engine/src/run_cli.rs`. `wwm-
 
 ## Límites
 
-- La detección se ejecuta dentro de WSL, así que no puede ver un Windows sin WSL. Ese caso está planificado y probado con datos simulados (incluida la mecánica de `pending-restart`, probada con un registro construido a mano); hace falta una versión del motor para Windows para el camino real.
+- La detección nativa en Windows y la vista previa `prepare_windows` existen, pero los comandos y el ejecutor todavía no usan la vista previa: `wwm-plan` y `wwm-run` mantienen el camino Linux/WSL. La ejecución nativa en Windows (consola para `linux-user`, elevación, `wwm-guest` embebido, progreso) pertenece al siguiente corte, igual que la ventana.
 - El ejecutor solo se ha probado con un `wsl.exe` simulado, nunca con uno real, y no se ha compilado para Windows.
 - Si otro programa cambia las distros entre la comprobación de propiedad y el comando siguiente (normalmente milisegundos), el ejecutor no puede detectarlo.
 - El contenido de `wwm-guest` no forma parte del `planId`: el comando que ejecute el plan debe aportar su propia copia.

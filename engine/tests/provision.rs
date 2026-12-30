@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
+use win_wsl_manager_engine::host::Registered;
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::*;
 use win_wsl_manager_engine::*;
@@ -389,4 +390,230 @@ fn the_planned_file_step_is_applied_and_undone_by_the_durable_core() {
     assert_eq!(undone.state, RunState::RolledBack);
     assert_eq!(std::fs::read_to_string(&conf).unwrap(), original);
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+fn registered(names: &[&str]) -> Probe<Vec<Registered>> {
+    Probe::Present(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Registered {
+                guid: format!("00000000-0000-0000-0000-{:012}", i + 1),
+                name: (*name).into(),
+            })
+            .collect(),
+    )
+}
+
+fn windows_inventory(list: Probe<Vec<WslDistro>>) -> Inventory {
+    Inventory {
+        platform: PlatformInfo { os: "windows".into(), in_wsl: Probe::Present(false) },
+        windows_host: host("26100.1"),
+        wsl: Probe::Present(WslInfo { version: Probe::Present("3.0.5.0".into()), distros: list }),
+        running_distro: Probe::Absent,
+        tools: Probe::Unknown("tools are inside each distro".into()),
+    }
+}
+
+fn prepared_windows(inv: &Inventory, facts: &HostFacts, reg: &Probe<Vec<Registered>>, name: &str) -> Preparation {
+    prepare_windows(&Catalog::builtin(), "wsl-base", inv, facts, reg, name).unwrap()
+}
+
+#[test]
+fn windows_preview_plans_listed_wsl2_without_a_running_distro() {
+    let inv = windows_inventory(Probe::Present(vec![distro("Ubuntu-24.04", true)]));
+    let p = prepared_windows(&inv, &facts(), &registered(&["Ubuntu-24.04"]), "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    assert!(p.warnings.is_empty() && p.replan);
+    let ids: Vec<_> = p.steps.iter().map(|s| s.id).collect();
+    assert_eq!(ids, ["wsl2", "distro", "linux-user", "wsl-conf", "distro-restart"]);
+    let default = Expect::Listed { distro: "wwm-lab".into(), default: Some("Ubuntu-24.04".into()) };
+    assert_eq!(p.steps[1].verify[0].expect, default);
+    // A listed WSL2 distro proves WSL2 even when the WSL version text is unreadable.
+    let mut no_version = windows_inventory(Probe::Present(vec![distro("Ubuntu-24.04", false)]));
+    if let Probe::Present(info) = &mut no_version.wsl { info.version = Probe::Unknown("version unreadable".into()); }
+    let p = prepared_windows(&no_version, &facts(), &registered(&["Ubuntu-24.04"]), "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    assert_eq!(p.steps[1].verify[0].expect, Expect::Listed { distro: "wwm-lab".into(), default: None });
+}
+
+#[test]
+fn windows_preview_allows_a_reliably_empty_first_distro_with_an_unproven_warning() {
+    let inv = windows_inventory(Probe::Present(Vec::new()));
+    let p = prepared_windows(&inv, &facts(), &registered(&[]), "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    assert_eq!(p.steps.len(), 5);
+    assert_eq!(p.steps[1].verify[0].expect, Expect::Listed { distro: "wwm-lab".into(), default: None });
+    assert_eq!(p.warnings.len(), 1);
+    assert_eq!(p.warnings[0].code, "wsl2-unproven");
+    assert!(p.warnings[0].detail.contains("version"), "{}", p.warnings[0].detail);
+    let json = p.to_json();
+    assert!(json.contains("\"warnings\":[{\"code\":\"wsl2-unproven\""), "{json}");
+    assert!(json.contains(&format!("\"planId\":\"{}\"", p.plan_id())));
+}
+
+#[test]
+fn windows_preview_never_confuses_unknown_or_failed_evidence_with_empty() {
+    let cases = [
+        (Probe::Unknown("list timed out".into()), Probe::Unknown("registry failed".into()), "registry-unreadable"),
+        (Probe::Present(Vec::new()), Probe::Unknown("registry failed".into()), "registry-unreadable"),
+        (Probe::Present(Vec::new()), Probe::Absent, "registry-unreadable"),
+        (Probe::Unknown("list failed".into()), registered(&["Other"]), "distro-list-unknown"),
+        (Probe::Present(Vec::new()), registered(&["Other"]), "distro-list-unknown"),
+        (Probe::Present(vec![distro("Other", true)]), registered(&[]), "distro-list-unknown"),
+        (Probe::Present(vec![distro("Other", true)]), registered(&["Different"]), "distro-list-unknown"),
+    ];
+    for (list, reg, code) in cases {
+        let p = prepared_windows(&windows_inventory(list), &facts(), &reg, "wwm-lab");
+        assert_eq!(codes(&p), [code]);
+        assert!(p.steps.is_empty());
+    }
+}
+
+#[test]
+fn windows_preview_requires_a_listed_wsl2_distro_not_the_version_text_alone() {
+    let listed = |name: &str, is_default: bool, version| WslDistro {
+        name: name.into(), state: "Stopped".into(), is_default, version,
+    };
+    for version in [WslVersion::V1, WslVersion::Unknown(3)] {
+        let inv = windows_inventory(Probe::Present(vec![listed("Existing", true, version)]));
+        let p = prepared_windows(&inv, &facts(), &registered(&["Existing"]), "wwm-lab");
+        assert_eq!(codes(&p), ["wsl2-unproven"]);
+        assert!(p.steps.is_empty());
+    }
+    let inv = windows_inventory(Probe::Present(vec![
+        listed("Old", false, WslVersion::V1),
+        listed("Runner", true, WslVersion::V2),
+    ]));
+    let p = prepared_windows(&inv, &facts(), &registered(&["Old", "Runner"]), "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    assert!(p.warnings.is_empty());
+}
+
+#[test]
+fn windows_preview_preserves_collisions_defaults_and_unknown_blockers() {
+    for name in ["wwm-lab", "WWM-LAB"] {
+        let inv = windows_inventory(Probe::Present(vec![distro("Ubuntu-24.04", true), distro("wwm-lab", false)]));
+        let p = prepared_windows(&inv, &facts(), &registered(&["Ubuntu-24.04", "wwm-lab"]), name);
+        assert_eq!(codes(&p), ["distro-exists"]);
+        assert!(p.steps.is_empty());
+    }
+    let base = windows_inventory(Probe::Present(vec![distro("Ubuntu-24.04", true)]));
+    let reg = registered(&["Ubuntu-24.04"]);
+    for (named_install, release_offered, code) in [
+        (Probe::Present(false), Probe::Present(true), "wsl-too-old"),
+        (Probe::Unknown("x".into()), Probe::Present(true), "wsl-options-unknown"),
+        (Probe::Present(true), Probe::Present(false), "release-not-offered"),
+        (Probe::Present(true), Probe::Unknown("offline".into()), "release-unknown"),
+    ] {
+        let p = prepared_windows(&base, &HostFacts { named_install, release_offered }, &reg, "wwm-lab");
+        assert_eq!(codes(&p), [code]);
+        assert!(p.steps.is_empty());
+    }
+    let mut unknown_wsl = base.clone();
+    unknown_wsl.wsl = Probe::Unknown("timed out".into());
+    assert_eq!(codes(&prepared_windows(&unknown_wsl, &facts(), &reg, "wwm-lab")), ["wsl-unknown"]);
+}
+
+#[test]
+fn windows_preview_keeps_absent_wsl_as_a_platform_only_manual_replan() {
+    let mut inv = windows_inventory(Probe::Absent);
+    inv.wsl = Probe::Absent;
+    let p = prepared_windows(&inv, &facts(), &registered(&[]), "wwm-lab");
+    assert_eq!(codes(&p), Vec::<&str>::new());
+    assert_eq!(p.steps.len(), 1);
+    assert_eq!(command(&p, "wsl2")[1..], ["--install", "--no-distribution"]);
+    assert!(p.steps[0].needs_admin && p.steps[0].may_restart_windows && p.replan);
+    assert!(p.warnings.is_empty());
+    inv.windows_host = host("19040.1");
+    assert_eq!(codes(&prepared_windows(&inv, &facts(), &registered(&[]), "wwm-lab")), ["windows-too-old"]);
+    inv.windows_host = Probe::Unknown("no interop".into());
+    assert_eq!(codes(&prepared_windows(&inv, &facts(), &registered(&[]), "wwm-lab")), ["windows-unknown"]);
+}
+
+#[test]
+fn windows_preview_is_only_for_native_windows_and_leaves_existing_plans_unchanged() {
+    let error = prepare_windows(
+        &Catalog::builtin(), "wsl-base", &devtop(), &facts(), &registered(&["Ubuntu-26.04"]), "wwm-lab",
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "not-native-windows");
+    let mut with_running = windows_inventory(Probe::Present(vec![distro("Ubuntu-24.04", true)]));
+    with_running.running_distro = Probe::Present(RunningDistro {
+        name: "Ubuntu-24.04".into(), wsl_version: Probe::Present(WslVersion::V2),
+    });
+    let error = prepare_windows(
+        &Catalog::builtin(), "wsl-base", &with_running, &facts(), &registered(&["Ubuntu-24.04"]), "wwm-lab",
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "not-native-windows");
+    // Existing Linux plans keep their exact JSON shape (no warnings field).
+    assert!(!prepared(&devtop(), &facts(), "wwm-lab").to_json().contains("\"warnings\""));
+    let reg = registered(&[]);
+    let inv = windows_inventory(Probe::Present(Vec::new()));
+    assert_eq!(prepare_windows(&Catalog::builtin(), "wsl-base", &inv, &facts(), &reg, "a b").unwrap_err().code, "invalid-distro-name");
+    assert_eq!(prepare_windows(&Catalog::builtin(), "nope", &inv, &facts(), &reg, "wwm-lab").unwrap_err().code, "unknown-profile");
+}
+
+#[test]
+fn windows_preview_rejects_duplicate_or_ambiguous_registration_evidence() {
+    let listed = |name: &str, is_default: bool| WslDistro {
+        name: name.into(), state: "Stopped".into(), is_default, version: WslVersion::V2,
+    };
+    let dup_list = windows_inventory(Probe::Present(vec![listed("A", false), listed("A", false)]));
+    let p = prepared_windows(&dup_list, &facts(), &registered(&["A", "B"]), "wwm-lab");
+    assert_eq!(codes(&p), ["distro-list-unknown"]);
+    assert!(p.steps.is_empty());
+
+    let case_dup_list = windows_inventory(Probe::Present(vec![listed("A", false), listed("a", false)]));
+    let p = prepared_windows(&case_dup_list, &facts(), &registered(&["A", "B"]), "wwm-lab");
+    assert_eq!(codes(&p), ["distro-list-unknown"]);
+    assert!(p.steps.is_empty());
+
+    let dup_guid = Probe::Present(vec![
+        Registered { guid: "00000000-0000-0000-0000-00000000000a".into(), name: "A".into() },
+        Registered { guid: "{00000000-0000-0000-0000-00000000000A}".into(), name: "B".into() },
+    ]);
+    let inv = windows_inventory(Probe::Present(vec![listed("A", false), listed("B", false)]));
+    let p = prepared_windows(&inv, &facts(), &dup_guid, "wwm-lab");
+    assert_eq!(codes(&p), ["registry-unreadable"]);
+    assert!(p.steps.is_empty());
+
+    let dup_reg_names = Probe::Present(vec![
+        Registered { guid: "00000000-0000-0000-0000-000000000001".into(), name: "A".into() },
+        Registered { guid: "00000000-0000-0000-0000-000000000002".into(), name: "a".into() },
+    ]);
+    let p = prepared_windows(&inv, &facts(), &dup_reg_names, "wwm-lab");
+    assert_eq!(codes(&p), ["registry-unreadable"]);
+    assert!(p.steps.is_empty());
+
+    let two_defaults = windows_inventory(Probe::Present(vec![listed("A", true), listed("B", true)]));
+    let p = prepared_windows(&two_defaults, &facts(), &registered(&["A", "B"]), "wwm-lab");
+    assert_eq!(codes(&p), ["distro-list-unknown"]);
+    assert!(p.steps.is_empty());
+
+    let mismatched_default = windows_inventory(Probe::Present(vec![listed("A", true), listed("B", false)]));
+    let p = prepared_windows(&mismatched_default, &facts(), &registered(&["C", "B"]), "wwm-lab");
+    assert_eq!(codes(&p), ["distro-list-unknown"]);
+    assert!(p.steps.is_empty());
+}
+
+#[test]
+fn windows_preview_fails_closed_on_unknown_list_and_absent_wsl_contradictions() {
+    for list in [Probe::Unknown("list failed".into()), Probe::Absent] {
+        let p = prepared_windows(&windows_inventory(list), &facts(), &registered(&[]), "wwm-lab");
+        assert_eq!(codes(&p), ["distro-list-unknown"]);
+        assert!(p.steps.is_empty());
+    }
+    let mut absent = windows_inventory(Probe::Absent);
+    absent.wsl = Probe::Absent;
+    let p = prepared_windows(&absent, &facts(), &registered(&["Existing"]), "wwm-lab");
+    assert_eq!(codes(&p), ["wsl-unknown"]);
+    assert!(p.steps.is_empty());
+    let p = prepared_windows(&absent, &facts(), &Probe::Unknown("registry failed".into()), "wwm-lab");
+    assert_eq!(codes(&p), ["registry-unreadable"]);
+    assert!(p.steps.is_empty());
+    let p = prepared_windows(&absent, &facts(), &Probe::Absent, "wwm-lab");
+    assert_eq!(codes(&p), ["registry-unreadable"]);
+    assert!(p.steps.is_empty());
 }

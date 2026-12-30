@@ -3,15 +3,17 @@
 //! Changes inside the distro are `FileStep`s for the durable core. Windows steps cannot be undone
 //! by restoring bytes, so they belong to a separate host journal, kept on the Windows side.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::apply::{merge_block, Change, FileStep};
 use crate::guest::GUEST_INSTALL_PATH;
+use crate::host::Registered;
 use crate::plan::{quote, quote_list, Catalog, PlanError};
 use crate::store::sha256_hex;
 use crate::{
     decode_windows_text, parse_wsl_list, parse_wsl_version, CommandOutput, Inventory, Probe,
-    SystemProbe, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT,
+    SystemProbe, WslDistro, WslVersion, MAX_COMMAND_BYTES, WSL_EXE, WSL_TIMEOUT,
 };
 
 /// The only release with reference recipes.
@@ -304,6 +306,8 @@ pub struct Preparation {
     pub profile: String,
     pub distro: String,
     pub problems: Vec<Problem>,
+    /// Non-blocking advisories for this preview; omitted from JSON when there are none.
+    pub warnings: Vec<Problem>,
     pub steps: Vec<Step>,
     /// Detection must run again after these steps, before planning the rest.
     pub replan: bool,
@@ -319,18 +323,19 @@ impl Preparation {
     /// The complete JSON, with `planId` filled in by the caller. `plan_id` hashes this text with
     /// the placeholder `null`, so the identifier covers every field shown except itself.
     fn to_json_with(&self, plan_id: &str) -> String {
-        let problems: Vec<_> = self
-            .problems
-            .iter()
-            .map(|p| format!("{{\"code\":{},\"detail\":{}}}", quote(p.code), quote(&p.detail)))
-            .collect();
+        let problems = problems_json(&self.problems);
+        let warnings = if self.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(",\"warnings\":{}", problems_json(&self.warnings))
+        };
         let excluded: Vec<_> =
             EXCLUDED.iter().map(|(id, why)| format!("{{\"id\":{},\"reason\":{}}}", quote(id), quote(why))).collect();
         format!(
-            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{plan_id},\"problems\":[{}],\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
+            "{{\"schemaVersion\":1,\"mode\":\"dry-run\",\"readOnly\":true,\"executable\":{},\"profile\":{},\"distro\":{},\"release\":{},\"status\":{},\"planId\":{plan_id},\"problems\":{problems}{warnings},\"steps\":{},\"replanAfter\":{},\"excluded\":[{}],\"laterComponents\":{}}}",
             !self.steps.is_empty(), quote(&self.profile), quote(&self.distro), quote(RELEASE),
             quote(if self.problems.is_empty() { "ready" } else { "blocked" }),
-            problems.join(","), self.steps_json(), self.replan, excluded.join(","), quote_list(&self.later)
+            self.steps_json(), self.replan, excluded.join(","), quote_list(&self.later)
         )
     }
 
@@ -344,11 +349,57 @@ impl Preparation {
     }
 }
 
+fn problems_json(problems: &[Problem]) -> String {
+    let items: Vec<_> = problems
+        .iter()
+        .map(|p| format!("{{\"code\":{},\"detail\":{}}}", quote(p.code), quote(&p.detail)))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 /// Names are passed as one argument, but options and path-like names are refused anyway.
 pub fn valid_distro_name(name: &str) -> bool {
     name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn checked_later(catalog: &Catalog, profile: &str, name: &str) -> Result<Vec<String>, PlanError> {
+    if !valid_distro_name(name) {
+        return Err(PlanError::new("invalid-distro-name", "use letters, digits, '.', '_' or '-', up to 64"));
+    }
+    let mut later = catalog.resolve_order(profile)?;
+    if !later.iter().any(|id| id == "wsl2") {
+        return Err(PlanError::new("profile-without-wsl", "the profile does not need WSL2"));
+    }
+    later.retain(|id| id != "wsl2");
+    Ok(later)
+}
+
+fn finish_preparation(
+    profile: &str,
+    name: &str,
+    later: Vec<String>,
+    planned: Result<(Vec<Step>, bool), Vec<Problem>>,
+    warnings: Vec<Problem>,
+) -> Preparation {
+    let mut out = Preparation {
+        profile: profile.to_string(),
+        distro: name.to_string(),
+        problems: Vec::new(),
+        warnings,
+        steps: Vec::new(),
+        replan: false,
+        later,
+    };
+    match planned {
+        Ok((steps, replan)) => (out.steps, out.replan) = (steps, replan),
+        Err(problems) => out.problems = problems,
+    }
+    // Detection must run again after any step: the distro now exists, and the rest of the
+    // profile needs fresh facts (previous review R3-2).
+    out.replan |= !out.steps.is_empty();
+    out
 }
 
 /// Plans a new distro called `name`. An existing one is never a target.
@@ -359,31 +410,51 @@ pub fn prepare(
     facts: &HostFacts,
     name: &str,
 ) -> Result<Preparation, PlanError> {
-    if !valid_distro_name(name) {
-        return Err(PlanError::new("invalid-distro-name", "use letters, digits, '.', '_' or '-', up to 64"));
-    }
-    let mut later = catalog.resolve_order(profile)?;
-    if !later.iter().any(|id| id == "wsl2") {
-        return Err(PlanError::new("profile-without-wsl", "the profile does not need WSL2"));
-    }
-    later.retain(|id| id != "wsl2");
+    let later = checked_later(catalog, profile, name)?;
+    Ok(finish_preparation(profile, name, later, plan_steps(inventory, facts, name), Vec::new()))
+}
 
-    let mut out = Preparation {
-        profile: profile.to_string(),
-        distro: name.to_string(),
-        problems: Vec::new(),
-        steps: Vec::new(),
-        replan: false,
-        later,
+fn absent_wsl_plan(inventory: &Inventory) -> Result<(Vec<Step>, bool), Vec<Problem>> {
+    let problem = |code, detail: &str| Problem { code, detail: detail.to_string() };
+    let build = match &inventory.windows_host {
+        Probe::Present(host) => host.build.split('.').next().and_then(|b| b.parse::<u32>().ok()),
+        _ => None,
     };
-    match plan_steps(inventory, facts, name) {
-        Ok((steps, replan)) => (out.steps, out.replan) = (steps, replan),
-        Err(problems) => out.problems = problems,
+    match build {
+        None => Err(vec![problem("windows-unknown", "the Windows build could not be read")]),
+        Some(build) if build < MIN_WINDOWS_BUILD => {
+            Err(vec![problem("windows-too-old", "WSL needs Windows build 19041 or later")])
+        }
+        Some(_) => Ok((vec![install_platform()], true)),
     }
-    // Detection must run again after any step: the distro now exists, and the rest of the
-    // profile needs fresh facts (previous review R3-2).
-    out.replan |= !out.steps.is_empty();
-    Ok(out)
+}
+
+fn facts_problems(facts: &HostFacts) -> Vec<Problem> {
+    let problem = |code, detail: &str| Problem { code, detail: detail.to_string() };
+    let mut problems = Vec::new();
+    match &facts.named_install {
+        Probe::Present(true) => {}
+        Probe::Present(false) => problems.push(problem(
+            "wsl-too-old",
+            "this WSL cannot install a named distro; updating it affects every distro, so it is not planned",
+        )),
+        _ => problems.push(problem("wsl-options-unknown", "the WSL install options could not be read")),
+    }
+    match &facts.release_offered {
+        Probe::Present(true) => {}
+        Probe::Present(false) => problems.push(problem("release-not-offered", "WSL does not offer the release here")),
+        _ => problems.push(problem("release-unknown", "the online list could not be read")),
+    }
+    problems
+}
+
+fn distro_plan(name: &str, default: Option<String>) -> Result<(Vec<Step>, bool), Vec<Problem>> {
+    let problem = |code, detail: &str| Problem { code, detail: detail.to_string() };
+    let WslConf::Change(FileStep { target, change: Change::Block { id, body }, .. }) = wsl_conf(None) else {
+        return Err(vec![problem("internal", "no planned block for /etc/wsl.conf")]);
+    };
+    let text = merge_block(b"", &id, &body).map_err(|e| vec![problem("internal", e.code)])?;
+    Ok((distro_steps(name, default, format!("/{target}"), String::from_utf8_lossy(&text).into_owned()), false))
 }
 
 fn plan_steps(inventory: &Inventory, facts: &HostFacts, name: &str) -> Result<(Vec<Step>, bool), Vec<Problem>> {
@@ -391,19 +462,7 @@ fn plan_steps(inventory: &Inventory, facts: &HostFacts, name: &str) -> Result<(V
     let info = match &inventory.wsl {
         Probe::Present(info) => info,
         Probe::Unknown(reason) => return Err(vec![problem("wsl-unknown", reason)]),
-        Probe::Absent => {
-            let build = match &inventory.windows_host {
-                Probe::Present(host) => host.build.split('.').next().and_then(|b| b.parse::<u32>().ok()),
-                _ => None,
-            };
-            return match build {
-                None => Err(vec![problem("windows-unknown", "the Windows build could not be read")]),
-                Some(build) if build < MIN_WINDOWS_BUILD => {
-                    Err(vec![problem("windows-too-old", "WSL needs Windows build 19041 or later")])
-                }
-                Some(_) => Ok((vec![install_platform()], true)),
-            };
-        }
+        Probe::Absent => return absent_wsl_plan(inventory),
     };
 
     let mut problems = Vec::new();
@@ -426,28 +485,141 @@ fn plan_steps(inventory: &Inventory, facts: &HostFacts, name: &str) -> Result<(V
     if !matches!(&inventory.running_distro, Probe::Present(d) if d.wsl_version == Probe::Present(WslVersion::V2)) {
         problems.push(problem("wsl2-unproven", "the current distro does not show that WSL2 works on this computer"));
     }
-    match &facts.named_install {
-        Probe::Present(true) => {}
-        Probe::Present(false) => problems.push(problem(
-            "wsl-too-old",
-            "this WSL cannot install a named distro; updating it affects every distro, so it is not planned",
-        )),
-        _ => problems.push(problem("wsl-options-unknown", "the WSL install options could not be read")),
-    }
-    match &facts.release_offered {
-        Probe::Present(true) => {}
-        Probe::Present(false) => problems.push(problem("release-not-offered", "WSL does not offer the release here")),
-        _ => problems.push(problem("release-unknown", "the online list could not be read")),
-    }
+    problems.extend(facts_problems(facts));
     if !problems.is_empty() {
         return Err(problems);
     }
+    distro_plan(name, default)
+}
 
-    let WslConf::Change(FileStep { target, change: Change::Block { id, body }, .. }) = wsl_conf(None) else {
-        return Err(vec![problem("internal", "no planned block for /etc/wsl.conf")]);
+/// Native Windows preview for a new distro. `registered` is the authoritative registry evidence
+/// (GUID and name): it is required to tell a reliably empty list from a failed or unknown one,
+/// and to block a name already registered. The Linux/WSL planner and executor keep using
+/// [`prepare`], which still requires a running WSL2 distro.
+pub fn prepare_windows(
+    catalog: &Catalog,
+    profile: &str,
+    inventory: &Inventory,
+    facts: &HostFacts,
+    registered: &Probe<Vec<Registered>>,
+    name: &str,
+) -> Result<Preparation, PlanError> {
+    if inventory.platform.os != "windows"
+        || inventory.platform.in_wsl != Probe::Present(false)
+        || inventory.running_distro != Probe::Absent
+    {
+        return Err(PlanError::new(
+            "not-native-windows",
+            "the Windows preview needs an inventory taken natively on Windows without a running distro",
+        ));
+    }
+    let later = checked_later(catalog, profile, name)?;
+    let (planned, warnings) = plan_windows_steps(inventory, facts, registered, name);
+    Ok(finish_preparation(profile, name, later, planned, warnings))
+}
+
+fn valid_registered(list: &[Registered]) -> Result<(), String> {
+    let mut guids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for entry in list {
+        let guid = entry.guid.trim_start_matches('{').trim_end_matches('}').to_ascii_lowercase();
+        if guid.is_empty() || !guids.insert(guid) {
+            return Err("the registry contains duplicate or empty distro identifiers".to_string());
+        }
+        let name = entry.name.to_ascii_lowercase();
+        if name.is_empty() || !names.insert(name) {
+            return Err("the registry contains duplicate or empty distro names".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn plan_windows_steps(
+    inventory: &Inventory,
+    facts: &HostFacts,
+    registered: &Probe<Vec<Registered>>,
+    name: &str,
+) -> (Result<(Vec<Step>, bool), Vec<Problem>>, Vec<Problem>) {
+    let problem = |code, detail: &str| Problem { code, detail: detail.to_string() };
+    let info = match &inventory.wsl {
+        Probe::Present(info) => Some(info),
+        Probe::Unknown(reason) => return (Err(vec![problem("wsl-unknown", reason)]), Vec::new()),
+        Probe::Absent => None,
     };
-    let text = merge_block(b"", &id, &body).map_err(|e| vec![problem("internal", e.code)])?;
-    Ok((distro_steps(name, default, format!("/{target}"), String::from_utf8_lossy(&text).into_owned()), false))
+    let registered = match registered {
+        Probe::Present(list) => list,
+        Probe::Unknown(reason) => {
+            let detail = format!("the registered distros could not be read: {reason}");
+            return (Err(vec![Problem { code: "registry-unreadable", detail }]), Vec::new());
+        }
+        Probe::Absent => {
+            return (Err(vec![problem("registry-unreadable", "the registered distros were not read")]), Vec::new())
+        }
+    };
+    if let Err(detail) = valid_registered(registered) {
+        return (Err(vec![Problem { code: "registry-unreadable", detail }]), Vec::new());
+    }
+    let Some(info) = info else {
+        if !registered.is_empty() {
+            return (Err(vec![problem("wsl-unknown", "WSL is absent but distros are still registered")]), Vec::new());
+        }
+        return (absent_wsl_plan(inventory), Vec::new());
+    };
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    let mut default = None;
+    let mut known_list: Option<&[WslDistro]> = None;
+    let mut empty = false;
+    match &info.distros {
+        Probe::Present(list) => {
+            let mut names = BTreeSet::new();
+            let duplicate_names = list.iter().any(|d| !names.insert(d.name.to_ascii_lowercase()));
+            let defaults: Vec<_> = list.iter().filter(|d| d.is_default).collect();
+            let matches_registry = list.len() == registered.len()
+                && list.iter().all(|d| registered.iter().any(|r| r.name.eq_ignore_ascii_case(&d.name)))
+                && registered.iter().all(|r| list.iter().any(|d| d.name.eq_ignore_ascii_case(&r.name)));
+            let default_registered =
+                defaults.iter().all(|d| registered.iter().any(|r| r.name.eq_ignore_ascii_case(&d.name)));
+            if duplicate_names {
+                problems.push(problem("distro-list-unknown", "the WSL list contains duplicate distro names"));
+            } else if defaults.len() > 1 {
+                problems.push(problem("distro-list-unknown", "the WSL list marks more than one default distro"));
+            } else if !default_registered {
+                problems.push(problem("distro-list-unknown", "the default distro is not in the registry"));
+            } else if !matches_registry {
+                problems.push(problem("distro-list-unknown", "the WSL list does not match the registered distros"));
+            } else {
+                known_list = Some(list);
+                empty = list.is_empty();
+                default = defaults.first().map(|d| d.name.clone());
+            }
+        }
+        Probe::Unknown(_) | Probe::Absent => problems.push(problem(
+            "distro-list-unknown",
+            "the installed distros could not be listed reliably",
+        )),
+    }
+    if registered.iter().any(|r| r.name.eq_ignore_ascii_case(name)) {
+        problems.push(problem(
+            "distro-exists",
+            "that name is already in use; existing distros are never changed",
+        ));
+    }
+    if empty {
+        warnings.push(problem(
+            "wsl2-unproven",
+            "no listed distro proves WSL2 works; the WSL version alone does not prove virtualization",
+        ));
+    } else if let Some(list) = known_list {
+        if !list.iter().any(|d| d.version == WslVersion::V2) {
+            problems.push(problem("wsl2-unproven", "no listed distro shows that WSL2 works on this computer"));
+        }
+    }
+    problems.extend(facts_problems(facts));
+    if !problems.is_empty() {
+        return (Err(problems), warnings);
+    }
+    (distro_plan(name, default), warnings)
 }
 
 fn install_platform() -> Step {
