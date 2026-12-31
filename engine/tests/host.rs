@@ -2688,3 +2688,70 @@ fn real_host_distro_drive_reads_the_basepath_drive() {
     assert_eq!(host.distro_drive(guid), None);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn elevated_records_for_other_steps_are_refused_on_load() {
+    let wsl = r"C:\Windows\System32\wsl.exe".to_string();
+    let argv = vec![wsl, "--install".into(), "--no-distribution".into()];
+    for (case, mode, index) in [("attached-step", "attached", "0"), ("out-of-range", "elevated", "1")] {
+        let (temp, fake) = windows_platform_fake(&format!("elevated-other-{case}"));
+        let state = temp.0.join("state");
+        let run = craft_single_step_journal(&state, "wsl2", &[(mode, argv.clone())]);
+        {
+            let mut journal = Journal::reopen(&journal_path(&state, &run)).unwrap();
+            journal.append(&["started", "0", "0"]).unwrap();
+            journal.append(&["elevated", index, "ambiguous", "-"]).unwrap();
+        }
+        let before = fs::read(journal_path(&state, &run)).unwrap();
+        let executor = Executor::open(&state).unwrap();
+        for native in [false, true] {
+            let result = if native {
+                executor.resume_windows(&fake, &run, GUEST, &Cancel::default(), &mut |_| {})
+            } else {
+                executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {})
+            };
+            assert_eq!(result.unwrap_err().code, "journal-corrupt", "{case} native={native}");
+            assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), before, "{case}");
+            assert!(fake.wsl_commands().is_empty(), "{case}");
+            assert_eq!(fake.0.elevation_calls.get(), 0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_crash_after_started_never_launches_on_resume() {
+    let (temp, fake) = windows_platform_fake("crash-after-started");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(Some(258), "x"));
+    let state = temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let run = executor.runs().unwrap()[0].id.clone();
+    truncate_after(&state, &run, "started\t0", 1);
+    for _ in 0..3 {
+        let out = resume_native(&fake, &Executor::open(&state).unwrap(), &run);
+        assert_eq!(codes(&out), vec!["elevation-ambiguous"]);
+    }
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+}
+
+#[test]
+fn a_declined_elevation_is_refused_by_generic_and_cli_resume() {
+    let (temp, fake) = windows_platform_fake("declined-generic");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::not_launched(Some(1223), "declined"));
+    let state = temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let run = executor.runs().unwrap()[0].id.clone();
+    let before = fs::read(journal_path(&state, &run)).unwrap();
+    let error = executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {}).unwrap_err();
+    assert_eq!(error.code, "native-resume-required");
+    assert_ne!(cli(&fake, &state, &["--resume", &run]).0, 0);
+    assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), before);
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+}
