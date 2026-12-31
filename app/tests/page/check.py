@@ -620,8 +620,11 @@ class Handler(BaseHTTPRequestHandler):
             return json.dumps({"ok": True}).encode()
         if action == "start":
             asked = strict_json_object(body or "")
-            if asked is None or set(asked.keys()) != {"planId"} or not isinstance(asked.get("planId"), str):
+            if (asked is None or set(asked.keys()) != {"planId", "lang"}
+                    or not isinstance(asked.get("planId"), str) or not isinstance(asked.get("lang"), str)):
                 return refused("invalid-request")
+            if asked["lang"] not in ("es", "en"):
+                return refused("bad-language")
             if create_is_busy():
                 return refused("busy")
             if S["createPhase"] != "ready" or not S["createPreview"]:
@@ -655,8 +658,11 @@ class Handler(BaseHTTPRequestHandler):
             return json.dumps({"ok": True, "requested": requested}).encode()
         if action == "resume":
             asked = strict_json_object(body or "")
-            if asked is None or set(asked.keys()) != {"run"} or not isinstance(asked.get("run"), str):
+            if (asked is None or set(asked.keys()) != {"run", "lang"}
+                    or not isinstance(asked.get("run"), str) or not isinstance(asked.get("lang"), str)):
                 return refused("invalid-request")
+            if asked["lang"] not in ("es", "en"):
+                return refused("bad-language")
             if create_is_busy():
                 return refused("busy")
             unsettled = None if S["createPhase"] == "running" else S["createUnsettled"]
@@ -2810,7 +2816,7 @@ def c_create_platform_only_preview_and_done(browser, lang):
 
 def c_create_consent_bound_and_start_sends_only_plan(browser, lang):
     """T5c 3: the tick is bound to the shown planId; changes of name or a new preview clear
-    it; language and polling keep input, tick and focus; Start sends only {"planId": ...}."""
+    it; language and polling keep input, tick and focus; Start sends only {"planId", "lang"}."""
     control(browser, reset=True)
     reload_create_idle(browser, lang)
     browser.evaluate("var n = document.getElementById('createName'); n.value = 'My-Env_1'; n.dispatchEvent(new Event('input', {bubbles: true}))")
@@ -2873,9 +2879,9 @@ def c_create_consent_bound_and_start_sends_only_plan(browser, lang):
     clicked(browser, "#createStart")
     check(browser.wait("create && create.phase === 'running'"), "the run did not start")
     starts = control_state(browser)["createStarts"]
-    check(len(starts) == 1 and starts[0] == {"planId": current},
-          f"Start did not send only the shown planId: {starts}")
-    check(set(starts[0].keys()) == {"planId"}, f"Start sent more than planId: {starts[0]}")
+    check(len(starts) == 1 and starts[0] == {"planId": current, "lang": lang},
+          f"Start did not send only the shown planId and language: {starts}")
+    check(set(starts[0].keys()) == {"planId", "lang"}, f"Start sent more than planId and lang: {starts[0]}")
     check("Changed-Name" not in json.dumps(starts), "the name travelled with Start")
     control(browser, reset=True)
     clicked(browser, "#again")
@@ -3754,7 +3760,7 @@ def fake_post(path, body, token=TOKEN):
 
 def c_create_unsettled_continue_runs_to_done(browser, lang):
     """Unit 4 1 and 3: Continue from an interrupted card shows what it will do,
-    sends exactly {"run": ...} once per click, reuses the running view (cancel, close
+    sends exactly {"run", "lang"} once per click, reuses the running view (cancel, close
     warning, elapsed, focus), ends done, refreshes the inventory once and clears the card."""
     control(browser, reset=True, createPhase="idle",
             createUnsettled={"run": "run-card-1", "distro": "Ubuntu-Test", "state": "interrupted",
@@ -3784,8 +3790,8 @@ def c_create_unsettled_continue_runs_to_done(browser, lang):
         check(browser.wait("document.activeElement && document.activeElement.id === 'createRunStatus'"),
               "Continue did not focus the running status")
         resumes = control_state(browser)["createResumes"]
-        check(len(resumes) == 1 and resumes[0] == {"run": "run-card-1"},
-              f"Continue did not send exactly one run id: {resumes}")
+        check(len(resumes) == 1 and resumes[0] == {"run": "run-card-1", "lang": lang},
+              f"Continue did not send exactly one run id and language: {resumes}")
         check(browser.evaluate("document.getElementById('createCancel').getClientRects().length > 0 && "
                                "document.getElementById('createCancel').textContent === "
                                "TEXTS[document.documentElement.lang].createCancel"),
@@ -4025,7 +4031,7 @@ def c_create_resumable_list_order_show_more_and_continue(browser, lang):
     check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
           "Continue from the resumable list did not show the running view")
     resumes = control_state(browser)["createResumes"]
-    check(len(resumes) == 1 and resumes[0] == {"run": "run-500"},
+    check(len(resumes) == 1 and resumes[0] == {"run": "run-500", "lang": lang},
           f"resumable Continue sent the wrong body: {resumes}")
     control(browser, createPhase="finished",
             createFinished={"run": "run-500", "state": "done", "code": None},
@@ -4145,7 +4151,7 @@ def c_create_same_session_pending_restart_continue(browser, lang):
     check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
           "Continue from the pending-restart card did not run")
     resumes = control_state(browser)["createResumes"]
-    check(len(resumes) == 1 and resumes[0] == {"run": "run-restart-session"},
+    check(len(resumes) == 1 and resumes[0] == {"run": "run-restart-session", "lang": lang},
           f"the pending-restart Continue sent the wrong body: {resumes}")
     control(browser, createPhase="finished",
             createFinished={"run": "run-restart-session", "state": "pending-restart", "code": "pending-restart"},
@@ -4166,7 +4172,7 @@ def c_create_same_session_pending_restart_continue(browser, lang):
                        "document.querySelector('#createRuns .createUnsettled') === null"),
           "the continued platform run did not end with the fresh preview notice")
     resumes = control_state(browser)["createResumes"]
-    check(len(resumes) == 2 and resumes[1] == {"run": "run-restart-session"},
+    check(len(resumes) == 2 and resumes[1] == {"run": "run-restart-session", "lang": lang},
           f"the second Continue sent the wrong body: {resumes}")
     control(browser, reset=True)
     clicked(browser, "#again")
@@ -4279,6 +4285,67 @@ def c_create_keyboard_only_card_and_close(browser, lang):
     check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
 
 
+def c_create_focus_fallback_stays_in_same_card(browser, lang):
+    """L172.5: when the focused control disappears or turns disabled, the focus fallback
+    stays inside the same card (its tick, else the card itself) and never lands on another
+    run's button."""
+    runs = [
+        {"run": "run-focus-a", "distro": "Env-Focus-A", "state": "partial", "step": "distro", "code": "command-failed"},
+        {"run": "run-focus-b", "distro": "Env-Focus-B", "state": "partial", "step": "distro", "code": "command-failed"},
+    ]
+    control(browser, reset=True, createPhase="idle", createUnsettled=None,
+            createResumable=runs, createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 2"),
+          "the two resumable cards did not show")
+    # The focused card disappears: no button of the remaining card may take the focus.
+    browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"continue-resumable\"][data-run=\"run-focus-a\"]').focus()")
+    control(browser, createResumable=[runs[1]])
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 1 && "
+                       "!document.querySelector('#createRuns .createResumableItem[data-run=\"run-focus-a\"]')"),
+          "the focused resumable card did not disappear")
+    check(browser.evaluate("document.activeElement && document.activeElement.id === 'createTitle' && "
+                           "!document.activeElement.closest('#createRuns')"),
+          f"a gone card did not fall back to the creation title: {browser.evaluate('document.activeElement && document.activeElement.outerHTML')}")
+    # The focused card stays but its control disappears while another card offers buttons:
+    # the focus stays in that card, never on the other card's button.
+    control(browser, createResumable=runs)
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 2"),
+          "the two resumable cards did not come back")
+    browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"continue-resumable\"][data-run=\"run-focus-b\"]').focus()")
+    control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False})
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled') && "
+                       "!document.querySelector('#createRuns button[data-create-action=\"continue-resumable\"][data-run=\"run-focus-b\"]')"),
+          "the resumable Continue did not disappear beside the unsettled card")
+    where = browser.evaluate("(() => { const a = document.activeElement; return a ? { tag: a.tagName, run: a.dataset ? a.dataset.run : null, button: Boolean(a.closest && a.closest('button')), inUnsettled: Boolean(a.closest && a.closest('.createUnsettled')) } : null; })()")
+    check(where is not None and where["run"] == "run-focus-b" and not where["button"] and not where["inUnsettled"],
+          f"focus left the same card or landed on another run's button: {where}")
+    # A focused confirm button that turns disabled moves to the tick of its own card.
+    control(browser, createResumable=[], createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U",
+                                                          "state": "interrupted", "canResume": True,
+                                                          "canSettle": True, "needsRemoval": False,
+                                                          "elevationUncertain": False})
+    check(browser.wait("!!document.querySelector('#createRuns button[data-create-action=\"open-close\"]')"),
+          "the unsettled card lost its close button")
+    clicked(browser, '#createRuns button[data-create-action="open-close"]')
+    check(browser.wait("!!document.querySelector('#createRuns .createSettleBox')"), "the confirmation did not open")
+    clicked(browser, '#createRuns input[data-create-tick]')
+    check(browser.wait("!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "the tick did not enable the confirm button")
+    browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').focus()")
+    control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "pending-restart",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": True})
+    check(browser.wait("document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled && "
+                       "document.activeElement && document.activeElement.dataset && document.activeElement.dataset.createTick === 'run-focus-u'"),
+          f"a disabled confirm did not fall back to its own tick: {browser.evaluate('document.activeElement && document.activeElement.outerHTML')}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
 def c_create_fake_strict_like_backend(browser, lang):
     """The fake refuses wrong bodies, duplicate keys, wrong run ids, acknowledged other than
     true, and resuming a non-blocking creation while another blocks, like the backend."""
@@ -4292,12 +4359,15 @@ def c_create_fake_strict_like_backend(browser, lang):
     reload_create_idle(browser, lang)
     cases = [
         ("/api/create/resume", "{}", "invalid-request"),
-        ("/api/create/resume", '{"run":1}', "invalid-request"),
-        ("/api/create/resume", '{"run":"run-block","extra":1}', "invalid-request"),
-        ("/api/create/resume", '{"run":"run-block","run":"run-other"}', "invalid-request"),
-        ("/api/create/resume", '{"run":"run-block"} trailing', "invalid-request"),
-        ("/api/create/resume", '{"run":"run-other"}', "not-unsettled"),
-        ("/api/create/resume", '{"run":"run-block"}', "not-resumable"),
+        ("/api/create/resume", '{"run":1,"lang":"es"}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block","lang":"es","extra":1}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block","lang":"es","run":"run-other"}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block","lang":"es","lang":"en"}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block"}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block","lang":"fr"}', "bad-language"),
+        ("/api/create/resume", '{"run":"run-block","lang":"es"} trailing', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-other","lang":"es"}', "not-unsettled"),
+        ("/api/create/resume", '{"run":"run-block","lang":"es"}', "not-resumable"),
         ("/api/create/settle", "{}", "invalid-request"),
         ("/api/create/settle", '{"run":"run-block"}', "acknowledgement-required"),
         ("/api/create/settle", '{"run":"run-block","acknowledged":false}', "acknowledgement-required"),
@@ -4307,7 +4377,11 @@ def c_create_fake_strict_like_backend(browser, lang):
         ("/api/create/settle", '{"run":"run-block","acknowledged":true,"acknowledged":true}', "invalid-request"),
         ("/api/create/settle", '{"run":"run-wrong","acknowledged":true}', "not-unsettled"),
         ("/api/create/preview", '{"name":"A","name":"B"}', "invalid-request"),
-        ("/api/create/start", '{"planId":"a","planId":"b"}', "invalid-request"),
+        ("/api/create/start", '{"planId":"a","planId":"b","lang":"es"}', "invalid-request"),
+        ("/api/create/start", '{"planId":"a"}', "invalid-request"),
+        ("/api/create/start", '{"planId":"a","lang":"fr"}', "bad-language"),
+        ("/api/create/start", '{"planId":"a","lang":"es","lang":"en"}', "invalid-request"),
+        ("/api/create/start", '{"planId":"a","lang":"es","extra":1}', "invalid-request"),
     ]
     for path, raw, expected in cases:
         answer = fake_post(path, raw)
@@ -4356,6 +4430,16 @@ def c_create_card_details(browser, lang):
     hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint').textContent")
     for part in (["vuelve a comprobar", "no lo toca y no sigue"] if lang == "es" else ["checks again", "does not touch it and stops"]):
         check(part in hint, f"the Continue hint does not say {part!r}: {hint}")
+    # A focused show-more button that is no longer needed leaves the keyboard on the title.
+    many = [{"run": f"run-m{i}", "distro": f"Lab-{i}", "state": "partial", "step": "distro", "code": None} for i in range(4)]
+    control(browser, reset=True, createResumable=many)
+    reload_page(browser, lang)
+    toggle = "document.querySelector('#createRuns button[data-create-action=\"toggle-resumable\"]')"
+    check(browser.wait(f"!!{toggle}"), "the show-more button did not show")
+    browser.evaluate(f"{toggle}.focus(); true")
+    control(browser, createResumable=many[:3])
+    check(browser.wait(f"!{toggle}"), "the show-more button did not leave")
+    check(browser.evaluate("document.activeElement.id") == "createTitle", "the keyboard focus was lost with the show-more button")
     # Back on the form after an old result, a refused Continue must not bring that result back.
     control(browser, reset=True, createPhase="finished", createProgress=[],
             createFinished={"run": "run-old", "state": "partial", "code": "command-failed"},
@@ -4428,7 +4512,7 @@ CHECKS = [
     (c_create_name_validation_and_preview_request, "create invalid name and preview request body"),
     (c_create_preview_steps_warnings_explanations_and_blocked, "create preview steps, warnings, explanations and blocked"),
     (c_create_platform_only_preview_and_done, "create platform-only preview and done"),
-    (c_create_consent_bound_and_start_sends_only_plan, "create consent bound to planId and Start sends only planId"),
+    (c_create_consent_bound_and_start_sends_only_plan, "create consent bound to planId and Start sends planId and lang"),
     (c_create_progress_states_waiting_elapsed_and_close, "create progress states, waiting, elapsed and close"),
     (c_create_cancel_and_cancelled_end, "create cancel and cancelled end"),
     (c_create_done_pending_restart_failed_and_unknown_codes, "create done, pending-restart, failed and unknown codes"),
@@ -4450,6 +4534,7 @@ CHECKS = [
     (c_create_continue_refusals_and_settle_refresh, "create Continue and settle refusals are plain and refresh"),
     (c_create_same_session_pending_restart_continue, "create same-session pending-restart Continue"),
     (c_create_focus_when_back_disappears, "create focus kept when Back disappears under a block"),
+    (c_create_focus_fallback_stays_in_same_card, "create focus fallback stays in the same card"),
     (c_create_keyboard_only_card_and_close, "create card and close confirmation by keyboard alone"),
     (c_create_fake_strict_like_backend, "create fake refuses wrong bodies and duplicate keys"),
     (c_create_card_details, "create card details: disabled look, late warning, names and refused Continue"),
