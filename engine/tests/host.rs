@@ -2755,3 +2755,63 @@ fn a_declined_elevation_is_refused_by_generic_and_cli_resume() {
     assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), before);
     assert_eq!(fake.0.elevation_calls.get(), 1);
 }
+
+#[test]
+fn a_bad_registry_after_the_install_callback_never_installs() {
+    for kind in ["target", "duplicate", "unreadable"] {
+        let (temp, fake) = windows_fake(&format!("bad-after-callback-{kind}"));
+        let executor = Executor::open(&temp.0.join("state")).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let inner = fake.clone();
+        let out = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |e| {
+                if matches!(e, Event::Started(s) if s == "distro") {
+                    match kind {
+                        "target" => inner.add_registered(LATE_GUID, "WWM-LAB"),
+                        "duplicate" => inner.add_registered(LATE_GUID, "ubuntu-26.04"),
+                        _ => *inner.0.registry_error.borrow_mut() = Some("boom".into()),
+                    }
+                }
+            })
+            .unwrap();
+        assert_eq!(out.state, RunState::Uncertain, "{kind}");
+        assert!(!fake.wsl_commands().iter().any(|l| l.contains("--install Ubuntu")), "{kind}");
+    }
+}
+
+#[test]
+fn removal_never_unregisters_when_the_registry_turns_bad_after_started() {
+    for (kind, code) in [
+        ("renamed", "distro-changed"),
+        ("duplicate", "registry-unreadable"),
+        ("unreadable", "registry-unreadable"),
+    ] {
+        let (temp, fake) = windows_fake(&format!("remove-bad-{kind}"));
+        let executor = Executor::open(&temp.0.join("state")).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let run = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap()
+            .run
+            .unwrap();
+        let removal = executor.removal(&fake, &run).unwrap();
+        let inner = fake.clone();
+        let error = executor
+            .remove(&fake, &removal, &mut |e| {
+                if matches!(e, Event::Started(s) if s == "remove") {
+                    match kind {
+                        "renamed" => inner.0.registry.borrow_mut().iter_mut().for_each(|(_, n)| {
+                            if n == LAB {
+                                *n = "moved".into()
+                            }
+                        }),
+                        "duplicate" => inner.add_registered(LATE_GUID, "WWM-LAB"),
+                        _ => *inner.0.registry_error.borrow_mut() = Some("boom".into()),
+                    }
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.code, code, "{kind}");
+        assert!(!fake.wsl_commands().iter().any(|l| l.contains("--unregister")), "{kind}");
+    }
+}
