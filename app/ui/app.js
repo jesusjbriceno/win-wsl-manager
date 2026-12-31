@@ -250,7 +250,7 @@ const TEXTS = {
     createUnsettled: (distro) => `La creación de ${distro} quedó sin terminar.`,
     createContinue: 'Continuar',
     createContinueChecksOnly: 'Continuar solo vuelve a comprobar si ya está listo y nunca abre un segundo instalador.',
-    createContinueGoesOn: 'Continuar sigue desde el paso donde se detuvo y puede abrir la ventana de Linux o pedirte el permiso de administrador.',
+    createContinueGoesOn: 'Continuar vuelve a comprobar cómo quedó y, si puede, sigue desde el paso donde se detuvo: puede abrir la ventana de Linux o pedirte el permiso de administrador. Si encuentra un entorno con ese nombre y no puede confirmar que es de esta creación, no lo toca y no sigue.',
     createCloseIt: 'Dar por cerrada',
     createCloseConfirmTitle: 'Dar por cerrada esta creación',
     createCloseConfirmNoDelete: 'No se borra nada.',
@@ -518,7 +518,7 @@ const TEXTS = {
     createUnsettled: (distro) => `The creation of ${distro} was left unfinished.`,
     createContinue: 'Continue',
     createContinueChecksOnly: 'Continuing only checks again whether it is ready and never opens a second installer.',
-    createContinueGoesOn: 'Continuing goes on from the step where it stopped and may open the Linux window or ask for the administrator permission.',
+    createContinueGoesOn: 'Continuing checks again how it was left and, if it can, goes on from the step where it stopped: it may open the Linux window or ask for the administrator permission. If it finds an environment with that name and cannot confirm it belongs to this creation, it does not touch it and stops.',
     createCloseIt: 'Close it',
     createCloseConfirmTitle: 'Close this creation',
     createCloseConfirmNoDelete: 'Nothing is deleted.',
@@ -2344,7 +2344,12 @@ function renderCreateRuns(t) {
   if (focusKey) {
     const target = Array.from(box.querySelectorAll('[data-focus-key]'))
       .find((node) => node.dataset.focusKey === focusKey || node.id === focusKey);
-    if (target) target.focus();
+    if (target && !target.disabled) target.focus();
+    else {
+      // The focused control turned disabled or left: keep the keyboard in the same card.
+      const near = box.querySelector('input[data-create-tick]') || box.querySelector('button:not(:disabled)');
+      if (near) near.focus();
+    }
   }
 }
 

@@ -3973,7 +3973,7 @@ def c_create_needs_removal_and_no_continue(browser, lang):
 
 def c_create_resumable_list_order_show_more_and_continue(browser, lang):
     """Unit 4 2 and 3: resumable creations show name, step, reason and Continue (no close),
-    newest first, three at a time behind show more; Continue sends {"run": ...}; while an
+    newest first, the first three shown and the rest behind show more; Continue sends {"run": ...}; while an
     unsettled creation exists resumable entries offer no Continue."""
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-res-list")
     resumable = [
@@ -4344,6 +4344,18 @@ def c_create_card_details(browser, lang):
     check(browser.wait("!!document.querySelector('#createRuns .createSettleWarning')"), "the warning did not show")
     check(browser.evaluate(f"{confirm}.disabled && !document.querySelector('#createRuns input[data-create-tick]').checked"),
           "the tick given before the installer warning was kept")
+    # Keyboard focus moves to the tick when the focused confirm button turns disabled.
+    clicked(browser, "#createRuns input[data-create-tick]")
+    check(browser.wait(f"!{confirm}.disabled"), "the tick did not enable the confirm button")
+    browser.evaluate(f"{confirm}.focus(); true")
+    control(browser, createUnsettled=dict(base, state="uncertain"))
+    check(browser.wait(f"{confirm} && {confirm}.disabled"), "the change of state did not clear the tick")
+    check(browser.evaluate("Boolean(document.activeElement && document.activeElement.dataset.createTick)"),
+          "the keyboard focus was lost when the confirm button turned disabled")
+    # The engine never adopts an environment it cannot claim: Continue must not promise to go on.
+    hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint').textContent")
+    for part in (["vuelve a comprobar", "no lo toca y no sigue"] if lang == "es" else ["checks again", "does not touch it and stops"]):
+        check(part in hint, f"the Continue hint does not say {part!r}: {hint}")
     # Back on the form after an old result, a refused Continue must not bring that result back.
     control(browser, reset=True, createPhase="finished", createProgress=[],
             createFinished={"run": "run-old", "state": "partial", "code": "command-failed"},

@@ -2424,3 +2424,25 @@ fn a_running_resumed_step_shows_as_started() {
     g.1.store(true, Ordering::SeqCst);
     assert!(poll(&f.app, &["finished", "error"], 10).contains("\"state\":\"done\""));
 }
+
+/// D5, D6: a run that cannot claim an environment never adopts it: continuing only checks again.
+/// Closing it then forgets that ending, so a reload does not show a closed run as unfinished.
+#[test]
+fn continuing_an_unowned_run_changes_nothing_and_closing_forgets_its_ending() {
+    let f = fixture("continue-unowned");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_distro_create();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let run = field(&done[done.find("\"finished\":").unwrap()..], "run").unwrap();
+    let before = f.fake.mutations().len();
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"uncertain\",\"code\":\"distro-unowned\""), "{done}");
+    assert_eq!(f.fake.mutations().len(), before);
+    assert_eq!(settle_run(&f.app, &run, true).1, "{\"ok\":true}");
+    let closed = poll(&f.app, &["idle", "finished"], 10);
+    assert!(closed.contains("\"phase\":\"idle\""), "{closed}");
+    assert!(!closed.contains(&run), "{closed}");
+    assert_eq!(f.fake.mutations().len(), before);
+}

@@ -1101,6 +1101,11 @@ impl App {
                 self.busy.release(BUSY_OWNER);
             }
             state.transitioning = false;
+            // A closed run is over: its old ending must not come back when the page is reloaded.
+            let own = matches!(&state.phase, Phase::Finished { run: Some(run), .. } if *run == run_id);
+            if own && matches!(result, Ok(Ok(_))) {
+                state.phase = Phase::Idle;
+            }
             state.epoch = state.epoch.wrapping_add(1);
         }
         self.invalidate_journal();
