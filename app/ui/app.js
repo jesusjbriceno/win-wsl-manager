@@ -669,6 +669,7 @@ const CREATE_ERRORS = {
   'profile-without-wsl': ['El perfil no necesita WSL2.', 'The profile does not need WSL2.'],
   'not-native-windows': ['Esta vista previa solo funciona en Windows.', 'This preview only works on Windows.'],
   'guest-missing': ['La aplicación no tiene el programa de configuración que necesita para crear el entorno.', 'The application is missing the setup program it needs to create the environment.'],
+  'bad-language': ['El idioma de la página no se pudo usar para la creación.', 'The page\'s language could not be used for creation.'],
 };
 
 /** One correct plain sentence for every journal error code (T5c 6). */
@@ -2025,6 +2026,9 @@ let createUnsettledKeySeen = '';
 let createResumableExpanded = false;
 /** True right after a creation was closed, until the next creation action. */
 let createClosedNoticeOn = false;
+/** Server sends resumable runs oldest first; the page shows the newest ones first, this many
+ * before the show-more button. */
+const CREATE_RESUMABLE_LIMIT = 3;
 
 /** A sensible new name that is not one of the environments already listed. */
 function suggestedCreateName() {
@@ -2144,6 +2148,25 @@ async function actCreate(path, body) {
   return answer;
 }
 
+/** Sends Continue for one reported run and handles the shared response path. */
+async function continueCreateRun(runId) {
+  createStarting = true;
+  let answer = null;
+  try {
+    answer = await actCreate('/api/create/resume', { run: runId, lang });
+  } finally {
+    createStarting = false;
+  }
+  // Only an accepted Continue leaves the form: a refused one must not show an old result.
+  if (answer && answer.ok) {
+    createShowForm = false;
+    createPlanKey = '';
+  }
+  renderCreate();
+  if (answer && answer.ok && create && create.phase === 'running') $('createRunStatus').focus();
+  return answer;
+}
+
 /** The elapsed time while running: the state's own field if a future backend carries one,
  * otherwise whole seconds since this page first saw the run running. */
 function createElapsedSeconds() {
@@ -2172,7 +2195,7 @@ function renderCreateRuns(t) {
     createSettleTickFor = null;
   }
   if (createSettleTickFor && (!unsettled || createSettleTickFor !== unsettled.run)) createSettleTickFor = null;
-  if (resumable.length <= 3) createResumableExpanded = false;
+  if (resumable.length <= CREATE_RESUMABLE_LIMIT) createResumableExpanded = false;
   const key = JSON.stringify([lang, create && create.unsettled, create && create.journalError, resumable,
     createSettleOpenFor, createSettleTickFor, createResumableExpanded]);
   if (key === createRunsKey && $('createRuns').childElementCount) return;
@@ -2180,6 +2203,9 @@ function renderCreateRuns(t) {
   const box = $('createRuns');
   const oldActive = box.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = oldActive ? oldActive.dataset.focusKey || oldActive.id : null;
+  const oldCard = oldActive ? oldActive.closest('.createUnsettled, .createResumableItem') : null;
+  const oldCardKind = oldCard ? (oldCard.classList.contains('createUnsettled') ? 'createUnsettled' : 'createResumableItem') : null;
+  const oldCardRun = oldCard ? oldCard.dataset.run : null;
   box.replaceChildren();
   if (!create) return;
   if (create.journalError) {
@@ -2192,6 +2218,7 @@ function renderCreateRuns(t) {
   if (unsettled) {
     const card = document.createElement('div');
     card.className = 'createCard createUnsettled';
+    card.tabIndex = -1;
     card.dataset.run = unsettled.run;
     card.setAttribute('role', 'group');
     card.setAttribute('aria-label', t.createUnsettled(unsettled.distro));
@@ -2300,13 +2327,15 @@ function renderCreateRuns(t) {
       hint.textContent = t.createContinueGoesOn;
       box.append(hint);
     }
+    // The server sends resumable runs oldest first; the page lists newest first.
     const ordered = resumable.slice().reverse();
-    const shown = createResumableExpanded ? ordered : ordered.slice(0, 3);
+    const shown = createResumableExpanded ? ordered : ordered.slice(0, CREATE_RESUMABLE_LIMIT);
     const list = document.createElement('ul');
     list.className = 'createResumableList';
     for (const run of shown) {
       const item = document.createElement('li');
       item.className = 'createResumableItem';
+      item.tabIndex = -1;
       item.dataset.run = run.run;
       const text = document.createElement('p');
       text.className = 'createResumableText';
@@ -2331,7 +2360,7 @@ function renderCreateRuns(t) {
       list.append(item);
     }
     box.append(list);
-    if (ordered.length > 3) {
+    if (ordered.length > CREATE_RESUMABLE_LIMIT) {
       const more = document.createElement('button');
       more.type = 'button';
       more.className = 'createShowMore';
@@ -2343,12 +2372,16 @@ function renderCreateRuns(t) {
   }
   if (focusKey) {
     const target = Array.from(box.querySelectorAll('[data-focus-key]'))
-      .find((node) => node.dataset.focusKey === focusKey || node.id === focusKey);
+      .find((node) => node.dataset.focusKey === focusKey);
     if (target && !target.disabled) target.focus();
     else {
-      // The focused control turned disabled or left: keep the keyboard in the same card.
-      const near = box.querySelector('input[data-create-tick]') || box.querySelector('button:not(:disabled)');
-      if (near) near.focus();
+      // The focused control turned disabled or left: keep the keyboard in the same card (its
+      // tick, else the card itself), or on the section title when there is no such card.
+      // Never on another environment's button: one Enter there would continue it.
+      const sameCard = oldCard && Array.from(box.querySelectorAll('.createUnsettled, .createResumableItem'))
+        .find((node) => node.classList.contains(oldCardKind) && node.dataset.run === oldCardRun);
+      const tick = sameCard && sameCard.querySelector('input[data-create-tick]');
+      (tick || sameCard || $('createTitle')).focus();
     }
   }
 }
@@ -2610,7 +2643,7 @@ $('createStart').addEventListener('click', async () => {
   createShowForm = false;
   clearCreateConsent();
   try {
-    await actCreate('/api/create/start', { planId: preview.planId });
+    await actCreate('/api/create/start', { planId: preview.planId, lang });
   } finally {
     createStarting = false;
   }
@@ -2689,42 +2722,16 @@ $('createRuns').addEventListener('click', async (event) => {
     const unsettled = create.unsettled;
     if (!unsettled || unsettled.run !== runId || !unsettled.canResume || unsettled.needsRemoval) return;
     if (createStarting) return;
-    createStarting = true;
     createSettleOpenFor = null;
     createSettleTickFor = null;
-    let answer = null;
-    try {
-      answer = await actCreate('/api/create/resume', { run: runId });
-    } finally {
-      createStarting = false;
-    }
-    // Only an accepted Continue leaves the form: a refused one must not show an old result.
-    if (answer && answer.ok) {
-      createShowForm = false;
-      createPlanKey = '';
-    }
-    renderCreate();
-    if (answer && answer.ok && create && create.phase === 'running') $('createRunStatus').focus();
+    await continueCreateRun(runId);
     return;
   }
   if (action === 'continue-resumable') {
     if (create.unsettled) return;
     if (!(create.resumable || []).some((run) => run.run === runId)) return;
     if (createStarting) return;
-    createStarting = true;
-    let answer = null;
-    try {
-      answer = await actCreate('/api/create/resume', { run: runId });
-    } finally {
-      createStarting = false;
-    }
-    // Only an accepted Continue leaves the form: a refused one must not show an old result.
-    if (answer && answer.ok) {
-      createShowForm = false;
-      createPlanKey = '';
-    }
-    renderCreate();
-    if (answer && answer.ok && create && create.phase === 'running') $('createRunStatus').focus();
+    await continueCreateRun(runId);
     return;
   }
   if (action === 'confirm-close') {

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App as BackupApp, Drive, Glue as BackupGlue, Request};
-use win_wsl_manager::create_ui::App;
+use win_wsl_manager::create_ui::{creation_ending, App, Glue as CreateGlue};
 use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
-use win_wsl_manager::{may_close, Busy};
+use win_wsl_manager::{may_close, Busy, CreationEnding};
 use win_wsl_manager_engine::analysis::ANALYSIS_SCRIPT;
 use win_wsl_manager_engine::guest::GUEST_INSTALL_PATH;
 use win_wsl_manager_engine::host::{ElevatedError, Executor, Host, Registered, RunState};
@@ -493,6 +493,9 @@ impl Drop for Temp {
     }
 }
 
+/// What the notification glue recorded: one entry per run end, with the language.
+type Notes = Arc<Mutex<Vec<(CreationEnding, String)>>>;
+
 struct Fixture {
     _temp: Temp,
     app: Arc<App>,
@@ -502,6 +505,7 @@ struct Fixture {
     fake: Arc<Fake>,
     busy: Arc<Busy>,
     journal: PathBuf,
+    notes: Notes,
 }
 
 fn fixture(name: &str) -> Fixture {
@@ -512,7 +516,15 @@ fn fixture(name: &str) -> Fixture {
     let fake = Arc::new(Fake::default());
     let busy = Busy::shared();
     let journal = base.join("host-journal");
-    let app = Arc::new(App::new(fake.clone(), busy.clone(), GUEST_BYTES.to_vec(), Some(journal.clone())));
+    let notes: Notes = Arc::new(Mutex::new(Vec::new()));
+    let recorded = notes.clone();
+    let app = Arc::new(App::new(
+        fake.clone(),
+        busy.clone(),
+        CreateGlue { notify: Arc::new(move |end, lang| recorded.lock().unwrap().push((end, lang.to_string()))) },
+        GUEST_BYTES.to_vec(),
+        Some(journal.clone()),
+    ));
     let analysis = Arc::new(AnalysisApp::new(fake.clone(), busy.clone()));
     let install = Arc::new(InstallApp::new(
         fake.clone(),
@@ -533,7 +545,7 @@ fn fixture(name: &str) -> Fixture {
         PathBuf::from(r"C:\WinWslManager\wwm.exe"),
         busy.clone(),
     ));
-    Fixture { _temp: temp, app, analysis, backup, install, fake, busy, journal }
+    Fixture { _temp: temp, app, analysis, backup, install, fake, busy, journal, notes }
 }
 
 fn get(app: &App) -> (u16, String) {
@@ -617,32 +629,56 @@ fn wait_started(gate: &Arc<(AtomicBool, AtomicBool)>) {
     }
 }
 
+/// Waits with a deadline for the notification callback, which runs after the phase change
+/// the poll already saw; returns once the expected entries are all there and none extra.
+fn wait_notes(notes: &Notes, expected: &[(CreationEnding, &str)], what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let want: Vec<(CreationEnding, String)> = expected.iter().map(|(end, lang)| (*end, lang.to_string())).collect();
+    loop {
+        let got = notes.lock().unwrap().clone();
+        if got.len() >= want.len() {
+            assert_eq!(got, want, "{what}");
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: the notification never arrived: {got:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn plan_id(json: &str) -> String {
     field(json, "planId").expect("the ready preview carries planId")
 }
 
-fn start_plan(app: &App, id: &str) -> (u16, String) {
+fn start_plan_lang(app: &App, id: &str, lang: &str) -> (u16, String) {
     post(
         app,
         "/api/create/start",
-        &format!("{{\"planId\":\"{id}\"}}"),
+        &format!("{{\"planId\":\"{id}\",\"lang\":\"{lang}\"}}"),
         Some(&token(app)),
         Some("http://wwm.localhost"),
     )
+}
+
+fn start_plan(app: &App, id: &str) -> (u16, String) {
+    start_plan_lang(app, id, "es")
 }
 
 fn cancel(app: &App) -> (u16, String) {
     post(app, "/api/create/cancel", "{}", Some(&token(app)), Some("http://wwm.localhost"))
 }
 
-fn resume_run(app: &App, run: &str) -> (u16, String) {
+fn resume_run_lang(app: &App, run: &str, lang: &str) -> (u16, String) {
     post(
         app,
         "/api/create/resume",
-        &format!("{{\"run\":\"{run}\"}}"),
+        &format!("{{\"run\":\"{run}\",\"lang\":\"{lang}\"}}"),
         Some(&token(app)),
         Some("http://wwm.localhost"),
     )
+}
+
+fn resume_run(app: &App, run: &str) -> (u16, String) {
+    resume_run_lang(app, run, "es")
 }
 
 fn settle_run(app: &App, run: &str, ack: bool) -> (u16, String) {
@@ -724,7 +760,7 @@ fn the_routes_are_guarded_and_start_nothing() {
     assert!(json.contains("\"preview\":null") && json.contains("\"error\":null"), "{json}");
     assert!(f.fake.probes().is_empty(), "a guarded request probed: {:?}", f.fake.probes());
     // The changing routes share the guard; apply, close and remove do not exist.
-    let start_body = "{\"planId\":\"x\"}";
+    let start_body = "{\"planId\":\"x\",\"lang\":\"es\"}";
     let (status, body) = post(&f.app, "/api/create/start", start_body, Some("wrong"), None);
     assert_eq!((status, body.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
     let (status, body) = post(&f.app, "/api/create/cancel", "{}", Some(&t), Some("http://evil.example"));
@@ -1118,8 +1154,8 @@ fn start_refuses_extra_wrong_stale_blocked_and_guarded_bodies_before_host_or_sta
         let (status, answer) = post(&f.app, "/api/create/start", body, Some("wrong"), Some("http://wwm.localhost"));
         assert_eq!((status, answer.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
     };
-    reject_guard(&format!("{{\"planId\":\"{first}\"}}"));
-    let big = format!("{{\"planId\":\"{}\",\"pad\":\"{}\"}}", first, "x".repeat(16_000));
+    reject_guard(&format!("{{\"planId\":\"{first}\",\"lang\":\"es\"}}"));
+    let big = format!("{{\"planId\":\"{}\",\"lang\":\"es\",\"pad\":\"{}\"}}", first, "x".repeat(16_000));
     let (status, answer) = post(&f.app, "/api/create/start", &big, Some(&t), None);
     assert_eq!((status, answer.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
     let reject = |body: &str| {
@@ -1127,19 +1163,25 @@ fn start_refuses_extra_wrong_stale_blocked_and_guarded_bodies_before_host_or_sta
         assert_eq!(answer, "{\"ok\":false,\"code\":\"invalid-request\"}", "{body}: {answer}");
     };
     for body in [
-        format!("{{\"planId\":\"{first}\",\"extra\":1}}"),
-        format!("{{\"planId\":\"{first}\",\"planId\":\"{first}\"}}"),
-        format!("{{\"planId\":\"{first}\",\"name\":\"wwm-lab\"}}"),
+        format!("{{\"planId\":\"{first}\",\"lang\":\"es\",\"extra\":1}}"),
+        format!("{{\"planId\":\"{first}\",\"lang\":\"es\",\"name\":\"wwm-lab\"}}"),
+        format!("{{\"planId\":\"{first}\",\"planId\":\"{first}\",\"lang\":\"es\"}}"),
+        format!("{{\"planId\":\"{first}\",\"lang\":\"es\",\"lang\":\"en\"}}"),
+        format!("{{\"planId\":\"{first}\"}}"),
+        "{\"lang\":\"es\"}".into(),
         "{\"name\":\"wwm-lab\"}".into(),
-        "{\"planId\":123}".into(),
-        "{\"planId\":[\"x\"]}".into(),
-        format!("{{\"planId\":\"{first}\"}} trailing"),
+        "{\"planId\":123,\"lang\":\"es\"}".into(),
+        format!("{{\"planId\":\"{first}\",\"lang\":true}}"),
+        format!("{{\"planId\":\"[\"x\"]\",\"lang\":\"es\"}}"),
+        format!("{{\"planId\":\"{first}\",\"lang\":\"es\"}} trailing"),
         "{}".into(),
         "".into(),
     ] {
         reject(&body);
     }
-    let (_, answer) = post(&f.app, "/api/create/start", "{\"planId\":\"x\"}", Some(&t), Some("http://wwm.localhost"));
+    let (_, answer) = post(&f.app, "/api/create/start", &format!("{{\"planId\":\"{first}\",\"lang\":\"fr\"}}"), Some(&t), Some("http://wwm.localhost"));
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"bad-language\"}");
+    let (_, answer) = post(&f.app, "/api/create/start", &format!("{{\"planId\":\"x\",\"lang\":\"es\"}}"), Some(&t), Some("http://wwm.localhost"));
     assert_eq!(answer, "{\"ok\":false,\"code\":\"preview-stale\"}");
     // A different finished preview makes the old id stale and keeps the shown one.
     let other = ready(&f.app, "other-lab");
@@ -1461,12 +1503,18 @@ fn close_refuses_while_creating_and_an_accepted_close_is_withdrawn_both_ways() {
 #[test]
 fn without_a_journal_folder_nothing_starts() {
     let f = fixture("no-journal");
-    let app = App::new(f.fake.clone(), f.busy.clone(), GUEST_BYTES.to_vec(), None);
+    let app = App::new(
+        f.fake.clone(),
+        f.busy.clone(),
+        CreateGlue { notify: Arc::new(|_, _| ()) },
+        GUEST_BYTES.to_vec(),
+        None,
+    );
     let t = token(&app);
     assert_eq!(post(&app, "/api/create/preview", r#"{"name":"lab"}"#, Some(&t), None).1, r#"{"ok":true}"#);
     let shown = poll(&app, &["ready"], 5);
     let plan_id = field(&shown, "planId").unwrap();
-    let body = format!("{{\"planId\":\"{plan_id}\"}}");
+    let body = format!("{{\"planId\":\"{plan_id}\",\"lang\":\"es\"}}");
     let answer = post(&app, "/api/create/start", &body, Some(&t), None).1;
     assert_eq!(answer, r#"{"ok":false,"code":"no-state-folder"}"#);
     // The preview stays shown, nothing ran and the busy place is free.
@@ -1691,16 +1739,22 @@ fn wrong_settled_and_removal_incomplete_run_ids_are_refused_without_side_effects
     assert_eq!(resume_run(&f.app, "run-9999999999999-1-1").1, "{\"ok\":false,\"code\":\"not-unsettled\"}");
     let t = token(&f.app);
     for body in [
-        format!("{{\"run\":\"{run}\",\"extra\":1}}"),
-        format!("{{\"run\":\"{run}\",\"run\":\"{run}\"}}"),
-        format!("{{\"planId\":\"{run}\"}}"),
-        "{\"run\":123}".to_string(),
+        format!("{{\"run\":\"{run}\",\"lang\":\"es\",\"extra\":1}}"),
+        format!("{{\"run\":\"{run}\",\"lang\":\"es\",\"run\":\"{run}\"}}"),
+        format!("{{\"run\":\"{run}\",\"lang\":\"es\",\"lang\":\"en\"}}"),
+        format!("{{\"planId\":\"{run}\",\"lang\":\"es\"}}"),
+        format!("{{\"run\":\"{run}\"}}"),
+        "{\"lang\":\"es\"}".to_string(),
+        "{\"run\":123,\"lang\":\"es\"}".to_string(),
+        format!("{{\"run\":\"{run}\",\"lang\":1}}"),
         "{}".to_string(),
-        format!("{{\"run\":\"{run}\"}} trailing"),
+        format!("{{\"run\":\"{run}\",\"lang\":\"es\"}} trailing"),
     ] {
         let answer = post(&f.app, "/api/create/resume", &body, Some(&t), Some("http://wwm.localhost")).1;
         assert_eq!(answer, "{\"ok\":false,\"code\":\"invalid-request\"}", "{body}");
     }
+    let answer = post(&f.app, "/api/create/resume", &format!("{{\"run\":\"{run}\",\"lang\":\"fr\"}}"), Some(&t), Some("http://wwm.localhost")).1;
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"bad-language\"}");
     assert_eq!(f.fake.probes().len(), probes);
     assert_eq!(f.fake.mutations().len(), mutations);
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -1951,7 +2005,7 @@ fn extra_probes_without_preview_concurrent_starts_stale_host_and_busy_while_crea
         let barrier = barrier.clone();
         threads.push(std::thread::spawn(move || {
             barrier.wait();
-            post(&app, "/api/create/start", &format!("{{\"planId\":\"{id}\"}}"), Some(&t), Some("http://wwm.localhost")).1
+            post(&app, "/api/create/start", &format!("{{\"planId\":\"{id}\",\"lang\":\"es\"}}"), Some(&t), Some("http://wwm.localhost")).1
         }));
     }
     let answers: Vec<String> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
@@ -2445,4 +2499,452 @@ fn continuing_an_unowned_run_changes_nothing_and_closing_forgets_its_ending() {
     assert!(closed.contains("\"phase\":\"idle\""), "{closed}");
     assert!(!closed.contains(&run), "{closed}");
     assert_eq!(f.fake.mutations().len(), before);
+}
+
+
+// --- T5c unit 5: creation end notification and strict language bodies ---------------
+
+/// The pure decision of how a creation ended, from state, code and whether the run had the
+/// distro step. Uncertain elevation is never "restart needed".
+#[test]
+fn creation_ending_has_exactly_five_endings_and_never_overclaims() {
+    use win_wsl_manager_engine::host::RunState as S;
+    assert_eq!(creation_ending(Some(S::Done), None, true), CreationEnding::Created);
+    assert_eq!(creation_ending(Some(S::Done), None, false), CreationEnding::PlatformReady);
+    assert_eq!(creation_ending(Some(S::PendingRestart), Some("pending-restart"), true), CreationEnding::RestartNeeded);
+    assert_eq!(creation_ending(Some(S::PendingRestart), None, false), CreationEnding::RestartNeeded);
+    assert_eq!(creation_ending(Some(S::Cancelled), None, true), CreationEnding::Cancelled);
+    // An uncertain elevation is "anything else", never restart needed.
+    assert_eq!(
+        creation_ending(Some(S::PendingRestart), Some("elevation-ambiguous"), false),
+        CreationEnding::NotFinished
+    );
+    for (state, code, had_distro) in [
+        (Some(S::Partial), Some("command-failed"), true),
+        (Some(S::Interrupted), Some("elevation-ambiguous"), true),
+        (Some(S::Uncertain), Some("distro-unowned"), false),
+        (Some(S::RemovalIncomplete), Some("removal-incomplete"), true),
+        (Some(S::Closed), None, false),
+        (Some(S::Removed), None, true),
+        (Some(S::Done), Some("internal-error"), true),
+        (Some(S::Cancelled), Some("internal-error"), true),
+        (Some(S::PendingRestart), Some("command-failed"), true),
+        (None, Some("internal-error"), true),
+        (None, None, false),
+    ] {
+        assert_eq!(
+            creation_ending(state, code, had_distro),
+            CreationEnding::NotFinished,
+            "{state:?} {code:?} {had_distro}"
+        );
+    }
+}
+
+#[test]
+fn each_of_the_five_creation_endings_notifies_once_in_the_page_language() {
+    // Created.
+    let f = fixture("note-created");
+    let shown = ready(&f.app, "wwm-lab");
+    assert_eq!(start_plan_lang(&f.app, &plan_id(&shown), "es").1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::Created, "es")], "created");
+    // Polling and waiting do not produce a second notification for the same run.
+    let _ = get(&f.app);
+    let _ = get(&f.app);
+    std::thread::sleep(Duration::from_millis(60));
+    wait_notes(&f.notes, &[(CreationEnding::Created, "es")], "created once");
+
+    // Platform ready only: done without the distro step, after a resume in English.
+    let f = fixture("note-platform");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.elevated_error(ElevatedError::ambiguous(Some(258), "SECRET_RAW_ELEVATION detail"));
+    assert_eq!(start_plan_lang(&f.app, &plan_id(&shown), "es").1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"interrupted\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::NotFinished, "es")], "uncertain elevation start");
+    let run = finished_run(&done);
+    f.fake.wsl_ready();
+    assert_eq!(resume_run_lang(&f.app, &run, "en").1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    assert!(done.contains("\"freshPreviewRequired\":true"), "{done}");
+    wait_notes(
+        &f.notes,
+        &[(CreationEnding::NotFinished, "es"), (CreationEnding::PlatformReady, "en")],
+        "platform ready only",
+    );
+
+    // Restart needed.
+    let f = fixture("note-restart");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    assert_eq!(start_plan_lang(&f.app, &plan_id(&shown), "en").1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"pending-restart\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::RestartNeeded, "en")], "restart needed");
+
+    // Cancelled: the cancel request itself does not notify; the run end does, once.
+    let f = fixture("note-cancelled");
+    let shown = ready(&f.app, "wwm-lab");
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(start_plan_lang(&f.app, &plan_id(&shown), "es").1, "{\"ok\":true}");
+    wait_started(&g);
+    assert!(f.notes.lock().unwrap().is_empty(), "the running run notified early");
+    assert_eq!(cancel(&f.app).1, "{\"ok\":true,\"requested\":true}");
+    assert!(f.notes.lock().unwrap().is_empty(), "a cancel request notified by itself");
+    g.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"cancelled\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::Cancelled, "es")], "cancelled");
+
+    // Anything else: a partial run is not finished.
+    let f = fixture("note-partial");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_delivery();
+    assert_eq!(start_plan_lang(&f.app, &plan_id(&shown), "en").1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"partial\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::NotFinished, "en")], "partial");
+}
+
+#[test]
+fn uncertain_elevation_engine_errors_and_panics_notify_once_as_not_finished() {
+    // Uncertain elevation, both when it starts and when it is resumed, is not restart needed.
+    let f = fixture("note-elevation");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.elevated_error(ElevatedError::ambiguous(Some(258), "SECRET_RAW_ELEVATION detail"));
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"interrupted\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::NotFinished, "es")], "uncertain elevation start");
+    let run = finished_run(&done);
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"pending-restart\""), "{done}");
+    assert!(done.contains("\"code\":\"elevation-ambiguous\""), "{done}");
+    wait_notes(
+        &f.notes,
+        &[(CreationEnding::NotFinished, "es"), (CreationEnding::NotFinished, "es")],
+        "uncertain elevation resume",
+    );
+    assert!(f.notes.lock().unwrap().iter().all(|(end, _)| *end != CreationEnding::RestartNeeded));
+    assert_eq!(f.fake.elevated_calls(), 1);
+
+    // An engine error after an accepted start notifies once as not finished.
+    let f = fixture("note-engine-error");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.existing("wwm-lab");
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"phase\":\"error\""), "{done}");
+    assert!(done.contains("\"code\":\"plan-blocked\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::NotFinished, "es")], "engine error");
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+
+    // A panic during an accepted run notifies once as not finished.
+    let f = fixture("note-panic");
+    let shown = ready(&f.app, "wwm-lab");
+    let panic_gate = gate();
+    f.fake.console_gate(panic_gate.clone());
+    f.fake.panic_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    wait_started(&panic_gate);
+    panic_gate.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"code\":\"internal-error\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::NotFinished, "es")], "panic");
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+}
+
+#[test]
+fn previews_refusals_cancel_requests_and_settle_never_notify() {
+    let f = fixture("note-none");
+    let _shown = ready(&f.app, "wwm-lab");
+    assert!(f.notes.lock().unwrap().is_empty(), "a preview notified");
+    let t = token(&f.app);
+    // Refused start bodies.
+    let (_, answer) = post(&f.app, "/api/create/start", "{\"planId\":\"x\"}", Some(&t), Some("http://wwm.localhost"));
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"invalid-request\"}");
+    let (_, answer) = post(&f.app, "/api/create/start", "{\"planId\":\"x\",\"lang\":\"fr\"}", Some(&t), Some("http://wwm.localhost"));
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"bad-language\"}");
+    // Busy refusal.
+    assert!(f.busy.claim("backup"));
+    let shown = get(&f.app).1;
+    let id = plan_id(&shown);
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":false,\"code\":\"busy\"}");
+    f.busy.release("backup");
+    // Spawn failure: no run started, so nothing to notify.
+    f.app.set_spawn_failure(true);
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":false,\"code\":\"internal-error\"}");
+    f.app.set_spawn_failure(false);
+    // Stale start.
+    let (_, answer) = post(&f.app, "/api/create/start", "{\"planId\":\"other\",\"lang\":\"es\"}", Some(&t), Some("http://wwm.localhost"));
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"preview-stale\"}");
+    // Refused resume.
+    assert_eq!(resume_run(&f.app, "run-0000000000000-0-0").1, "{\"ok\":false,\"code\":\"not-unsettled\"}");
+    assert!(f.notes.lock().unwrap().is_empty(), "a refusal or preview notified");
+
+    // Settle never notifies.
+    let f = fixture("note-settle");
+    craft_unsettled(&f.journal);
+    let run = "run-0000000000000-0-0";
+    assert_eq!(settle_run(&f.app, run, true).1, "{\"ok\":true}");
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(f.notes.lock().unwrap().is_empty(), "settle notified");
+}
+
+/// Builds a standalone creation App with the notification callback the test chooses.
+fn standalone(name: &str, notify: Arc<dyn Fn(CreationEnding, &str) + Send + Sync>) -> (Temp, Arc<Fake>, Arc<Busy>, PathBuf, Arc<App>) {
+    let base = std::env::temp_dir().join(format!("wwm-create-ui-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let temp = Temp(base.clone());
+    let fake = Arc::new(Fake::default());
+    let busy = Busy::shared();
+    let journal = base.join("host-journal");
+    let app = Arc::new(App::new(fake.clone(), busy.clone(), CreateGlue { notify }, GUEST_BYTES.to_vec(), Some(journal.clone())));
+    (temp, fake, busy, journal, app)
+}
+
+#[test]
+fn the_notifier_runs_with_the_final_state_visible_and_busy_free() {
+    let base = std::env::temp_dir().join(format!("wwm-create-ui-{}-note-moment", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let _temp = Temp(base.clone());
+    let fake = Arc::new(Fake::default());
+    let busy = Busy::shared();
+    let journal = base.join("host-journal");
+    let slot: Arc<Mutex<Option<Arc<App>>>> = Arc::new(Mutex::new(None));
+    let seen: Arc<Mutex<Vec<(CreationEnding, String, bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let slot_cb = slot.clone();
+    let seen_cb = seen.clone();
+    let busy_cb = busy.clone();
+    let notify: Arc<dyn Fn(CreationEnding, &str) + Send + Sync> = Arc::new(move |end, lang| {
+        let app = slot_cb.lock().unwrap().clone().expect("the app was set before the run");
+        let (_, json) = get(&app);
+        let state_visible = json.contains("\"phase\":\"finished\"")
+            && json[best_finished_at(&json)..].contains("\"state\":\"done\"");
+        let busy_free = busy_cb.claim("probe");
+        if busy_free {
+            busy_cb.release("probe");
+        }
+        seen_cb.lock().unwrap().push((end, lang.to_string(), state_visible, busy_free));
+    });
+    let app = Arc::new(App::new(
+        fake.clone(),
+        busy.clone(),
+        CreateGlue { notify },
+        GUEST_BYTES.to_vec(),
+        Some(journal.clone()),
+    ));
+    *slot.lock().unwrap() = Some(app.clone());
+    let shown = ready(&app, "wwm-lab");
+    assert_eq!(start_plan_lang(&app, &plan_id(&shown), "es").1, "{\"ok\":true}");
+    let done = poll(&app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the notifier never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got, vec![(CreationEnding::Created, "es".to_string(), true, true)]);
+}
+
+/// Finds the `finished` field in the state JSON, or the end when it is absent.
+fn best_finished_at(json: &str) -> usize {
+    json.find("\"finished\":").unwrap_or(json.len())
+}
+
+#[test]
+fn a_panicking_notifier_leaves_busy_and_the_final_state_right() {
+    let attempted = Arc::new(AtomicBool::new(false));
+    let attempted_cb = attempted.clone();
+    let notify: Arc<dyn Fn(CreationEnding, &str) + Send + Sync> = Arc::new(move |_, _| {
+        attempted_cb.store(true, Ordering::SeqCst);
+        panic!("SECRET_NOTIFIER_PANIC");
+    });
+    let (_temp, fake, busy, _journal, app) = standalone("note-panic-callback", notify);
+    let shown = ready(&app, "wwm-lab");
+    assert_eq!(start_plan_lang(&app, &plan_id(&shown), "es").1, "{\"ok\":true}");
+    let done = poll(&app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !attempted.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the panicking notifier never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(busy.claim("backup"), "Busy was left held after a panic in the notifier");
+    busy.release("backup");
+    let (_, json) = get(&app);
+    assert!(json.contains("\"phase\":\"finished\""), "{json}");
+    assert!(json[best_finished_at(&json)..].contains("\"state\":\"done\""), "{json}");
+    assert!(!json.contains("SECRET"), "{json}");
+    assert!(app.request_close(), "a panicking notifier left the window unable to close");
+    let _ = fake;
+}
+
+#[test]
+fn strict_start_and_resume_bodies_refuse_missing_wrong_duplicate_and_extra_lang_touching_nothing() {
+    // Start refusals keep the shown preview, the host, the busy place and the notifier untouched.
+    let f = fixture("strict-start-bodies");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    let t = token(&f.app);
+    let before = get(&f.app).1;
+    let (probes, mutations) = (f.fake.probes().len(), f.fake.mutations().len());
+    let cases = [
+        (format!("{{\"planId\":\"{id}\"}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"fr\"}}"), "bad-language"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"ES\"}}"), "bad-language"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"\"}}"), "bad-language"),
+        (format!("{{\"lang\":\"es\"}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":true}}"), "invalid-request"),
+        (format!("{{\"planId\":1,\"lang\":\"es\"}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"planId\":\"{id}\",\"lang\":\"es\"}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"es\",\"lang\":\"en\"}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"es\",\"extra\":1}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"es\",\"name\":\"x\"}}"), "invalid-request"),
+        (format!("{{\"planId\":\"{id}\",\"lang\":\"es\"}} trailing"), "invalid-request"),
+    ];
+    for (body, code) in &cases {
+        let (_, answer) = post(&f.app, "/api/create/start", body, Some(&t), Some("http://wwm.localhost"));
+        assert_eq!(answer, format!("{{\"ok\":false,\"code\":\"{code}\"}}"), "{body}");
+        assert_eq!(get(&f.app).1, before, "a refused start body changed the state: {body}");
+        assert_eq!(f.fake.probes().len(), probes, "a refused start body probed: {body}");
+        assert_eq!(f.fake.mutations().len(), mutations, "a refused start body mutated: {body}");
+        assert!(f.notes.lock().unwrap().is_empty(), "a refused start body notified: {body}");
+        assert!(f.busy.claim("backup"));
+        f.busy.release("backup");
+    }
+    // The accepted form works in either key order and sends its language.
+    let (_, answer) = post(
+        &f.app,
+        "/api/create/start",
+        &format!("{{\"lang\":\"en\",\"planId\":\"{id}\"}}"),
+        Some(&t),
+        Some("http://wwm.localhost"),
+    );
+    assert_eq!(answer, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    wait_notes(&f.notes, &[(CreationEnding::Created, "en")], "reversed key order start");
+
+    // Resume refusals keep the unsettled run, its journal bytes, the host, Busy and the notifier.
+    let f = fixture("strict-resume-bodies");
+    craft_unsettled(&f.journal);
+    let run = "run-0000000000000-0-0";
+    let path = run_journal(&f, run);
+    let journal_before = fs::read(&path).unwrap();
+    let before = get(&f.app).1;
+    let t = token(&f.app);
+    let (probes, mutations) = (f.fake.probes().len(), f.fake.mutations().len());
+    let cases = [
+        (format!("{{\"run\":\"{run}\"}}"), "invalid-request"),
+        (format!("{{\"run\":\"{run}\",\"lang\":\"fr\"}}"), "bad-language"),
+        (format!("{{\"run\":\"{run}\",\"lang\":\"EN\"}}"), "bad-language"),
+        (format!("{{\"run\":\"{run}\",\"lang\":null}}"), "invalid-request"),
+        (format!("{{\"lang\":\"es\"}}"), "invalid-request"),
+        (format!("{{\"run\":\"{run}\",\"run\":\"{run}\",\"lang\":\"es\"}}"), "invalid-request"),
+        (format!("{{\"run\":\"{run}\",\"lang\":\"es\",\"lang\":\"en\"}}"), "invalid-request"),
+        (format!("{{\"run\":\"{run}\",\"lang\":\"es\",\"extra\":1}}"), "invalid-request"),
+        (format!("{{\"run\":\"{run}\",\"lang\":\"es\",\"lang\":\"es\"}}"), "invalid-request"),
+        (format!("{{\"run\":\"{run}\",\"lang\":\"es\"}} trailing"), "invalid-request"),
+    ];
+    for (body, code) in &cases {
+        let (_, answer) = post(&f.app, "/api/create/resume", body, Some(&t), Some("http://wwm.localhost"));
+        assert_eq!(answer, format!("{{\"ok\":false,\"code\":\"{code}\"}}"), "{body}");
+        assert_eq!(get(&f.app).1, before, "a refused resume body changed the state: {body}");
+        assert_eq!(fs::read(&path).unwrap(), journal_before, "a refused resume changed the journal: {body}");
+        assert_eq!(f.fake.probes().len(), probes, "a refused resume body probed: {body}");
+        assert_eq!(f.fake.mutations().len(), mutations, "a refused resume body mutated: {body}");
+        assert!(f.notes.lock().unwrap().is_empty(), "a refused resume body notified: {body}");
+        assert!(f.busy.claim("backup"));
+        f.busy.release("backup");
+    }
+}
+
+
+#[test]
+fn a_refused_close_keeps_the_run_ending() {
+    let f = fixture("refused-close-ending");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_distro_create();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let run = finished_run(&done);
+    assert!(done.contains("\"state\":\"uncertain\""), "{done}");
+    let held = Store::open(&f.journal).unwrap().lock().unwrap();
+    let (_, answer) = settle_run(&f.app, &run, true);
+    assert!(answer.contains("\"code\":\"locked\""), "{answer}");
+    drop(held);
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"phase\":\"finished\""), "a refused close dropped the ending: {json}");
+    assert!(json[best_finished_at(&json)..].contains("\"state\":\"uncertain\""), "{json}");
+    assert!(json.contains(&run), "{json}");
+}
+
+#[test]
+fn closing_another_run_keeps_the_ending_and_the_fresh_preview_notice() {
+    let f = fixture("close-other-run-ending");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let run = finished_run(&done);
+    assert!(done.contains("\"state\":\"pending-restart\""), "{done}");
+    f.fake.wsl_ready();
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    assert!(done.contains("\"freshPreviewRequired\":true"), "{done}");
+    craft_unsettled(&f.journal);
+    let other = "run-0000000000000-0-0";
+    assert_eq!(settle_run(&f.app, other, true).1, "{\"ok\":true}");
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"phase\":\"finished\""), "closing another run dropped the ending: {json}");
+    assert!(json.contains("\"freshPreviewRequired\":true"), "{json}");
+    assert!(json[best_finished_at(&json)..].contains("\"state\":\"done\""), "{json}");
+    assert!(json.contains(&run), "{json}");
+}
+
+
+#[test]
+fn two_resumable_runs_are_listed_oldest_first_for_the_page_to_reverse() {
+    let f = fixture("resumable-order");
+    let shown = ready(&f.app, "oldest-lab");
+    f.fake.fail_delivery();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let oldest = finished_run(&done);
+    assert!(done.contains("\"state\":\"partial\""), "{done}");
+    let shown = ready(&f.app, "newest-lab");
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let newest = finished_run(&done);
+    assert!(done.contains("\"state\":\"partial\""), "{done}");
+    assert_ne!(oldest, newest);
+    let (_, json) = get(&f.app);
+    let resumable = resumable_json(&json);
+    let oldest_at = resumable
+        .find(&format!("\"run\":\"{oldest}\""))
+        .unwrap_or_else(|| panic!("the oldest run is missing: {resumable}"));
+    let newest_at = resumable
+        .find(&format!("\"run\":\"{newest}\""))
+        .unwrap_or_else(|| panic!("the newest run is missing: {resumable}"));
+    assert!(oldest_at < newest_at, "the state must list resumable runs oldest first: {resumable}");
+    let oldest_name = resumable.find("\"distro\":\"oldest-lab\"").unwrap();
+    let newest_name = resumable.find("\"distro\":\"newest-lab\"").unwrap();
+    assert!(oldest_name < newest_name, "{resumable}");
 }

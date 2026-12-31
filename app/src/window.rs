@@ -17,9 +17,9 @@ use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App, Drive, Glue, Request, RunEnd};
-use win_wsl_manager::create_ui::App as CreateApp;
+use win_wsl_manager::create_ui::{App as CreateApp, Glue as CreateGlue};
 use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
-use win_wsl_manager::{balloon_text, may_close, Busy, Notice};
+use win_wsl_manager::{balloon_text, creation_balloon_text, may_close, Busy, CreationEnding, Notice};
 use win_wsl_manager_engine::host::{Host, RealHost};
 use wry::http::Response;
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
@@ -179,13 +179,12 @@ fn icon_handle() -> *mut std::ffi::c_void {
 
 /// Adds the tray icon with the balloon, or updates the one already there: two runs may end
 /// before the user looks at the window again, and there must never be a second icon (V9b).
-fn show_tray(window: &Mutex<Option<isize>>, end: RunEnd, lang: &str, tray: &Mutex<bool>, notice: Notice) {
+fn show_tray_text(window: &Mutex<Option<isize>>, title: &str, body: &str, tray: &Mutex<bool>) {
     // Held during the call: the window may be taking the icon away at this very moment. Both
     // functions lock the icon first and the handle second.
     let mut shown = tray.lock().unwrap_or_else(PoisonError::into_inner);
     // A window that closed meanwhile gets no icon: nobody would take it away.
     let Some(window) = *window.lock().unwrap_or_else(PoisonError::into_inner) else { return };
-    let (title, body) = balloon_text(notice, end, lang);
     let mut data = NotifyIconDataW {
         cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
         window: window as *mut std::ffi::c_void,
@@ -241,15 +240,15 @@ fn remove_tray(window: &Mutex<Option<isize>>, tray: &Mutex<bool>, closing: bool)
     }
 }
 
-/// The end-of-run notification (V9b, X11): flash the taskbar while the window is not in
-/// front, then the tray icon with the plain result. Reused for the install with its own
-/// words (`notice`), and never called when the window is already in front.
-fn notify_closure(
+/// The end-of-run notification path (V9b, X11, L172.1): flash the taskbar while the window
+/// is not in front, then show one tray balloon with the text for this ending and language.
+/// Never called when the window is already in front.
+fn notify_with<E: Send + Sync + 'static>(
     window_handle: Arc<Mutex<Option<isize>>>,
     tray_shown: Arc<Mutex<bool>>,
-    notice: Notice,
-) -> Arc<dyn Fn(RunEnd, &str) + Send + Sync> {
-    Arc::new(move |end: RunEnd, lang: &str| {
+    text: Arc<dyn Fn(E, &str) -> (&'static str, &'static str) + Send + Sync>,
+) -> Arc<dyn Fn(E, &str) + Send + Sync> {
+    Arc::new(move |end: E, lang: &str| {
         let Some(window) = *window_handle.lock().unwrap() else { return };
         let handle = window as *mut std::ffi::c_void;
         // SAFETY: `handle` is the live window's; both calls only read it.
@@ -268,8 +267,34 @@ fn notify_closure(
             };
             FlashWindowEx(&mut flash);
         }
-        show_tray(&window_handle, end, lang, &tray_shown, notice);
+        let (title, body) = text(end, lang);
+        show_tray_text(&window_handle, title, body, &tray_shown);
     })
+}
+
+/// The backup's and the install's notification words (V9b, X11).
+fn notify_closure(
+    window_handle: Arc<Mutex<Option<isize>>>,
+    tray_shown: Arc<Mutex<bool>>,
+    notice: Notice,
+) -> Arc<dyn Fn(RunEnd, &str) + Send + Sync> {
+    notify_with(
+        window_handle,
+        tray_shown,
+        Arc::new(move |end: RunEnd, lang: &str| balloon_text(notice, end, lang)),
+    )
+}
+
+/// The creation's five plain endings, through the same notification path (L172.2).
+fn create_notify_closure(
+    window_handle: Arc<Mutex<Option<isize>>>,
+    tray_shown: Arc<Mutex<bool>>,
+) -> Arc<dyn Fn(CreationEnding, &str) + Send + Sync> {
+    notify_with(
+        window_handle,
+        tray_shown,
+        Arc::new(|ending: CreationEnding, lang: &str| creation_balloon_text(ending, lang)),
+    )
 }
 
 /// The glue the backup logic needs from Windows. The window handle travels to the run thread
@@ -340,6 +365,7 @@ pub fn open() -> Result<(), String> {
     let create_app = Arc::new(CreateApp::new(
         host.clone(),
         busy.clone(),
+        CreateGlue { notify: create_notify_closure(window_handle.clone(), tray_shown.clone()) },
         win_wsl_manager::embedded_guest::GUEST.to_vec(),
         journal,
     ));

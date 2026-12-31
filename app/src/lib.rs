@@ -90,6 +90,43 @@ pub fn balloon_text(notice: Notice, end: RunEnd, lang: &str) -> (&'static str, &
     }
 }
 
+/// How a creation run ended, for the creation notification's five plain endings (L172.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreationEnding {
+    Created,
+    PlatformReady,
+    RestartNeeded,
+    Cancelled,
+    NotFinished,
+}
+
+/// The creation notification's plain words, in the page's language. The match is exhaustive:
+/// a wildcard could call an unknown ending finished (L172.2). No names, paths or codes travel.
+pub fn creation_balloon_text(ending: CreationEnding, lang: &str) -> (&'static str, &'static str) {
+    let spanish = lang == "es";
+    match (ending, spanish) {
+        (CreationEnding::Created, true) => ("Creación", "El entorno nuevo está listo."),
+        (CreationEnding::PlatformReady, true) => {
+            ("Creación", "WSL2 está listo. Falta crear el entorno: vuelve a la aplicación.")
+        }
+        (CreationEnding::RestartNeeded, true) => ("Creación", "Falta reiniciar Windows para seguir."),
+        (CreationEnding::Cancelled, true) => ("Creación", "La creación se canceló."),
+        (CreationEnding::NotFinished, true) => {
+            ("Creación", "La creación no terminó. Abre la aplicación para ver qué pasó.")
+        }
+        (CreationEnding::Created, false) => ("Creation", "The new environment is ready."),
+        (CreationEnding::PlatformReady, false) => (
+            "Creation",
+            "WSL2 is ready. The environment still has to be created: go back to the application.",
+        ),
+        (CreationEnding::RestartNeeded, false) => ("Creation", "Windows needs to restart to continue."),
+        (CreationEnding::Cancelled, false) => ("Creation", "The creation was cancelled."),
+        (CreationEnding::NotFinished, false) => {
+            ("Creation", "The creation did not finish. Open the application to see what happened.")
+        }
+    }
+}
+
 /// Whether the window may close: the backup is asked first, then creation, then the install. A
 /// refusal asks nobody after it. The backup does not remember an accepted close; creation does,
 /// so it is withdrawn when the install refuses; nothing comes after the install.

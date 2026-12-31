@@ -17,9 +17,10 @@
 //! `POST /api/create/resume` and `POST /api/create/settle` are guarded like the install part:
 //! the page's own origin (or none, since WebView2 may omit it), the per-process token and a
 //! bounded body. The preview body is exactly one JSON object with one `name` string; start
-//! carries exactly `planId`, resume exactly `run`, and settle exactly `run` plus
-//! `acknowledged: true`. Any extra or duplicate key, nested value, malformed JSON, malformed
-//! escape or trailing data is refused before the busy place, the host or the state is touched.
+//! carries exactly `planId` and `lang`, resume exactly `run` and `lang`, and settle exactly
+//! `run` plus `acknowledged: true`. `lang` is only `es` or `en` (`bad-language` otherwise),
+//! and any missing, extra or duplicate key, nested value, malformed JSON, malformed escape or
+//! trailing data is refused before the busy place, the host or the state is touched.
 //! The profile is always `wsl-base` and the release is always `Ubuntu 26.04`
 //! (`provision::RELEASE`). Names are validated before anything probes the host.
 //!
@@ -53,6 +54,9 @@
 //! marks the started step `failed` with its code. `cancel` only sets the engine's
 //! between-steps cancel: a dispatched platform step whose check has not passed keeps the run
 //! `pending-restart`. Closing the window is refused while a creation, resume or settle runs.
+//! When a start or resume ends, the injected notifier receives one of five plain endings and
+//! the page's language once, after Busy is released and the final state is visible and outside
+//! every lock; previews, refusals, cancel requests and settle never notify (L172).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -68,7 +72,7 @@ use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{self, Preparation};
 
 use crate::backup_ui::{json_code, json_reply, ok_json, write_json_string, Request};
-use crate::Busy;
+use crate::{Busy, CreationEnding};
 
 /// The owner name of this part inside the shared busy place.
 const BUSY_OWNER: &str = "create";
@@ -191,6 +195,27 @@ impl StepProgress {
         }
         out.push('}');
         out
+    }
+}
+
+/// What the window's platform brings to the creation logic: the end-of-run notifier.
+pub struct Glue {
+    /// Called once when a start or resume ends, with the plain ending and the page's
+    /// language. Never called for previews, refusals, cancel requests or settle (L172.1-3).
+    pub notify: Arc<dyn Fn(CreationEnding, &str) + Send + Sync>,
+}
+
+/// Decides the five plain creation endings from the run state, its code and whether the run
+/// included the distro step. Exhaustive without wildcard over overclaiming cases: an error
+/// code (including an uncertain elevated install) never reads as finished or as a plain
+/// restart wait.
+pub fn creation_ending(state: Option<RunState>, code: Option<&str>, had_distro: bool) -> CreationEnding {
+    match (state, code) {
+        (Some(RunState::Done), None) if had_distro => CreationEnding::Created,
+        (Some(RunState::Done), None) => CreationEnding::PlatformReady,
+        (Some(RunState::PendingRestart), None | Some("pending-restart")) => CreationEnding::RestartNeeded,
+        (Some(RunState::Cancelled), None) => CreationEnding::Cancelled,
+        _ => CreationEnding::NotFinished,
     }
 }
 
@@ -356,6 +381,64 @@ fn spawn_thread(
 /// malformed escape, control character or trailing data returns `None`.
 fn parse_name_only(text: &str) -> Option<String> {
     parse_string_field(text, "name")
+}
+
+/// Parses an exact two-field body: one JSON object with exactly these two keys, each once,
+/// both string values, with optional JSON whitespace in either key order. Any other key,
+/// duplicate key, missing key, non-string, nested value, malformed escape, control character
+/// or trailing data returns `None`.
+fn parse_pair(text: &str, first: &str, second: &str) -> Option<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    skip_ws(bytes, &mut at);
+    if bytes.get(at).copied() != Some(b'{') {
+        return None;
+    }
+    at += 1;
+    skip_ws(bytes, &mut at);
+    let mut first_value: Option<String> = None;
+    let mut second_value: Option<String> = None;
+    if bytes.get(at).copied() == Some(b'}') {
+        return None;
+    }
+    loop {
+        skip_ws(bytes, &mut at);
+        let key = parse_string(text, &mut at)?;
+        skip_ws(bytes, &mut at);
+        if bytes.get(at).copied() != Some(b':') {
+            return None;
+        }
+        at += 1;
+        skip_ws(bytes, &mut at);
+        let value = parse_string(text, &mut at)?;
+        if key == first {
+            if first_value.is_some() {
+                return None;
+            }
+            first_value = Some(value);
+        } else if key == second {
+            if second_value.is_some() {
+                return None;
+            }
+            second_value = Some(value);
+        } else {
+            return None;
+        }
+        skip_ws(bytes, &mut at);
+        match bytes.get(at).copied() {
+            Some(b',') => at += 1,
+            Some(b'}') => {
+                at += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_ws(bytes, &mut at);
+    if at != bytes.len() {
+        return None;
+    }
+    Some((first_value?, second_value?))
 }
 
 /// Parses the only accepted shape for one string field: exactly one JSON object with that
@@ -545,6 +628,7 @@ pub struct App {
     host: Arc<dyn Host + Send + Sync>,
     token: String,
     busy: Arc<Busy>,
+    glue: Glue,
     shared: Arc<Mutex<Shared>>,
     /// The embedded guest bytes, sent to the new distro over stdin by the engine.
     guest: Vec<u8>,
@@ -571,6 +655,7 @@ impl App {
     pub fn new(
         host: Arc<dyn Host + Send + Sync>,
         busy: Arc<Busy>,
+        glue: Glue,
         guest: Vec<u8>,
         journal: Option<PathBuf>,
     ) -> Self {
@@ -578,6 +663,7 @@ impl App {
             host,
             token: crate::backup_ui::token_of(),
             busy,
+            glue,
             shared: Arc::new(Mutex::new(Shared {
                 phase: Phase::Idle,
                 busy_claimed: false,
@@ -803,9 +889,12 @@ impl App {
         let Some(body) = std::str::from_utf8(request.body).ok() else {
             return json_code("invalid-request");
         };
-        let Some(plan_id) = parse_string_field(body, "planId") else {
+        let Some((plan_id, lang)) = parse_pair(body, "planId", "lang") else {
             return json_code("invalid-request");
         };
+        if lang != "es" && lang != "en" {
+            return json_code("bad-language");
+        }
         let (name, progress) = {
             let mut state = lock(&self.shared);
             if state.closing {
@@ -879,6 +968,7 @@ impl App {
         let busy = self.busy.clone();
         let cache = self.journal_cache.clone();
         let guest = self.guest.clone();
+        let notify = self.glue.notify.clone();
         let apply_gate = self
             .apply_gate
             .lock()
@@ -902,7 +992,7 @@ impl App {
                     &mut created,
                 )
             }));
-            finish_run(&shared, &busy, &cache, &journal, result);
+            finish_run(&shared, &busy, &cache, &journal, result, &notify, &lang);
         });
         if spawned.is_err() {
             let mut state = lock(&self.shared);
@@ -926,9 +1016,12 @@ impl App {
         let Some(body) = std::str::from_utf8(request.body).ok() else {
             return json_code("invalid-request");
         };
-        let Some(run_id) = parse_string_field(body, "run") else {
+        let Some((run_id, lang)) = parse_pair(body, "run", "lang") else {
             return json_code("invalid-request");
         };
+        if lang != "es" && lang != "en" {
+            return json_code("bad-language");
+        }
         {
             let mut state = lock(&self.shared);
             if state.closing {
@@ -997,6 +1090,7 @@ impl App {
         let busy = self.busy.clone();
         let cache = self.journal_cache.clone();
         let guest = self.guest.clone();
+        let notify = self.glue.notify.clone();
         let apply_gate = self
             .apply_gate
             .lock()
@@ -1010,7 +1104,7 @@ impl App {
                 let mut begun = || start_next_step(&shared);
                 executor.resume_windows_begun(&*host, &run_id, &guest, &cancel, &mut observe, &mut begun)
             }));
-            finish_run(&shared, &busy, &cache, &journal, result);
+            finish_run(&shared, &busy, &cache, &journal, result, &notify, &lang);
         });
         if spawned.is_err() {
             let mut state = lock(&self.shared);
@@ -1360,8 +1454,11 @@ fn finish_run(
     cache: &Mutex<JournalCache>,
     journal: &Path,
     result: std::thread::Result<Result<Outcome, StoreError>>,
+    notify: &Arc<dyn Fn(CreationEnding, &str) + Send + Sync>,
+    lang: &str,
 ) {
     let (mut progress, active) = current_run(shared);
+    let had_distro = progress.iter().any(|item| item.id == DISTRO_STEP);
     let mut fresh_preview_required = false;
     let next = match result {
         Ok(Ok(outcome)) => {
@@ -1410,6 +1507,11 @@ fn finish_run(
             }
         }
     };
+    let (ending_state, ending_code) = match &next {
+        Phase::Finished { state, code, .. } => (*state, code.clone()),
+        _ => (None, None),
+    };
+    let ending = creation_ending(ending_state, ending_code.as_deref(), had_distro);
     invalidate_cache(cache);
     let mut state = lock(shared);
     state.phase = next;
@@ -1419,6 +1521,10 @@ fn finish_run(
         state.busy_claimed = false;
         busy.release(BUSY_OWNER);
     }
+    // The notification runs once per run end, only after the final state is visible and
+    // Busy is free, outside every lock (L172.4). A panic in it must not change the end.
+    drop(state);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(ending, lang)));
 }
 
 /// Records one executor event into the running step's progress.

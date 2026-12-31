@@ -15,7 +15,7 @@ use std::time::Duration;
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App as BackupApp, Drive, Glue, Request, RunEnd};
 use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
-use win_wsl_manager::create_ui::App as CreateApp;
+use win_wsl_manager::create_ui::{App as CreateApp, Glue as CreateGlue};
 use win_wsl_manager::{may_close, Busy};
 use win_wsl_manager_engine::analysis::ANALYSIS_SCRIPT;
 use win_wsl_manager_engine::apply::Cancel;
@@ -996,7 +996,7 @@ fn a_refused_close_while_running_does_not_mark_the_install_as_closing() {
     assert_eq!(start_run(&f.install, &preview_id), "{\"ok\":true}");
     wait_started(&console_gate, "the install console");
     // Refused while running: only the page warning, never the accepted-closing flag.
-    assert!(!may_close(&f.backup, &f.install, &CreateApp::new(f.fake.clone(), Busy::shared(), Vec::new(), None)));
+    assert!(!may_close(&f.backup, &f.install, &CreateApp::new(f.fake.clone(), Busy::shared(), CreateGlue { notify: Arc::new(|_, _| ()) }, Vec::new(), None)));
     assert!(get(&f.install).1.contains("\"closeRequested\":true"));
     console_gate.1.store(true, Ordering::SeqCst);
     poll(&f.install, "running", &["finished"], 10);
@@ -1086,7 +1086,7 @@ fn a_refused_close_by_the_backup_does_not_mark_the_install_as_closing() {
     assert_eq!(backup_post("/api/backup/start", &format!("{{\"backupId\":\"{backup_id}\",\"confirm\":true}}")), "{\"ok\":true}");
     wait_started(&export_gate, "the backup export");
     // The window asks the backup first; its refusal must leave the install unmarked.
-    assert!(!may_close(&f.backup, &f.install, &CreateApp::new(f.fake.clone(), Busy::shared(), Vec::new(), None)), "closing was accepted while the backup ran");
+    assert!(!may_close(&f.backup, &f.install, &CreateApp::new(f.fake.clone(), Busy::shared(), CreateGlue { notify: Arc::new(|_, _| ()) }, Vec::new(), None)), "closing was accepted while the backup ran");
     assert!(backup_phase().contains("\"closeRequested\":true"));
     export_gate.1.store(true, Ordering::SeqCst);
     let start = std::time::Instant::now();
