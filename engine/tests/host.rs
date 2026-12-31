@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::guest;
-use win_wsl_manager_engine::host::{detect_host, preview_windows, Executor, Event, Host, RealHost, Registered, Removal, RunState};
+use win_wsl_manager_engine::host::{detect_host, preview_windows, ElevatedError, Executor, Event, Host, RealHost, Registered, Removal, RunState};
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{prepare, probe_host, Preparation};
 use win_wsl_manager_engine::run_cli;
@@ -72,8 +72,10 @@ struct Inner {
     online_registered: RefCell<Vec<(String, String)>>,
     /// After a clean install, substitute this prior GUID spelling for the target name.
     substitute_after_install: RefCell<Option<(String, String)>>,
-    /// The next elevated platform invocation fails with this error (UAC decline, launch or wait).
-    elevation_error: RefCell<Option<String>>,
+    /// The next elevated platform invocation fails with this error (declined, launch or ambiguous).
+    elevation_error: RefCell<Option<ElevatedError>>,
+    /// How many times the elevated platform method was called.
+    elevation_calls: Cell<u32>,
 }
 
 #[derive(Clone)]
@@ -122,6 +124,7 @@ impl Fake {
             online_registered: RefCell::default(),
             substitute_after_install: RefCell::default(),
             elevation_error: RefCell::default(),
+            elevation_calls: Cell::new(0),
         };
         (Temp(base), Fake(Rc::new(inner)))
     }
@@ -422,12 +425,13 @@ impl Host for Fake {
         Ok(self.wsl(args, None, "console"))
     }
 
-    fn run_elevated_platform_install(&self) -> Result<CommandOutput, String> {
+    fn run_elevated_platform_install(&self) -> Result<CommandOutput, ElevatedError> {
+        self.0.elevation_calls.set(self.0.elevation_calls.get() + 1);
         if let Some(error) = self.0.elevation_error.borrow_mut().take() {
             return Err(error);
         }
         if self.0.cannot_start.get() {
-            return Err("spawn wsl.exe: not found".to_string());
+            return Err(ElevatedError::not_launched(None, "spawn wsl.exe: not found"));
         }
         Ok(self.wsl(
             &["--install".to_string(), "--no-distribution".to_string()],
@@ -1930,15 +1934,129 @@ fn generic_resume_and_cli_refuse_elevated_journal_before_changing_state() {
 }
 
 #[test]
+fn ambiguous_elevated_failures_are_persisted_and_never_relaunch_after_reload() {
+    for (case, error_value, code) in [
+        (
+            "missing",
+            ElevatedError::ambiguous(None, "the elevated process handle is missing after launch"),
+            "-",
+        ),
+        (
+            "wait",
+            ElevatedError::ambiguous(Some(6), "waiting for the elevated process failed (error 6)"),
+            "6",
+        ),
+        (
+            "exit",
+            ElevatedError::ambiguous(Some(5), "the elevated process exit code could not be read (error 5)"),
+            "5",
+        ),
+        (
+            "timeout",
+            ElevatedError::ambiguous(Some(258), "waiting for the elevated process timed out (error 258)"),
+            "258",
+        ),
+    ] {
+        let (_temp, fake) = windows_platform_fake(&format!("ambiguous-{case}"));
+        let message = error_value.detail.clone();
+        *fake.0.elevation_error.borrow_mut() = Some(error_value);
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let error = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.code, "elevation-ambiguous", "{case}: {error}");
+        assert!(error.detail.contains(&message), "{case}: {error}");
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{case}");
+        let run = executor.runs().unwrap()[0].id.clone();
+        let journal = records(&state, &run);
+        assert!(
+            journal.iter().any(|r| r[0] == "elevated" && r[2] == "ambiguous" && r[3] == code),
+            "{case}: ambiguity and code are durable: {journal:?}"
+        );
+        assert!(!journal_text(&state, &run).contains(&message), "{case}: detail is not journalled");
+        // Reload from disk: resuming only rechecks, never launches a second installer.
+        let reloaded = Executor::open(&state).unwrap();
+        let resumed = resume_native(&fake, &reloaded, &run);
+        assert_eq!(resumed.state, RunState::PendingRestart, "{case}");
+        assert_eq!(codes(&resumed), vec!["elevation-ambiguous"], "{case}");
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{case}: no second installer");
+        fake.0.version_ok.set(true);
+        assert_eq!(resume_native(&fake, &reloaded, &run).state, RunState::Done, "{case}");
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{case}: still no second installer");
+    }
+}
+
+#[test]
+fn interrupted_elevated_dispatch_is_persisted_ambiguous_and_only_rechecks() {
+    let (_temp, fake) = windows_platform_fake("interrupted-elevated-dispatch");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(
+        Some(258),
+        "waiting for the elevated process timed out (error 258)",
+    ));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let run = executor.runs().unwrap()[0].id.clone();
+    // Crash right after dispatch, before any outcome record was written.
+    truncate_after(&state, &run, "elevated\t0\tdispatched", 1);
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+    let reloaded = Executor::open(&state).unwrap();
+    let resumed = resume_native(&fake, &reloaded, &run);
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(codes(&resumed), vec!["elevation-ambiguous"]);
+    assert_eq!(fake.0.elevation_calls.get(), 1, "never a second installer");
+    assert!(records(&state, &run).iter().any(|r| r[0] == "elevated" && r[2] == "ambiguous"));
+    fake.0.version_ok.set(true);
+    assert_eq!(resume_native(&fake, &reloaded, &run).state, RunState::Done);
+    assert_eq!(fake.0.elevation_calls.get(), 1, "still never a second installer");
+}
+
+#[test]
+fn reordered_elevated_args_are_rejected_without_journal_or_host_changes() {
+    let (_temp, fake) = windows_platform_fake("reordered-elevated-args");
+    let state = _temp.0.join("state");
+    let commands = [(
+        "elevated",
+        vec![
+            r"C:\Windows\System32\wsl.exe".to_string(),
+            "--no-distribution".to_string(),
+            "--install".to_string(),
+        ],
+    )];
+    let run = craft_single_step_journal(&state, "wsl2", &commands);
+    let journal_before = fs::read(journal_path(&state, &run)).unwrap();
+    let log_before = fake.wsl_commands();
+    let executor = Executor::open(&state).unwrap();
+    let error = executor
+        .resume_windows(&fake, &run, GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(error.code, "journal-corrupt", "{error}");
+    assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), journal_before);
+    assert_eq!(fake.wsl_commands(), log_before);
+    assert_eq!(fake.0.elevation_calls.get(), 0);
+}
+
+#[test]
 fn native_windows_elevation_failures_are_not_success_and_only_retry_on_explicit_resume() {
-    for (case, message) in [
-        ("declined", "elevation was declined"),
-        ("launch", "could not start the elevated WSL install (error 2)"),
-        ("missing", "the elevated process handle is missing"),
-        ("wait", "waiting for the elevated process failed (4294967295)"),
+    for (case, error_value, message) in [
+        (
+            "declined",
+            ElevatedError::not_launched(Some(1223), "elevation was declined"),
+            "elevation was declined",
+        ),
+        (
+            "launch",
+            ElevatedError::not_launched(Some(2), "could not start the elevated WSL install (error 2)"),
+            "could not start the elevated WSL install (error 2)",
+        ),
     ] {
         let (_temp, fake) = windows_platform_fake(&format!("win-elevation-{case}"));
-        *fake.0.elevation_error.borrow_mut() = Some(message.to_string());
+        *fake.0.elevation_error.borrow_mut() = Some(error_value);
         let state = _temp.0.join("state");
         let executor = Executor::open(&state).unwrap();
         let plan = windows_preview(&fake, LAB);
@@ -1947,15 +2065,23 @@ fn native_windows_elevation_failures_are_not_success_and_only_retry_on_explicit_
             .unwrap_err();
         assert_eq!(error.code, "command-failed", "{case}");
         assert!(error.detail.contains(message), "{case}: {error}");
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{case}");
         assert!(!fake.wsl_commands().iter().any(|line| line.starts_with("elevated ")), "{case}");
         assert_eq!(fake.0.registry.borrow().len(), 0, "{case}: nothing was installed");
         let runs = executor.runs().unwrap();
         assert_eq!(runs.len(), 1, "{case}");
         assert_eq!(runs[0].state, RunState::Interrupted, "{case}");
-        // No automatic retry happened. An explicit native resume uses the recorded elevated mode.
+        let journal = records(&state, &runs[0].id);
+        assert!(
+            journal.iter().any(|r| r[0] == "elevated" && r[2] == "not-launched"),
+            "{case}: not-launched is durable: {journal:?}"
+        );
+        // No automatic retry happened. An explicit native resume after reload may try again.
         let run = runs[0].id.clone();
-        let resumed = resume_native(&fake, &executor, &run);
+        let reloaded = Executor::open(&state).unwrap();
+        let resumed = resume_native(&fake, &reloaded, &run);
         assert_eq!(resumed.state, RunState::PendingRestart, "{case}");
+        assert_eq!(fake.0.elevation_calls.get(), 2, "{case}: explicit resume retried");
         let commands = fake.wsl_commands();
         assert_eq!(
             commands.iter().filter(|line| line.as_str() == "elevated --install --no-distribution").count(),

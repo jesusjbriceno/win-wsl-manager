@@ -72,6 +72,36 @@ pub struct Registered {
     pub name: String,
 }
 
+/// Whether an elevated platform attempt was definitely not launched or might have launched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElevatedFailure {
+    /// `ShellExecuteExW` refused before creating a process (for example UAC declined or a
+    /// launch or system-directory error): an explicit native resume may try again.
+    NotLaunched,
+    /// A process may have been launched but its outcome is unknown (missing handle, wait
+    /// timeout/failure or unreadable exit code): resume may only recheck, never relaunch.
+    Ambiguous,
+}
+
+/// A classified elevation failure. `detail` is a fixed message and `os_code` is the numeric
+/// Windows error code when one exists; neither comes from journal or user input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElevatedError {
+    pub failure: ElevatedFailure,
+    pub os_code: Option<u32>,
+    pub detail: String,
+}
+
+impl ElevatedError {
+    pub fn not_launched(os_code: Option<u32>, detail: impl Into<String>) -> Self {
+        Self { failure: ElevatedFailure::NotLaunched, os_code, detail: detail.into() }
+    }
+
+    pub fn ambiguous(os_code: Option<u32>, detail: impl Into<String>) -> Self {
+        Self { failure: ElevatedFailure::Ambiguous, os_code, detail: detail.into() }
+    }
+}
+
 /// The Windows backend: what the executor needs beyond the general inventory.
 pub trait Host: SystemProbe {
     /// Registered distros from the registry, GUID and name. Unreadable is an error, never a guess.
@@ -109,8 +139,8 @@ pub trait Host: SystemProbe {
     /// Runs only the fixed platform install `wsl.exe --install --no-distribution` elevated
     /// through UAC, with no arguments from the caller or journal. The default refuses, so no
     /// backend (and none of the CLI or Linux paths) can elevate by accident.
-    fn run_elevated_platform_install(&self) -> std::result::Result<CommandOutput, String> {
-        Err("this backend has no elevation".to_string())
+    fn run_elevated_platform_install(&self) -> std::result::Result<CommandOutput, ElevatedError> {
+        Err(ElevatedError::not_launched(None, "this backend has no elevation"))
     }
 
     /// Size in bytes of the distro's virtual disk, an estimate of its export's size — never an
@@ -294,7 +324,7 @@ impl Host for RealHost {
     }
 
     /// Only Windows can elevate, through the fixed `ShellExecuteExW` command in `elevation`.
-    fn run_elevated_platform_install(&self) -> std::result::Result<CommandOutput, String> {
+    fn run_elevated_platform_install(&self) -> std::result::Result<CommandOutput, ElevatedError> {
         elevation::run_elevated_platform_install()
     }
 
@@ -740,7 +770,44 @@ struct RunData {
     skipped: BTreeSet<usize>,
     exits: BTreeMap<(usize, usize), i32>,
     answers: BTreeMap<usize, Answer>,
+    elevated: BTreeMap<usize, (ElevatedState, Option<u32>)>,
     state: RunState,
+}
+
+/// The explicit opt-in required to resume an elevated platform journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResumeOptIn {
+    /// Generic resume and the CLI: elevated journals are refused before any write.
+    Generic,
+    /// Native Windows API (`resume_windows`): elevated journals may continue.
+    NativeWindowsElevated,
+}
+
+/// Durable state of one elevated platform dispatch, independent of process output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElevatedState {
+    /// Dispatch began; no definite launch attempt result was recorded.
+    Dispatched,
+    /// Definitely not launched; explicit native resume may retry after checks fail.
+    NotLaunched,
+    /// A process may have launched; resume may only recheck.
+    Ambiguous,
+}
+
+impl ElevatedState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dispatched => "dispatched",
+            Self::NotLaunched => "not-launched",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        [Self::Dispatched, Self::NotLaunched, Self::Ambiguous]
+            .into_iter()
+            .find(|state| state.label() == label)
+    }
 }
 
 impl Default for RunState {
@@ -913,7 +980,7 @@ impl Executor {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
-        self.resume_with(host, run, guest, cancel, observe, false)
+        self.resume_with(host, run, guest, cancel, observe, ResumeOptIn::Generic)
     }
 
     /// Opt-in native Windows resume: same as [`Executor::resume`], and also permits a journal
@@ -927,7 +994,7 @@ impl Executor {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
-        self.resume_with(host, run, guest, cancel, observe, true)
+        self.resume_with(host, run, guest, cancel, observe, ResumeOptIn::NativeWindowsElevated)
     }
 
     fn resume_with(
@@ -937,12 +1004,12 @@ impl Executor {
         guest: &[u8],
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
-        allow_elevated: bool,
+        opt_in: ResumeOptIn,
     ) -> Result<Outcome> {
         let _lock = self.store.lock()?;
         check_guest(guest)?;
         let data = self.load(run)?.ok_or_else(|| StoreError::new("unknown-run", "no such execution"))?;
-        if !allow_elevated && has_elevated_steps(&data.steps) {
+        if opt_in == ResumeOptIn::Generic && has_elevated_steps(&data.steps) {
             return Err(StoreError::new(
                 "native-resume-required",
                 "elevated runs must be resumed through the native Windows API",
@@ -1246,7 +1313,9 @@ impl Executor {
     }
 
     /// The platform step: a check failure after `--install --no-distribution` exited with 0
-    /// leaves the run `pending-restart`, and resuming only checks again (D7).
+    /// leaves the run `pending-restart`, and resuming only checks again (D7). An elevated
+    /// dispatch that might have launched is never repeated: its ambiguity is durable before
+    /// the error is returned, and every later resume only rechecks.
     fn advance_wsl2(
         &self,
         host: &dyn Host,
@@ -1256,7 +1325,16 @@ impl Executor {
         journal: &mut Journal,
         observe: &mut dyn FnMut(&Event),
     ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        let elevated = is_elevated_step(&data.steps[index]);
         if data.started.contains(&index) {
+            if elevated && !data.exits.contains_key(&(index, 0)) {
+                let known = data.elevated.get(&index).map(|(state, _)| *state);
+                if !matches!(known, Some(ElevatedState::NotLaunched | ElevatedState::Ambiguous)) {
+                    // Old elevated journals and crashes after dispatch carry no definite
+                    // not-launched result: persist ambiguity before any check or return.
+                    self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
+                }
+            }
             if self.run_checks(host, index, data)?.is_none() {
                 return self.mark_checked(index, data, journal, observe);
             }
@@ -1264,24 +1342,58 @@ impl Executor {
                 // Never repeat the platform command while a restart is owed (D7).
                 return Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)));
             }
-            // Fall through: an interrupted or partial attempt may run the command again.
+            if elevated && !data.exits.contains_key(&(index, 0)) {
+                let state = data.elevated.get(&index).map(|(state, _)| *state);
+                if state != Some(ElevatedState::NotLaunched) {
+                    if state != Some(ElevatedState::Ambiguous) {
+                        self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
+                    }
+                    // Ambiguous launch: only rechecks may run until the check passes.
+                    return Ok(Err(Stop::new("elevation-ambiguous", RunState::PendingRestart)));
+                }
+                // Definitely not launched: explicit native resume may retry after checks.
+            }
+            // Fall through: an interrupted or partial non-elevated attempt may run again.
         }
         self.mark_started(index, data, journal, observe)?;
         if let Some((mode, argv)) = data.steps[index].commands.first().cloned() {
-            let output = if mode == Mode::Elevated {
+            if mode == Mode::Elevated {
                 if !is_elevated_platform_step(&data.steps[index], &argv) {
                     return Err(StoreError::new(
                         "unsafe-program",
                         "elevation is only allowed for the exact platform install",
                     ));
                 }
-                host.run_elevated_platform_install()
-                    .map_err(|error| StoreError::new("command-failed", error))?
+                self.record_elevated(index, data, journal, ElevatedState::Dispatched, None)?;
+                match host.run_elevated_platform_install() {
+                    Ok(output) => {
+                        if output.exit_code.is_none() {
+                            self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
+                            return Err(StoreError::new(
+                                "elevation-ambiguous",
+                                "the elevated install returned no exit code",
+                            ));
+                        }
+                        self.record_exit(journal, index, 0, output.exit_code)?;
+                        data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
+                    }
+                    Err(error) => {
+                        let ambiguous = error.failure == ElevatedFailure::Ambiguous;
+                        let state = if ambiguous {
+                            ElevatedState::Ambiguous
+                        } else {
+                            ElevatedState::NotLaunched
+                        };
+                        self.record_elevated(index, data, journal, state, error.os_code)?;
+                        let code = if ambiguous { "elevation-ambiguous" } else { "command-failed" };
+                        return Err(StoreError::new(code, elevated_error_detail(&error)));
+                    }
+                }
             } else {
-                self.run_command(host, mode, &argv, &[])?
-            };
-            self.record_exit(journal, index, 0, output.exit_code)?;
-            data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
+                let output = self.run_command(host, mode, &argv, &[])?;
+                self.record_exit(journal, index, 0, output.exit_code)?;
+                data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
+            }
         }
         match self.run_checks(host, index, data)? {
             None => self.mark_checked(index, data, journal, observe),
@@ -1563,6 +1675,21 @@ impl Executor {
         Ok(())
     }
 
+    fn record_elevated(
+        &self,
+        index: usize,
+        data: &mut RunData,
+        journal: &mut Journal,
+        state: ElevatedState,
+        os_code: Option<u32>,
+    ) -> Result<()> {
+        let index_text = index.to_string();
+        let code_text = os_code.map(|code| code.to_string()).unwrap_or_else(|| "-".to_string());
+        journal.append(&["elevated", &index_text, state.label(), &code_text])?;
+        data.elevated.insert(index, (state, os_code));
+        Ok(())
+    }
+
     /// Runs the recorded checks in order; all must hold for the step to be done (D4). Returns why
     /// the step is not done, or `None`. Even a check starts the distro it names, so ownership is
     /// verified before each one, except in the steps that come before there is a distro to own.
@@ -1687,6 +1814,16 @@ impl Executor {
                 ["exit", index, seq, code] => {
                     data.exits.insert((number(index)?, number(seq)?), code.parse().map_err(|_| corrupt())?);
                 }
+                ["elevated", index, state, code] => {
+                    let index = number(index)?;
+                    let state = ElevatedState::parse(state).ok_or_else(corrupt)?;
+                    let code = if *code == "-" {
+                        None
+                    } else {
+                        Some(code.parse::<u32>().map_err(|_| corrupt())?)
+                    };
+                    data.elevated.insert(index, (state, code));
+                }
                 ["answer", index, kind, rest @ ..] => {
                     let index = number(index)?;
                     let answer = match (*kind, rest) {
@@ -1718,7 +1855,11 @@ impl Executor {
                 _ => return Err(corrupt()),
             }
         }
-        if !valid_elevated_steps(&data.steps) {
+        if !valid_elevated_steps(&data.steps)
+            || data.elevated.iter().any(|(index, _)| {
+                data.steps.get(*index).is_none_or(|step| !is_elevated_step(step))
+            })
+        {
             return Err(corrupt());
         }
         Ok(prepared.then_some(data))
@@ -1770,29 +1911,44 @@ fn exec_steps_windows(steps: &[Step]) -> Vec<ExecStep> {
     build_exec_steps(steps, true)
 }
 
-/// True only for the exact platform install step, program and arguments.
+/// The exact-step predicate: only the `wsl2` step with its single exact platform install
+/// program and argument order may be elevated.
 fn is_elevated_platform_step(step: &ExecStep, argv: &[String]) -> bool {
     step.id == "wsl2"
         && step.commands.len() == 1
         && elevation::is_platform_install_argv(argv)
 }
 
+fn is_elevated_step(step: &ExecStep) -> bool {
+    step.commands.len() == 1
+        && step.commands[0].0 == Mode::Elevated
+        && is_elevated_platform_step(step, &step.commands[0].1)
+}
+
 /// True when the journal records the exact elevated platform install.
 fn has_elevated_steps(steps: &[ExecStep]) -> bool {
-    steps.iter().any(|step| step.commands.iter().any(|(mode, _)| *mode == Mode::Elevated))
+    steps.iter().any(is_elevated_step)
 }
 
 /// Malformed journals fail closed: elevated mode belongs only to the exact platform install.
 fn valid_elevated_steps(steps: &[ExecStep]) -> bool {
     steps.iter().all(|step| {
         step.commands.iter().enumerate().all(|(seq, (mode, argv))| {
-            *mode != Mode::Elevated
-                || (seq == 0
-                    && step.id == "wsl2"
-                    && step.commands.len() == 1
-                    && elevation::is_platform_install_argv(argv))
+            *mode != Mode::Elevated || (seq == 0 && is_elevated_platform_step(step, argv))
         })
     })
+}
+
+/// Fixed error detail plus the numeric OS error code when present, never journal or command
+/// output. The caller may show it; the journal stores only the numeric code separately.
+fn elevated_error_detail(error: &ElevatedError) -> String {
+    let mut detail = error.detail.clone();
+    if let Some(code) = error.os_code {
+        if !detail.contains(&format!("error {code}")) {
+            detail.push_str(&format!(" (os error {code})"));
+        }
+    }
+    detail
 }
 
 fn build_exec_steps(steps: &[Step], windows: bool) -> Vec<ExecStep> {
