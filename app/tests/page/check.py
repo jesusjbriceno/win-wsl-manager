@@ -32,6 +32,8 @@ FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", 
 HOSTILE = '<img src=x onerror=window.__pwned=1>'
 FOLDER = "D:\\WinWslManager-backup-2026-02-14-153004"
 TOKEN = "0123456789abcdef0123456789abcdef"
+# More than two one-second state polls: proves a one-shot refresh does not loop.
+REFRESH_QUIET_SECONDS = 2.4
 
 
 def find_browser():
@@ -98,6 +100,7 @@ DEFAULTS = {
     "createJournalError": None, "createFreshPreviewRequired": False,
     "createRefuseNext": None, "createPreviewData": None, "createPreviews": [],
     "createStarts": [], "createCancelBodies": [], "createCancels": 0,
+    "createResumes": [], "createSettles": [],
     "createPlanCounter": 0, "createNeverCalled": [],
     "holdCreateGet": False, "holdCreateGetHeld": False,
     # An optional inventory override for the suggested name check, and the inventory read
@@ -218,6 +221,36 @@ def install_state_json():
                        "result": S["installResult"], "error": S["installError"]}).encode()
 
 
+def strict_json_object(text):
+    """Strict like the backend: one JSON object, no duplicate keys, no trailing data."""
+    def pairs(items):
+        out = {}
+        for key, value in items:
+            if key in out:
+                raise ValueError("duplicate key")
+            out[key] = value
+        return out
+    try:
+        value = json.loads(text, object_pairs_hook=pairs)
+    except (ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def create_is_busy():
+    return (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
+            or S["installPhase"] in ("planning", "running")
+            or S["createPhase"] in ("planning", "running"))
+
+
+def default_resume_progress():
+    steps = create_steps()
+    out = [{"id": step["id"], "state": "pending", "code": None} for step in steps]
+    if out:
+        out[0]["state"] = "started"
+    return out
+
+
 def valid_create_name(name):
     return (isinstance(name, str) and 0 < len(name) <= 64 and name[0].isascii() and name[0].isalnum()
             and all(c.isascii() and (c.isalnum() or c in "._-") for c in name))
@@ -275,13 +308,15 @@ def finish_create_preview(name, data):
 
 
 def create_state_json():
+    running = S["createPhase"] == "running"
     return json.dumps({"token": TOKEN, "phase": S["createPhase"],
                        "closeRequested": S["createCloseRequested"],
                        "cancelRequested": S["createCancelRequested"],
                        "preview": S["createPreview"], "progress": S["createProgress"],
                        "finished": S["createFinished"], "error": S["createError"],
-                       "unsettled": S["createUnsettled"], "journalError": S["createJournalError"],
-                       "resumable": S["createResumable"],
+                       "unsettled": None if running else S["createUnsettled"],
+                       "journalError": S["createJournalError"],
+                       "resumable": [] if running else S["createResumable"],
                        "freshPreviewRequired": S["createFreshPreviewRequired"]}).encode()
 
 
@@ -322,6 +357,7 @@ def apply_control(**kw):
                 "createUnsettled", "createResumable", "createJournalError",
                 "createFreshPreviewRequired", "createRefuseNext", "createPreviewData",
                 "createPreviews", "createStarts", "createCancelBodies", "createCancels",
+                "createResumes", "createSettles",
                 "createPlanCounter", "createNeverCalled",
                 "distroNames"):
         if key in kw:
@@ -561,16 +597,11 @@ class Handler(BaseHTTPRequestHandler):
             code, S["createRefuseNext"] = S["createRefuseNext"], None
             return refused(code)
         if action == "preview":
-            try:
-                asked = json.loads(body or "{}")
-            except ValueError:
-                return refused("invalid-request")
-            if not isinstance(asked, dict) or set(asked.keys()) != {"name"} or not isinstance(asked.get("name"), str):
+            asked = strict_json_object(body or "")
+            if asked is None or set(asked.keys()) != {"name"} or not isinstance(asked.get("name"), str):
                 return refused("invalid-request")
             S["createPreviews"].append(asked)
-            if (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
-                    or S["installPhase"] in ("planning", "running")
-                    or S["createPhase"] in ("planning", "running")):
+            if create_is_busy():
                 return refused("busy")
             name = asked["name"]
             if not valid_create_name(name):
@@ -588,15 +619,10 @@ class Handler(BaseHTTPRequestHandler):
             timer.start()
             return json.dumps({"ok": True}).encode()
         if action == "start":
-            try:
-                asked = json.loads(body or "{}")
-            except ValueError:
+            asked = strict_json_object(body or "")
+            if asked is None or set(asked.keys()) != {"planId"} or not isinstance(asked.get("planId"), str):
                 return refused("invalid-request")
-            if not isinstance(asked, dict) or set(asked.keys()) != {"planId"} or not isinstance(asked.get("planId"), str):
-                return refused("invalid-request")
-            if (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
-                    or S["installPhase"] in ("planning", "running")
-                    or S["createPhase"] in ("planning", "running")):
+            if create_is_busy():
                 return refused("busy")
             if S["createPhase"] != "ready" or not S["createPreview"]:
                 return refused("no-preview")
@@ -627,9 +653,49 @@ class Handler(BaseHTTPRequestHandler):
             if requested:
                 S["createCancelRequested"] = True
             return json.dumps({"ok": True, "requested": requested}).encode()
-        if action in ("resume", "settle"):
-            S["createNeverCalled"].append(action)
-            return refused("refused")
+        if action == "resume":
+            asked = strict_json_object(body or "")
+            if asked is None or set(asked.keys()) != {"run"} or not isinstance(asked.get("run"), str):
+                return refused("invalid-request")
+            if create_is_busy():
+                return refused("busy")
+            unsettled = None if S["createPhase"] == "running" else S["createUnsettled"]
+            if unsettled is not None:
+                if unsettled.get("run") != asked["run"]:
+                    return refused("not-unsettled")
+                if unsettled.get("needsRemoval") or not unsettled.get("canResume"):
+                    return refused("not-resumable")
+            elif not any(run.get("run") == asked["run"] for run in S["createResumable"]):
+                return refused("not-unsettled")
+            S["createResumes"].append(asked)
+            if unsettled is None:
+                S["createResumable"] = [run for run in S["createResumable"] if run.get("run") != asked["run"]]
+            S["createProgress"] = default_resume_progress()
+            S["createPreview"] = None
+            S["createPhase"] = "running"
+            S["createCancelRequested"] = False
+            S["createCloseRequested"] = False
+            S["createFinished"] = None
+            S["createError"] = None
+            return json.dumps({"ok": True}).encode()
+        if action == "settle":
+            asked = strict_json_object(body or "")
+            if (asked is None or not set(asked.keys()) <= {"run", "acknowledged"}
+                    or not isinstance(asked.get("run"), str)):
+                return refused("invalid-request")
+            ack = asked.get("acknowledged", False)
+            if not isinstance(ack, bool):
+                return refused("invalid-request")
+            if ack is not True:
+                return refused("acknowledgement-required")
+            if create_is_busy():
+                return refused("busy")
+            unsettled = None if S["createPhase"] == "running" else S["createUnsettled"]
+            if unsettled is None or unsettled.get("run") != asked["run"]:
+                return refused("not-unsettled")
+            S["createSettles"].append(asked)
+            S["createUnsettled"] = None
+            return json.dumps({"ok": True}).encode()
         return refused("refused")
 
     def backup_post(self, action, body):
@@ -2689,7 +2755,6 @@ def c_create_platform_only_preview_and_done(browser, lang):
           f"the platform-only preview has the wrong steps: {steps}")
     check(browser.evaluate("document.getElementById('createPassword').hidden && document.getElementById('createExit').hidden"),
           "a platform-only plan still shows the password and exit notes")
-    note = browser.evaluate("document.getElementById('createCancelNotePreview').textContent")
     # A full redraw with the same plan must not bring the general note back.
     clicked(browser, f'[data-lang="{lang}"]')
     note = browser.evaluate("document.getElementById('createCancelNotePreview').textContent")
@@ -3058,8 +3123,9 @@ def c_create_done_pending_restart_failed_and_unknown_codes(browser, lang):
 
 
 def c_create_unsettled_resumable_and_journal_notices(browser, lang):
-    """T5c 6-7: when the journal blocks a start the notice stands alone (no form or preview);
-    journal errors are one correct plain sentence; resumable runs alone do not block."""
+    """T5c 6-7 and unit 4: when the journal blocks a start the card stands alone (no form or
+    preview); journal errors are one sentence with what to do and no delete button; resumable
+    runs alone do not block and offer Continue."""
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-notice-1")
     control(browser, reset=True, createPhase="ready", createPreview=plan,
             createUnsettled={"run": "run-abc", "distro": "Ubuntu-Test", "state": "pending-restart",
@@ -3067,30 +3133,33 @@ def c_create_unsettled_resumable_and_journal_notices(browser, lang):
                              "elevationUncertain": False},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
-    check(browser.wait("document.getElementById('createRuns').children.length === 1 && "
+    check(browser.wait("document.querySelector('#createRuns .createUnsettled') && "
                        "document.getElementById('createForm').hidden && "
                        "document.getElementById('createPlan').hidden"),
-          "the unsettled notice did not stand alone")
-    notice = browser.evaluate("document.getElementById('createRuns').textContent")
+          "the unsettled card did not stand alone")
+    notice = browser.evaluate("document.querySelector('#createRuns .createUnsettled .createCardText').textContent")
     expected = browser.evaluate("TEXTS[document.documentElement.lang].createUnsettled('Ubuntu-Test') + ' ' + "
-                                "TEXTS[document.documentElement.lang].createResultStates['pending-restart'] + ' ' + "
-                                "TEXTS[document.documentElement.lang].createUnsettledBlock")
-    check(notice == expected, f"the unsettled notice is not the honest plain one: {notice!r} vs {expected!r}")
+                                "TEXTS[document.documentElement.lang].createResultStates['pending-restart']")
+    check(notice == expected, f"the unsettled card is not the honest plain one: {notice!r} vs {expected!r}")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createUnsettledBlock === undefined"),
+          "the old cannot-continue notice is still in the texts")
     check(".." not in notice and "pending-restart" not in notice and "run-abc" not in notice,
-          "the unsettled notice has doubled punctuation, a raw code or an id")
+          "the unsettled card has doubled punctuation, a raw code or an id")
     check(("ejecución" not in notice.lower() if lang == "es" else "unsettled run" not in notice.lower()),
-          f"the unsettled notice uses the forbidden wording: {notice}")
+          f"the unsettled card uses the forbidden wording: {notice}")
+    labels = browser.evaluate("Array.from(document.querySelectorAll('#createRuns .createUnsettled button')).map(b => b.textContent)")
+    check(labels == [TEXTS(browser, "createContinue"), TEXTS(browser, "createCloseIt")],
+          f"the unsettled card buttons are not Continue and Close it: {labels}")
     check(browser.evaluate("document.getElementById('createGo').hidden && "
                            "document.getElementById('createStart').getClientRects().length === 0"),
           "a start button was offered while an unsettled creation exists")
-    check(not browser.evaluate("!!document.querySelector('#createRuns button')"),
-          "dead continue or settle buttons were built for the unsettled creation")
     # With the creation idle the blocked start still offers neither the form nor a preview.
     control(browser, createPhase="idle", createPreview=None)
-    check(browser.wait("create && create.phase === 'idle' && document.getElementById('createRuns').children.length === 1 && "
+    check(browser.wait("create && create.phase === 'idle' && document.querySelector('#createRuns .createUnsettled') && "
                        "document.getElementById('createForm').hidden && document.getElementById('createPlan').hidden"),
-          "the journal notice did not stand alone on an idle creation")
-    # Journal errors: one correct sentence each, no raw code, no double period, notice alone.
+          "the journal card did not stand alone on an idle creation")
+    # Journal errors: one correct sentence each, no raw code, no double period, notice alone,
+    # and no button that deletes the log.
     for code in ["journal-corrupt", "journal-version", "state-not-private", "no-state-folder", "future-journal-xyz"]:
         control(browser, createPhase="ready", createPreview=plan, createUnsettled=None,
                 createJournalError={"code": code})
@@ -3107,27 +3176,33 @@ def c_create_unsettled_resumable_and_journal_notices(browser, lang):
                            "document.getElementById('createGo').hidden"),
               f"the journal-error notice for {code} did not stand alone in plain words")
         check(not browser.evaluate("!!document.querySelector('#createRuns button')"),
-              f"dead buttons were built for the journal error {code}")
+              f"buttons were built for the journal error {code}")
     check(browser.evaluate("TEXTS[document.documentElement.lang].createJournalError === undefined"),
           "the old journal wrapper that could break sentences is still there")
-    # Resumable runs alone do not block: the notice is plain, no dead buttons, and the plan
-    # and Start stay offered.
+    # Resumable runs alone do not block: the list has name, step, reason, Continue (and no
+    # close), the intro explains it, and the plan and Start stay offered.
     control(browser, createJournalError=None, createPhase="ready", createPreview=plan,
             createResumable=[{"run": "run-res", "distro": "Ubuntu-Test", "state": "partial",
                               "step": "distro", "code": "command-failed"}])
-    check(browser.wait("document.getElementById('createRuns').textContent.indexOf('Ubuntu-Test') !== -1"),
-          "the resumable notice did not show")
-    notice = browser.evaluate("document.getElementById('createRuns').textContent")
+    check(browser.wait("!!document.querySelector('#createRuns .createResumableItem')"),
+          "the resumable entry did not show")
+    intro = browser.evaluate("document.querySelector('#createRuns .createResumableIntro').textContent")
+    check(intro == TEXTS(browser, "createResumableIntro"),
+          f"the resumable intro sentence is wrong: {intro!r}")
+    item_text = browser.evaluate("document.querySelector('#createRuns .createResumableText').textContent")
     expected_res = browser.evaluate("TEXTS[document.documentElement.lang].createResumablePartial("
                                     "'Ubuntu-Test', TEXTS[document.documentElement.lang].createStepNames.distro) + ' ' + "
                                     "createReasonWords('command-failed')")
-    check(notice == expected_res, f"the resumable notice is not the plain sentence one: {notice!r} vs {expected_res!r}")
-    check(".." not in notice and "command-failed" not in notice and "run-res" not in notice,
-          "the resumable notice has doubled punctuation, a raw code or an id")
-    check(("ejecución" not in notice.lower() if lang == "es" else "unsettled run" not in notice.lower()),
-          f"the resumable notice uses the forbidden wording: {notice}")
-    check(not browser.evaluate("!!document.querySelector('#createRuns button')"),
-          "dead continue or settle buttons were built for the resumable creation")
+    check(item_text == expected_res, f"the resumable entry is not the plain sentence one: {item_text!r} vs {expected_res!r}")
+    check(".." not in item_text and "command-failed" not in item_text and "run-res" not in item_text,
+          "the resumable entry has doubled punctuation, a raw code or an id")
+    check(("ejecución" not in item_text.lower() if lang == "es" else "unsettled run" not in item_text.lower()),
+          f"the resumable entry uses the forbidden wording: {item_text}")
+    check(browser.evaluate("Array.from(document.querySelectorAll('#createRuns .createResumableItem button'))"
+                           ".map(b => b.textContent).join('|') === " + repr(TEXTS(browser, "createContinue"))),
+          "the resumable entry has no Continue button")
+    check(not browser.evaluate("!!document.querySelector('#createRuns [data-create-action=\"open-close\"]')"),
+          "a resumable entry offered a close button")
     check(not browser.evaluate("document.getElementById('createPlan').hidden && "
                                "document.getElementById('createGo').hidden"),
           "the plan or Start was hidden although a resumable creation does not block it")
@@ -3136,14 +3211,14 @@ def c_create_unsettled_resumable_and_journal_notices(browser, lang):
           "Start was not offered for a resumable creation")
     control(browser, createResumable=[{"run": "run-res", "distro": "Ubuntu-Test", "state": "partial",
                                        "step": "wsl2", "code": "command-failed"}])
-    check(browser.wait("document.getElementById('createRuns').textContent.indexOf("
+    check(browser.wait("document.querySelector('#createRuns .createResumableText').textContent.indexOf("
                        "TEXTS[document.documentElement.lang].createReasonWsl2CommandFailed) !== -1"),
           "a WSL2 install that did not start is not explained with the administrator permission")
     check(control_state(browser)["createNeverCalled"] == [],
           f"the page called resume or settle: {control_state(browser)['createNeverCalled']}")
     control(browser, reset=True)
     clicked(browser, "#again")
-    check(browser.wait("create && create.phase === 'idle' && document.getElementById('createRuns').children.length === 0"),
+    check(browser.wait("create && create.phase === 'idle' && document.getElementById('createRuns').childElementCount === 0"),
           "the notices did not clear on reset")
 
 
@@ -3386,29 +3461,41 @@ def c_create_truthful_uncertain_and_elevation_words(browser, lang):
     check(browser.evaluate("document.getElementById('createResultState').textContent").strip() == elevation_words.strip() and
           browser.evaluate("document.getElementById('createResultReason').textContent") == "",
           "an interrupted uncertain install is not explained once with the honest sentence")
-    # Unsettled with elevationUncertain true: same truth in the notice.
+    # Unsettled with elevationUncertain true: same truth in the card.
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-elev-1")
     control(browser, createPhase="ready", createPreview=plan, createFinished=None, createProgress=None,
             createUnsettled={"run": "run-elev", "distro": "Ubuntu-Test", "state": "pending-restart",
                              "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": True}, createResumable=[], createJournalError=None)
-    check(browser.wait("document.getElementById('createRuns').children.length === 1"), "the unsettled elevation notice did not show")
-    notice = browser.evaluate("document.getElementById('createRuns').textContent")
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the unsettled elevation card did not show")
+    notice = browser.evaluate("document.querySelector('#createRuns .createUnsettled .createCardText').textContent")
     expected = browser.evaluate("TEXTS[document.documentElement.lang].createUnsettled('Ubuntu-Test') + ' ' + "
-                                "TEXTS[document.documentElement.lang].createResultElevationAmbiguous + ' ' + "
-                                "TEXTS[document.documentElement.lang].createUnsettledBlock")
-    check(notice == expected, f"the unsettled elevation notice is not the honest one: {notice!r} vs {expected!r}")
+                                "TEXTS[document.documentElement.lang].createResultElevationAmbiguous")
+    check(notice == expected, f"the unsettled elevation card is not the honest one: {notice!r} vs {expected!r}")
     check(("WSL2 está instalado" not in notice if lang == "es" else "WSL2 is installed" not in notice),
-          f"the unsettled elevation notice claims WSL2 was installed: {notice}")
-    check(".." not in notice, f"the unsettled elevation notice has doubled punctuation: {notice}")
+          f"the unsettled elevation card claims WSL2 was installed: {notice}")
+    check(".." not in notice, f"the unsettled elevation card has doubled punctuation: {notice}")
+    # The honest elevation headline applies only to interrupted and pending-restart.
+    for other_state in ["closed", "removed", "removal-incomplete", "partial", "cancelled"]:
+        control(browser, createPhase="finished", createUnsettled=None,
+                createFinished={"run": "run-elev", "state": other_state, "code": "elevation-ambiguous"},
+                createProgress=[{"id": "wsl2", "state": "waiting", "code": "elevation-ambiguous"}])
+        state_words = browser.evaluate(f"TEXTS[document.documentElement.lang].createResultStates[{other_state!r}]")
+        check(browser.wait("document.getElementById('createResult').hidden === false && "
+                           "document.getElementById('createResultState').textContent === " + repr(state_words)),
+              f"the state {other_state} was overwritten by the elevation sentence")
+        check(browser.evaluate("document.getElementById('createResultState').textContent") != elevation_words.strip(),
+              f"the elevation headline was used for {other_state}")
     # command-failed at wsl2: usual cause is declining the permission, never certain.
     control(browser, createPhase="finished", createUnsettled=None,
             createFinished={"run": "run-elev", "state": "partial", "code": "command-failed"},
             createProgress=[{"id": "wsl2", "state": "failed", "code": "command-failed"}])
-    check(browser.wait("document.getElementById('createResult').hidden === false"), "the wsl2 failure result did not show")
-    reason = browser.evaluate("document.getElementById('createResultReason').textContent")
     wsl2_words = TEXTS(browser, "createReasonWsl2CommandFailed")
     check(isinstance(wsl2_words, str), "the wsl2 command-failed words are missing")
+    check(browser.wait("document.getElementById('createResult').hidden === false && "
+                       "document.getElementById('createResultReason').textContent === " + repr(wsl2_words)),
+          "the wsl2 failure result did not show its special plain reason")
+    reason = browser.evaluate("document.getElementById('createResultReason').textContent")
     check(reason.strip() == wsl2_words.strip(),
           f"the wsl2 command-failed reason is not the special plain one: {reason}")
     for piece in (["no inició o no terminó", "Suele pasar cuando no se acepta el permiso"] if lang == "es" else
@@ -3581,7 +3668,7 @@ def c_create_finished_refreshes_environments_once(browser, lang):
           f"the refresh lost the focus: {browser.evaluate('document.activeElement && document.activeElement.id')}")
     check(browser.evaluate("window.scrollY") == scroll_before,
           f"the refresh lost the scroll: {browser.evaluate('window.scrollY')} vs {scroll_before}")
-    time.sleep(2.4)
+    time.sleep(REFRESH_QUIET_SECONDS)
     check(control_state(browser)["inventoryFetches"] == base_inventory + 1,
           "the inventory refresh kept looping after the transition")
     check(control_state(browser)["envFetches"] == base_envs + 1,
@@ -3593,7 +3680,7 @@ def c_create_finished_refreshes_environments_once(browser, lang):
     reload_page(browser, lang)
     check(browser.wait("!document.getElementById('createResult').hidden"), "the first-look finished result did not show")
     base_inventory = control_state(browser)["inventoryFetches"]
-    time.sleep(2.4)
+    time.sleep(REFRESH_QUIET_SECONDS)
     check(control_state(browser)["inventoryFetches"] == base_inventory,
           "a run already finished on load refreshed the inventory in a loop")
     control(browser, reset=True)
@@ -3643,7 +3730,7 @@ def c_create_quick_end_and_blocked_back(browser, lang):
     clicked(browser, "#createConsent")
     clicked(browser, "#createStart")
     check(browser.wait("!document.getElementById('createResult').hidden"), "the quick result did not show")
-    time.sleep(2.4)
+    time.sleep(REFRESH_QUIET_SECONDS)
     check(control_state(browser)["inventoryFetches"] == fetches + 1,
           f"a quick run did not refresh the environments exactly once: {control_state(browser)['inventoryFetches'] - fetches}")
     check(browser.evaluate("!document.getElementById('createResultBack').hidden"), "Back is missing")
@@ -3652,6 +3739,628 @@ def c_create_quick_end_and_blocked_back(browser, lang):
                                       "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
     check(browser.wait("document.getElementById('createResultBack').hidden"), "Back leads to an empty section")
+    control(browser, reset=True)
+    reload_page(browser, lang)
+
+
+
+def fake_post(path, body, token=TOKEN):
+    """Posts one raw body to the fake API, for the strictness check."""
+    request = urllib.request.Request(
+        SERVER + path, data=body.encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", "X-Wwm-Token": token})
+    return json.loads(urllib.request.urlopen(request, timeout=5).read())
+
+
+def c_create_unsettled_continue_runs_to_done(browser, lang):
+    """Unit 4 1 and 3: Continue from an interrupted card shows what it will do,
+    sends exactly {"run": ...} once per click, reuses the running view (cancel, close
+    warning, elapsed, focus), ends done, refreshes the inventory once and clears the card."""
+    control(browser, reset=True, createPhase="idle",
+            createUnsettled={"run": "run-card-1", "distro": "Ubuntu-Test", "state": "interrupted",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": False},
+            createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("document.querySelector('#createRuns .createUnsettled') && "
+                       "document.getElementById('createForm').hidden"), "the unsettled card did not show alone")
+    card_text = browser.evaluate("document.querySelector('#createRuns .createUnsettled .createCardText').textContent")
+    expected = browser.evaluate("TEXTS[document.documentElement.lang].createUnsettled('Ubuntu-Test') + ' ' + "
+                                "TEXTS[document.documentElement.lang].createResultStates.interrupted")
+    check(card_text == expected, f"the interrupted card text is wrong: {card_text!r} vs {expected!r}")
+    hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint').textContent")
+    check(hint == TEXTS(browser, "createContinueGoesOn"),
+          f"Continue before the click does not say what it will do: {hint!r}")
+    check("distro" not in card_text.lower() and "run-card-1" not in body(browser),
+          "the card text or body leaks a raw id or says distro")
+    browser.evaluate("window.__realNow = Date.now; window.__fakeNow = 1000000; Date.now = () => window.__fakeNow;")
+    try:
+        base_inventory = control_state(browser)["inventoryFetches"]
+        # A double click sends one request only.
+        browser.evaluate("var b = document.querySelector('#createRuns button[data-create-action=\"continue-unsettled\"]'); "
+                         "b.focus(); b.click(); b.click(); true")
+        check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
+              "Continue did not show the running view")
+        check(browser.wait("document.activeElement && document.activeElement.id === 'createRunStatus'"),
+              "Continue did not focus the running status")
+        resumes = control_state(browser)["createResumes"]
+        check(len(resumes) == 1 and resumes[0] == {"run": "run-card-1"},
+              f"Continue did not send exactly one run id: {resumes}")
+        check(browser.evaluate("document.getElementById('createCancel').getClientRects().length > 0 && "
+                               "document.getElementById('createCancel').textContent === "
+                               "TEXTS[document.documentElement.lang].createCancel"),
+              "the running view has no Cancel button")
+        check(browser.evaluate("document.getElementById('createRunElapsed').textContent === "
+                               "TEXTS[document.documentElement.lang].elapsed(0)"),
+              "the running view lost the elapsed time")
+        clicked(browser, "#createCancel")
+        check(browser.wait("document.getElementById('createCancelAccepted').textContent === "
+                           "TEXTS[document.documentElement.lang].createCancelAccepted"),
+              "Cancel was not accepted in the continued run")
+        check(control_state(browser)["createCancelBodies"] == [{}],
+              f"Cancel sent something: {control_state(browser)['createCancelBodies']}")
+        control(browser, createCloseRequested=True)
+        check(browser.wait("!document.getElementById('createCloseWarning').hidden"), "the close warning did not show")
+        control(browser, createCloseRequested=False)
+        browser.evaluate("window.__fakeNow += 95000")
+        check(browser.wait("document.getElementById('createRunElapsed').textContent === "
+                           "TEXTS[document.documentElement.lang].elapsed(95)"),
+              "the elapsed time did not follow the continued run")
+        control(browser, createPhase="finished",
+                createFinished={"run": "run-card-1", "state": "done", "code": None},
+                createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                                {"id": "distro", "state": "checked", "code": None},
+                                {"id": "linux-user", "state": "checked", "code": None},
+                                {"id": "wsl-conf", "state": "checked", "code": None},
+                                {"id": "distro-restart", "state": "skipped", "code": None}],
+                createUnsettled=None, createResumable=[], createCancelRequested=False, createCloseRequested=False)
+        check(browser.wait("!document.getElementById('createResult').hidden && "
+                           "document.getElementById('createResultState').textContent === "
+                           "TEXTS[document.documentElement.lang].createResultDone"),
+              "the continued run did not end done")
+        check(browser.wait("document.activeElement && document.activeElement.id === 'createResultState'"),
+              "the continued result lost the focus")
+        check(browser.wait("document.querySelector('#createRuns .createUnsettled') === null"),
+              "the card stayed after the run finished done")
+        # The single inventory refresh after this run we started or continued.
+        limit = time.time() + 10
+        while control_state(browser)["inventoryFetches"] < base_inventory + 1 and time.time() < limit:
+            time.sleep(0.05)
+        check(control_state(browser)["inventoryFetches"] == base_inventory + 1,
+              f"continuing did not refresh the inventory once: {control_state(browser)['inventoryFetches']} vs {base_inventory + 1}")
+        time.sleep(REFRESH_QUIET_SECONDS)
+        check(control_state(browser)["inventoryFetches"] == base_inventory + 1,
+              "the inventory refresh looped after continuing")
+    finally:
+        browser.evaluate("Date.now = window.__realNow")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_close_uncertain_tick_warning_and_new_preview(browser, lang):
+    """Unit 4 1 and 4: Close it opens an inline confirmation (no browser dialog), explains
+    what closing means, warns prominently when the installer may still be open, binds the
+    tick to the run id (kept across language, cleared by state change and refusal), settles
+    once per double click, then says it was closed, nothing was deleted and offers the form."""
+    plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-close-1")
+    control(browser, reset=True, createPhase="ready", createPreview=plan,
+            createUnsettled={"run": "run-close", "distro": "Ubuntu-Test", "state": "pending-restart",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": True},
+            createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the unsettled card did not show")
+    browser.evaluate("window.__dialogUsed = false; window.confirm = function () { window.__dialogUsed = true; return true; }; "
+                     "window.alert = window.confirm; window.prompt = window.confirm; true")
+    clicked(browser, '#createRuns button[data-create-action="open-close"]')
+    check(browser.wait("!!document.querySelector('#createRuns .createSettleBox')"), "the inline confirmation did not open")
+    check(not browser.evaluate("window.__dialogUsed"), "a browser dialog was used to confirm closing")
+    box_text = browser.evaluate("document.querySelector('#createRuns .createSettleBox').textContent")
+    for key in ["createCloseConfirmNoDelete", "createCloseConfirmStays", "createCloseConfirmNoResume",
+                "createCloseElevationWarning", "createCloseConfirmTick", "createCloseConfirmGo",
+                "createCloseConfirmBack"]:
+        expected = TEXTS(browser, key)
+        check(expected in box_text, f"the confirmation does not say {key}: {box_text!r}")
+    warning = browser.evaluate("(() => { const w = document.querySelector('#createRuns .createSettleWarning'); "
+                               "return w ? { role: w.getAttribute('role'), text: w.textContent, weight: parseFloat(getComputedStyle(w).fontWeight) } : null; })()")
+    check(warning and warning["role"] == "alert" and warning["text"] == TEXTS(browser, "createCloseElevationWarning")
+          and warning["weight"] >= 600, f"the uncertain elevation warning is not prominent: {warning}")
+    check(("instalador" in warning["text"] and "otra instalación" in warning["text"]
+           if lang == "es" else
+           "installer" in warning["text"] and "another installation" in warning["text"]),
+          f"the uncertain elevation warning lacks its plain meaning: {warning}")
+    check(browser.evaluate("(() => { const t = document.querySelector('#createRuns input[data-create-tick]'); "
+                           "const b = document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]'); "
+                           "return t && !t.checked && b && b.disabled; })()"),
+          "the confirm button was enabled without ticking the box")
+    clicked(browser, '#createRuns input[data-create-tick]')
+    check(browser.wait("document.querySelector('#createRuns input[data-create-tick]').checked && "
+                       "!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "the tick did not enable the confirm button")
+    # A language change keeps the confirmation open and the tick checked.
+    other = "en" if lang == "es" else "es"
+    try:
+        clicked(browser, f'[data-lang="{other}"]')
+        check(browser.wait("document.querySelector('#createRuns .createSettleBox') && "
+                           "document.querySelector('#createRuns input[data-create-tick]').checked && "
+                           "!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+              "the language change lost the open confirmation or its tick")
+    finally:
+        set_language(browser, lang)
+    # A change of state of the same run clears the tick and keeps the confirmation open.
+    control(browser, createUnsettled={"run": "run-close", "distro": "Ubuntu-Test", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": True})
+    check(browser.wait("document.querySelector('#createRuns .createSettleBox') && "
+                       "!document.querySelector('#createRuns input[data-create-tick]').checked && "
+                       "document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "a change of state did not clear the tick")
+    # A refusal clears the tick and refreshes the state (a new run appears).
+    clicked(browser, '#createRuns input[data-create-tick]')
+    check(browser.wait("!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "the second tick did not enable the confirm button")
+    control(browser, createUnsettled={"run": "run-close-2", "distro": "Ubuntu-Other", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False},
+            createRefuseNext="not-unsettled")
+    clicked(browser, '#createRuns button[data-create-action="confirm-close"]')
+    refused = create_code_words(browser, "not-unsettled")
+    check(browser.wait("document.getElementById('createError').textContent === " + repr(refused) +
+                       " && document.querySelector('#createRuns .createUnsettled .createCardText').textContent.indexOf('Ubuntu-Other') !== -1"),
+          "the settle refusal was not plain or did not refresh the state")
+    check(control_state(browser)["createSettles"] == [], "a refused settle was recorded as a request")
+    # Close the new run: double click sends one request, then the closed notice and the form.
+    clicked(browser, '#createRuns button[data-create-action="open-close"]')
+    check(browser.wait("!!document.querySelector('#createRuns .createSettleBox')"), "the second confirmation did not open")
+    clicked(browser, '#createRuns input[data-create-tick]')
+    check(browser.wait("!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "the tick did not enable the second confirm")
+    browser.evaluate("var b = document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]'); "
+                     "b.focus(); b.click(); b.click(); true")
+    check(browser.wait("document.getElementById('createForm').hidden === false && "
+                       "!document.getElementById('createClosedNotice').hidden && "
+                       "document.querySelector('#createRuns .createUnsettled') === null"),
+          "closing did not say it was closed and offer the normal form")
+    check(browser.evaluate("document.getElementById('createClosedNotice').textContent === "
+                           "TEXTS[document.documentElement.lang].createClosedNotice"),
+          "the closed notice is not the plain one")
+    closed_text = browser.evaluate("document.getElementById('createClosedNotice').textContent")
+    check(("No se borró nada" in closed_text if lang == "es" else "Nothing was deleted" in closed_text),
+          f"the closed notice does not say nothing was deleted: {closed_text}")
+    settles = control_state(browser)["createSettles"]
+    check(len(settles) == 1 and settles[0] == {"run": "run-close-2", "acknowledged": True},
+          f"the settle body or double click is wrong: {settles}")
+    # The normal form works again with a new preview.
+    previews_before = len(control_state(browser)["createPreviews"])
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden && document.getElementById('createClosedNotice').hidden"),
+          "a new preview after closing did not work")
+    check(len(control_state(browser)["createPreviews"]) == previews_before + 1,
+          "the new preview after closing was not requested")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_needs_removal_and_no_continue(browser, lang):
+    """Unit 4 1: needsRemoval says it waits to be removed and this version cannot remove it
+    here, offers no Continue, and closing still follows canSettle."""
+    control(browser, reset=True, createPhase="idle",
+            createUnsettled={"run": "run-rem", "distro": "Ubuntu-Rem", "state": "removal-incomplete",
+                             "canResume": False, "canSettle": True, "needsRemoval": True,
+                             "elevationUncertain": False},
+            createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the removal card did not show")
+    card_text = browser.evaluate("document.querySelector('#createRuns .createUnsettled .createCardText').textContent")
+    check(TEXTS(browser, "createNeedsRemoval") in card_text,
+          f"the removal card does not say it is waiting to be removed: {card_text}")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createResultStates['removal-incomplete']") in card_text,
+          f"the removal card does not say what happened: {card_text}")
+    check(not browser.evaluate("!!document.querySelector('#createRuns [data-create-action=\"continue-unsettled\"]')"),
+          "a Continue button was offered while the environment waits to be removed")
+    check(browser.evaluate("!!document.querySelector('#createRuns [data-create-action=\"open-close\"]')"),
+          "closing was not offered when canSettle is true")
+    clicked(browser, '#createRuns button[data-create-action="open-close"]')
+    check(browser.wait("document.querySelector('#createRuns .createSettleBox') && "
+                       "!document.querySelector('#createRuns .createSettleWarning')"),
+          "a normal removal confirmation showed the uncertain elevation warning")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_resumable_list_order_show_more_and_continue(browser, lang):
+    """Unit 4 2 and 3: resumable creations show name, step, reason and Continue (no close),
+    newest first, three at a time behind show more; Continue sends {"run": ...}; while an
+    unsettled creation exists resumable entries offer no Continue."""
+    plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-res-list")
+    resumable = [
+        {"run": "run-100", "distro": "Env-100", "state": "partial", "step": "distro", "code": "command-failed"},
+        {"run": "run-200", "distro": "Env-200", "state": "cancelled", "step": "linux-user", "code": None},
+        {"run": "run-300", "distro": "Env-300", "state": "partial", "step": "wsl-conf", "code": "guest-delivery"},
+        {"run": "run-400", "distro": "Env-400", "state": "partial", "step": "wsl2", "code": "command-failed"},
+        {"run": "run-500", "distro": "Env-500", "state": "partial", "step": "distro", "code": "future-code"},
+    ]
+    control(browser, reset=True, createPhase="ready", createPreview=plan,
+            createUnsettled=None, createResumable=resumable, createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 3"),
+          "the resumable list did not show three entries")
+    intro = browser.evaluate("document.querySelector('#createRuns .createResumableIntro').textContent")
+    check(intro == TEXTS(browser, "createResumableIntro"),
+          f"the resumable intro is wrong: {intro!r}")
+    hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint')?.textContent")
+    check(hint == TEXTS(browser, "createContinueGoesOn"),
+          f"resumable Continue does not say what it will do before the click: {hint!r}")
+    order = browser.evaluate("Array.from(document.querySelectorAll('#createRuns .createResumableItem')).map(li => li.dataset.run)")
+    check(order == ["run-500", "run-400", "run-300"], f"the resumable list is not newest first: {order}")
+    first_text = browser.evaluate("document.querySelector('#createRuns .createResumableItem').textContent")
+    expected_text = browser.evaluate("TEXTS[document.documentElement.lang].createResumablePartial("
+                                     "'Env-500', TEXTS[document.documentElement.lang].createStepNames.distro) + ' ' + "
+                                     "createReasonWords('future-code')")
+    check(expected_text in first_text and TEXTS(browser, "createContinue") in first_text,
+          f"a resumable entry lacks its name, step, reason or Continue: {first_text!r} vs {expected_text!r}")
+    check(browser.evaluate("Array.from(document.querySelectorAll('#createRuns .createResumableItem button')).every(b => "
+                           "b.textContent === TEXTS[document.documentElement.lang].createContinue)"),
+          "a resumable entry has a button other than Continue")
+    check(not browser.evaluate("!!document.querySelector('#createRuns [data-create-action=\"open-close\"]')"),
+          "a resumable entry offered a close button")
+    more = browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"toggle-resumable\"]')?.textContent")
+    check(more == TEXTS(browser, "createShowMore"), f"the show more button is missing or wrong: {more!r}")
+    clicked(browser, '#createRuns button[data-create-action="toggle-resumable"]')
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 5"),
+          "show more did not show the rest")
+    full_order = browser.evaluate("Array.from(document.querySelectorAll('#createRuns .createResumableItem')).map(li => li.dataset.run)")
+    check(full_order == ["run-500", "run-400", "run-300", "run-200", "run-100"],
+          f"the full resumable list is not newest first: {full_order}")
+    check("Env-200" in browser.evaluate("document.querySelectorAll('#createRuns .createResumableItem')[3].textContent"),
+          "the cancelled entry name is missing")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createResumableCancelled('Env-200', "
+                           "TEXTS[document.documentElement.lang].createStepNames['linux-user'])") in
+          browser.evaluate("document.querySelectorAll('#createRuns .createResumableItem')[3].textContent"),
+          "the cancelled entry does not say it was cancelled at its step")
+    clicked(browser, '#createRuns button[data-create-action="continue-resumable"][data-run="run-500"]')
+    check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
+          "Continue from the resumable list did not show the running view")
+    resumes = control_state(browser)["createResumes"]
+    check(len(resumes) == 1 and resumes[0] == {"run": "run-500"},
+          f"resumable Continue sent the wrong body: {resumes}")
+    control(browser, createPhase="finished",
+            createFinished={"run": "run-500", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                            {"id": "distro", "state": "checked", "code": None}],
+            createResumable=[], createUnsettled=None)
+    check(browser.wait("document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultDone"),
+          "the resumable continuation did not end done")
+    # While an unsettled creation exists, resumable entries offer no Continue.
+    control(browser, createPhase="ready", createPreview=plan,
+            createUnsettled={"run": "run-block", "distro": "Ubuntu-Block", "state": "interrupted",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": False},
+            createResumable=resumable[:2])
+    check(browser.wait("document.querySelector('#createRuns .createUnsettled') && "
+                       "document.querySelectorAll('#createRuns .createResumableItem').length === 2"),
+          "the resumable entries did not show beside the unsettled card")
+    check(browser.evaluate("document.querySelectorAll('#createRuns [data-create-action=\"continue-resumable\"]').length === 0"),
+          "a resumable entry offered Continue while an unsettled creation blocks")
+    check(browser.evaluate("document.querySelectorAll('#createRuns [data-create-action=\"continue-unsettled\"]').length === 1"),
+          "the unsettled card lost its Continue button")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_continue_refusals_and_settle_refresh(browser, lang):
+    """Unit 4 3: every refusal is in plain words, refreshes the state, sends no request, and a
+    settle refusal clears the tick."""
+    control(browser, reset=True, createPhase="idle",
+            createUnsettled={"run": "run-ref-1", "distro": "Ubuntu-Ref1", "state": "interrupted",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": False},
+            createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the refusal card did not show")
+    # The first refusal shows a state refreshed by polling: a new run appears.
+    control(browser, createUnsettled={"run": "run-ref-2", "distro": "Ubuntu-Ref2", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False},
+            createRefuseNext="busy")
+    clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
+    busy_words = create_code_words(browser, "busy")
+    check(browser.wait("document.getElementById('createError').textContent === " + repr(busy_words) +
+                       " && document.querySelector('#createRuns .createUnsettled .createCardText').textContent.indexOf('Ubuntu-Ref2') !== -1"),
+          "a busy refusal did not show or did not refresh the card")
+    for code in ["closing", "locked", "not-unsettled", "not-resumable", "acknowledgement-required", "future-refusal-xyz"]:
+        control(browser, createRefuseNext=code)
+        clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
+        expected = create_code_words(browser, code)
+        check(browser.wait("document.getElementById('createError').textContent === " + repr(expected)),
+              f"the refusal {code} did not show its plain words")
+        if code in ("not-unsettled", "not-resumable", "future-refusal-xyz"):
+            check(code not in body(browser), f"the raw code {code} reached the reader")
+        check(control_state(browser)["createResumes"] == [],
+              f"a refused Continue still recorded a request: {control_state(browser)['createResumes']}")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createFallbackError === createWords('future-refusal-xyz')"),
+          "an unknown refusal did not get the plain fallback")
+    # Settle refusal: state changes on the same run, the refusal is plain, the tick is cleared
+    # and the refreshed state (the elevation warning) shows.
+    plan = create_plan(name="Ubuntu-Ref2", plan_id="create-plan-ref-settle")
+    control(browser, createPhase="ready", createPreview=plan, createRefuseNext=None)
+    check(browser.wait("create && create.phase === 'ready' && "
+                       "!!document.querySelector('#createRuns button[data-create-action=\"open-close\"]')"),
+          "the unsettled card lost its close button")
+    clicked(browser, '#createRuns button[data-create-action="open-close"]')
+    check(browser.wait("!!document.querySelector('#createRuns .createSettleBox')"), "the confirmation did not open")
+    clicked(browser, '#createRuns input[data-create-tick]')
+    check(browser.wait("!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "the tick did not enable confirm")
+    control(browser, createUnsettled={"run": "run-ref-2", "distro": "Ubuntu-Ref2", "state": "pending-restart",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": True},
+            createRefuseNext="locked")
+    clicked(browser, '#createRuns button[data-create-action="confirm-close"]')
+    locked_words = create_code_words(browser, "locked")
+    check(browser.wait("document.getElementById('createError').textContent === " + repr(locked_words) +
+                       " && !document.querySelector('#createRuns input[data-create-tick]').checked && "
+                       "document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled && "
+                       "!!document.querySelector('#createRuns .createSettleWarning')"),
+          "the settle refusal was not plain, did not clear the tick or did not refresh the state")
+    check(control_state(browser)["createSettles"] == [], "a refused settle was recorded")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_same_session_pending_restart_continue(browser, lang):
+    """Unit 4 5 and 3: after a pending-restart in this same session the card offers Continue
+    without reopening the application; continuing only checks again, can end pending-restart
+    again, and later ends done with the fresh preview notice."""
+    control(browser, reset=True, wslAbsent=True)
+    reload_create_idle(browser, lang)
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the platform preview did not show")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"), "the tick did not enable Start")
+    clicked(browser, "#createStart")
+    check(browser.wait("create && create.phase === 'running'"), "the platform run did not start")
+    restart = {"run": "run-restart-session", "distro": "Ubuntu-26.04", "state": "pending-restart",
+               "canResume": True, "canSettle": True, "needsRemoval": False, "elevationUncertain": False}
+    control(browser, createPhase="finished",
+            createFinished={"run": "run-restart-session", "state": "pending-restart", "code": "pending-restart"},
+            createProgress=[{"id": "wsl2", "state": "waiting", "code": "pending-restart"}],
+            createUnsettled=restart, createResumable=[])
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "document.querySelector('#createRuns .createUnsettled') && "
+                       "!!document.querySelector('#createRuns [data-create-action=\"continue-unsettled\"]')"),
+          "the pending-restart card did not appear in the same session")
+    hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint').textContent")
+    check(hint == TEXTS(browser, "createContinueChecksOnly"),
+          f"pending-restart Continue does not say it only checks: {hint!r}")
+    check(("nunca abre un segundo instalador" in hint if lang == "es" else "never opens a second installer" in hint),
+          f"the checks-only hint lacks the no-second-installer promise: {hint}")
+    clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
+    check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
+          "Continue from the pending-restart card did not run")
+    resumes = control_state(browser)["createResumes"]
+    check(len(resumes) == 1 and resumes[0] == {"run": "run-restart-session"},
+          f"the pending-restart Continue sent the wrong body: {resumes}")
+    control(browser, createPhase="finished",
+            createFinished={"run": "run-restart-session", "state": "pending-restart", "code": "pending-restart"},
+            createProgress=[{"id": "wsl2", "state": "waiting", "code": "pending-restart"}],
+            createUnsettled=restart, createResumable=[])
+    check(browser.wait("document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultStates['pending-restart'] && "
+                       "!!document.querySelector('#createRuns [data-create-action=\"continue-unsettled\"]')"),
+          "continuing did not end pending-restart again with the card still offered")
+    clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
+    check(browser.wait("create && create.phase === 'running'"), "the second Continue did not run")
+    control(browser, createPhase="finished",
+            createFinished={"run": "run-restart-session", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None}],
+            createUnsettled=None, createResumable=[], createFreshPreviewRequired=True)
+    check(browser.wait("document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultFresh && "
+                       "document.querySelector('#createRuns .createUnsettled') === null"),
+          "the continued platform run did not end with the fresh preview notice")
+    resumes = control_state(browser)["createResumes"]
+    check(len(resumes) == 2 and resumes[1] == {"run": "run-restart-session"},
+          f"the second Continue sent the wrong body: {resumes}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_focus_when_back_disappears(browser, lang):
+    """N1: focus is not lost when Back disappears under an unsettled or journal block; the
+    blocked error view has a visible focus target and keeps its reason visible."""
+    control(browser, reset=True, createPhase="finished",
+            createFinished={"run": "run-focus", "state": "partial", "code": "command-failed"},
+            createProgress=[{"id": "distro", "state": "failed", "code": "command-failed"}],
+            createUnsettled=None, createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "document.getElementById('createResultBack').getClientRects().length > 0"),
+          "the result did not show with a visible Back")
+    browser.evaluate("document.getElementById('createResultBack').focus()")
+    control(browser, createUnsettled={"run": "run-focus", "distro": "Ubuntu-Focus", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False})
+    check(browser.wait("document.getElementById('createResultBack').hidden && "
+                       "document.querySelector('#createRuns .createUnsettled') && "
+                       "document.activeElement && document.activeElement.id === 'createResultState' && "
+                       "document.activeElement.getClientRects().length > 0"),
+          f"focus was lost when the result Back disappeared: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+    # Error view with an unsettled block: Back hidden, reason visible, visible focus target.
+    control(browser, createPhase="error", createError={"code": "command-failed"},
+            createPreview=None, createProgress=None, createFinished=None, createUnsettled=None,
+            createJournalError=None)
+    check(browser.wait("!document.getElementById('createErrorRow').hidden && "
+                       "document.getElementById('createErrorBack').getClientRects().length > 0"),
+          "the error view did not show with a visible Back")
+    browser.evaluate("document.getElementById('createErrorBack').focus()")
+    check(browser.wait("document.getElementById('createError').textContent === " +
+                       repr(create_code_words(browser, "command-failed"))),
+          "the error reason is not visible")
+    control(browser, createUnsettled={"run": "run-focus", "distro": "Ubuntu-Focus", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False})
+    check(browser.wait("document.getElementById('createErrorRow').hidden && "
+                       "document.getElementById('createErrorBack').getClientRects().length === 0 && "
+                       "document.getElementById('createError').textContent === " +
+                       repr(create_code_words(browser, "command-failed")) + " && "
+                       "document.activeElement && document.activeElement.id === 'createError' && "
+                       "document.activeElement.getClientRects().length > 0"),
+          f"the error view blocked by an unsettled creation lost focus or its reason: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+    # Error view with only a journal error: same visible target and visible reason.
+    control(browser, createUnsettled=None, createJournalError=None)
+    check(browser.wait("!document.getElementById('createErrorRow').hidden && "
+                       "document.getElementById('createErrorBack').getClientRects().length > 0"),
+          "the error view did not get its Back back")
+    browser.evaluate("document.getElementById('createErrorBack').focus()")
+    control(browser, createJournalError={"code": "journal-corrupt"})
+    check(browser.wait("document.getElementById('createErrorRow').hidden && "
+                       "document.getElementById('createErrorBack').getClientRects().length === 0 && "
+                       "document.getElementById('createError').textContent === " +
+                       repr(create_code_words(browser, "command-failed")) + " && "
+                       "document.activeElement && document.activeElement.id === 'createError' && "
+                       "document.activeElement.getClientRects().length > 0"),
+          "a journal block hid the error reason or lost its visible focus")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_keyboard_only_card_and_close(browser, lang):
+    """Unit 4 and 8: the card, Continue and the inline close confirmation work by keyboard
+    alone, with a visible focus."""
+    control(browser, reset=True, createPhase="ready",
+            createPreview=create_plan(name="Ubuntu-Key", plan_id="create-plan-key"),
+            createUnsettled={"run": "run-key", "distro": "Ubuntu-Key", "state": "interrupted",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": False},
+            createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the keyboard card did not show")
+
+    def key(name, code, vk, text=None):
+        extra = {"text": text} if text is not None else {}
+        browser.call("Input.dispatchKeyEvent", type="keyDown", key=name, code=code, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, **extra)
+        browser.call("Input.dispatchKeyEvent", type="keyUp", key=name, code=code, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, **extra)
+
+    browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"continue-unsettled\"]').focus()")
+    key("Tab", "Tab", 9)
+    check(browser.wait("document.activeElement && document.activeElement.dataset.createAction === 'open-close'"),
+          f"Tab did not reach the Close it button: {browser.evaluate('document.activeElement && document.activeElement.textContent')}")
+    outline = browser.evaluate("(() => { const cs = getComputedStyle(document.activeElement); return [cs.outlineStyle, parseFloat(cs.outlineWidth)]; })()")
+    check(outline[0] != "none" and outline[1] > 0, f"the Close it button has no visible focus: {outline}")
+    key("Enter", "Enter", 13, "\r")
+    check(browser.wait("!!document.querySelector('#createRuns .createSettleBox') && "
+                       "document.activeElement && document.activeElement.dataset.createTick === 'run-key'"),
+          "Enter did not open the confirmation and focus its tick")
+    key(" ", "Space", 32, " ")
+    check(browser.wait("document.querySelector('#createRuns input[data-create-tick]').checked && "
+                       "!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
+          "Space did not tick the close confirmation")
+    key("Tab", "Tab", 9)
+    check(browser.wait("document.activeElement && document.activeElement.dataset.createAction === 'confirm-close'"),
+          "Tab did not reach the confirm button")
+    key("Enter", "Enter", 13, "\r")
+    check(browser.wait("!document.getElementById('createForm').hidden && "
+                       "!document.getElementById('createClosedNotice').hidden"),
+          "Enter on the confirm button did not close the creation and show the form")
+    settles = control_state(browser)["createSettles"]
+    check(len(settles) == 1 and settles[0] == {"run": "run-key", "acknowledged": True},
+          f"the keyboard confirmation sent the wrong body: {settles}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_fake_strict_like_backend(browser, lang):
+    """The fake refuses wrong bodies, duplicate keys, wrong run ids, acknowledged other than
+    true, and resuming a non-blocking creation while another blocks, like the backend."""
+    control(browser, reset=True, createPhase="idle",
+            createUnsettled={"run": "run-block", "distro": "Ubuntu-Block", "state": "removal-incomplete",
+                             "canResume": False, "canSettle": True, "needsRemoval": True,
+                             "elevationUncertain": False},
+            createResumable=[{"run": "run-other", "distro": "Env-Other", "state": "partial",
+                              "step": "distro", "code": "command-failed"}],
+            createJournalError=None)
+    reload_create_idle(browser, lang)
+    cases = [
+        ("/api/create/resume", "{}", "invalid-request"),
+        ("/api/create/resume", '{"run":1}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block","extra":1}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block","run":"run-other"}', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-block"} trailing', "invalid-request"),
+        ("/api/create/resume", '{"run":"run-other"}', "not-unsettled"),
+        ("/api/create/resume", '{"run":"run-block"}', "not-resumable"),
+        ("/api/create/settle", "{}", "invalid-request"),
+        ("/api/create/settle", '{"run":"run-block"}', "acknowledgement-required"),
+        ("/api/create/settle", '{"run":"run-block","acknowledged":false}', "acknowledgement-required"),
+        ("/api/create/settle", '{"run":"run-block","acknowledged":"true"}', "invalid-request"),
+        ("/api/create/settle", '{"run":"run-block","acknowledged":true,"extra":1}', "invalid-request"),
+        ("/api/create/settle", '{"run":"run-block","run":"run-block","acknowledged":true}', "invalid-request"),
+        ("/api/create/settle", '{"run":"run-block","acknowledged":true,"acknowledged":true}', "invalid-request"),
+        ("/api/create/settle", '{"run":"run-wrong","acknowledged":true}', "not-unsettled"),
+        ("/api/create/preview", '{"name":"A","name":"B"}', "invalid-request"),
+        ("/api/create/start", '{"planId":"a","planId":"b"}', "invalid-request"),
+    ]
+    for path, raw, expected in cases:
+        answer = fake_post(path, raw)
+        check(answer.get("ok") is False and answer.get("code") == expected,
+              f"{path} {raw!r} answered {answer}, expected {expected}")
+    state = control_state(browser)
+    check(state["createResumes"] == [] and state["createSettles"] == [],
+          "a refused request was recorded as accepted")
+    check(state["createUnsettled"] and state["createUnsettled"]["run"] == "run-block",
+          "a refused request changed the unsettled state")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_card_details(browser, lang):
+    """The confirm button looks disabled until the tick, a warning that appears later clears
+    the tick, every Continue names its environment, and a refused Continue keeps the form."""
+    base = {"run": "run-detail", "distro": "Ubuntu-Test", "state": "interrupted", "canResume": True,
+            "canSettle": True, "needsRemoval": False, "elevationUncertain": False}
+    control(browser, reset=True, createUnsettled=base)
+    reload_page(browser, lang)
+    check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the card did not show")
+    check("Ubuntu-Test" in (browser.evaluate("document.querySelector('#createRuns .createUnsettled').getAttribute('aria-label')") or ""),
+          "the card has no name for a screen reader")
+    clicked(browser, '#createRuns button[data-create-action="open-close"]')
+    confirm = "document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]')"
+    check(browser.wait(f"!!{confirm}"), "the confirmation did not open")
+    check(browser.evaluate(f"parseFloat(getComputedStyle({confirm}).opacity)") < 1, "the disabled confirm button looks enabled")
+    clicked(browser, "#createRuns input[data-create-tick]")
+    check(browser.wait(f"!{confirm}.disabled && parseFloat(getComputedStyle({confirm}).opacity) === 1"),
+          "the enabled confirm button looks disabled")
+    control(browser, createUnsettled=dict(base, elevationUncertain=True))
+    check(browser.wait("!!document.querySelector('#createRuns .createSettleWarning')"), "the warning did not show")
+    check(browser.evaluate(f"{confirm}.disabled && !document.querySelector('#createRuns input[data-create-tick]').checked"),
+          "the tick given before the installer warning was kept")
+    # Back on the form after an old result, a refused Continue must not bring that result back.
+    control(browser, reset=True, createPhase="finished", createProgress=[],
+            createFinished={"run": "run-old", "state": "partial", "code": "command-failed"},
+            createResumable=[{"run": f"run-{name}", "distro": name, "state": "partial", "step": "distro", "code": None}
+                             for name in ("Lab-1", "Lab-2")])
+    reload_page(browser, lang)
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem button').length === 2"), "the list did not show")
+    names = browser.evaluate("Array.from(document.querySelectorAll('#createRuns .createResumableItem button')).map((b) => b.getAttribute('aria-label')).join('|')")
+    word = TEXTS(browser, "createContinue")
+    check(names == f"{word}: Lab-2|{word}: Lab-1", f"the Continue buttons do not name their environment: {names}")
+    clicked(browser, "#createResultBack")
+    check(browser.wait("document.getElementById('createForm').getClientRects().length > 0"), "the form did not show")
+    control(browser, createRefuseNext="locked")
+    clicked(browser, '#createRuns button[data-create-action="continue-resumable"]')
+    check(browser.wait("document.getElementById('createError').textContent === createWords('locked')"), "the refusal did not show")
+    check(browser.evaluate("document.getElementById('createForm').getClientRects().length > 0 && document.getElementById('createResult').hidden"),
+          "a refused Continue brought an old result back")
     control(browser, reset=True)
     reload_page(browser, lang)
 
@@ -3722,6 +4431,16 @@ CHECKS = [
     (c_create_finished_refreshes_environments_once, "create finished refreshes environments once"),
     (c_create_words_are_its_own, "create explains every code with its own words"),
     (c_create_quick_end_and_blocked_back, "create quick end, damaged answer and blocked Back"),
+    (c_create_unsettled_continue_runs_to_done, "create Continue from interrupted card runs to done"),
+    (c_create_close_uncertain_tick_warning_and_new_preview, "create close confirmation, tick, warning and new preview"),
+    (c_create_needs_removal_and_no_continue, "create needsRemoval says so and offers no Continue"),
+    (c_create_resumable_list_order_show_more_and_continue, "create resumable list order, show more and Continue"),
+    (c_create_continue_refusals_and_settle_refresh, "create Continue and settle refusals are plain and refresh"),
+    (c_create_same_session_pending_restart_continue, "create same-session pending-restart Continue"),
+    (c_create_focus_when_back_disappears, "create focus kept when Back disappears under a block"),
+    (c_create_keyboard_only_card_and_close, "create card and close confirmation by keyboard alone"),
+    (c_create_fake_strict_like_backend, "create fake refuses wrong bodies and duplicate keys"),
+    (c_create_card_details, "create card details: disabled look, late warning, names and refused Continue"),
 ]
 
 
