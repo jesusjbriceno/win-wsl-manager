@@ -98,7 +98,7 @@ DEFAULTS = {
     "createJournalError": None, "createFreshPreviewRequired": False,
     "createRefuseNext": None, "createPreviewData": None, "createPreviews": [],
     "createStarts": [], "createCancelBodies": [], "createCancels": 0,
-    "createPlanCounter": 0, "createNeverCalled": [], "failCreateGets": 0,
+    "createPlanCounter": 0, "createNeverCalled": [],
     "holdCreateGet": False, "holdCreateGetHeld": False,
     # An optional inventory override for the suggested name check, and the inventory read
     # counter / hold used by the refresh-after-finish check.
@@ -322,7 +322,7 @@ def apply_control(**kw):
                 "createUnsettled", "createResumable", "createJournalError",
                 "createFreshPreviewRequired", "createRefuseNext", "createPreviewData",
                 "createPreviews", "createStarts", "createCancelBodies", "createCancels",
-                "createPlanCounter", "createNeverCalled", "failCreateGets",
+                "createPlanCounter", "createNeverCalled",
                 "distroNames"):
         if key in kw:
             S[key] = kw[key]
@@ -431,9 +431,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/install/state":
             return self.reply(200, "application/json; charset=utf-8", install_state_json())
         if path == "/api/create/state":
-            if S["failCreateGets"]:
-                S["failCreateGets"] -= 1
-                return self.reply(500, "application/json; charset=utf-8", b"{}")
             if S["holdCreateGet"] and S["createPhase"] == "idle" and not S["holdCreateGetHeld"]:
                 S["holdCreateGet"] = False
                 S["holdCreateGetHeld"] = True
@@ -2541,7 +2538,7 @@ def c_create_reachable_name_and_no_auto_preview(browser, lang):
     control(browser, reset=True, distroNames=["Ubuntu-26.04", "Ubuntu-26.04-2"])
     clicked(browser, "#again")
     check(browser.wait("document.getElementById('createName').value === 'Ubuntu-26.04-3'"),
-          f"the suggestion collides with a listed environment: {browser.evaluate('document.getElementById(\'createName\').value')}")
+          "the suggestion collides with a listed environment")
     # Without environments, without WSL or with an unreadable WSL, creating is reachable as
     # the main action and the preview button is a real button.
     for flags, next_key in (({"noDistros": True}, "nextEmpty"), ({"wslAbsent": True}, "nextNoWsl"),
@@ -2692,6 +2689,9 @@ def c_create_platform_only_preview_and_done(browser, lang):
           f"the platform-only preview has the wrong steps: {steps}")
     check(browser.evaluate("document.getElementById('createPassword').hidden && document.getElementById('createExit').hidden"),
           "a platform-only plan still shows the password and exit notes")
+    note = browser.evaluate("document.getElementById('createCancelNotePreview').textContent")
+    # A full redraw with the same plan must not bring the general note back.
+    clicked(browser, f'[data-lang="{lang}"]')
     note = browser.evaluate("document.getElementById('createCancelNotePreview').textContent")
     check(note == TEXTS(browser, "createCancelNoteWslOnly"),
           f"the platform-only cancel note is not the WSL-only one: {note}")
@@ -2991,7 +2991,7 @@ def c_create_done_pending_restart_failed_and_unknown_codes(browser, lang):
     control(browser, createFinished={"run": "run-restart", "state": "pending-restart", "code": "pending-restart"},
             createProgress=[{"id": "wsl2", "state": "waiting", "code": "pending-restart"}])
     check(browser.wait("document.getElementById('createResultState').textContent === "
-                       "TEXTS[document.documentElement.lang].createResultPendingRestart"),
+                       "TEXTS[document.documentElement.lang].createResultStates['pending-restart']"),
           "the pending-restart ending did not show its words")
     restart = browser.evaluate("document.getElementById('createResultState').textContent")
     for piece in (["Reinicia Windows", "vuelve a abrir", "nunca reinicia"] if lang == "es"
@@ -3380,6 +3380,12 @@ def c_create_truthful_uncertain_and_elevation_words(browser, lang):
     short = browser.evaluate("TEXTS[document.documentElement.lang].createStepNames.wsl2")
     check(short in stopped and (short + ".") not in stopped,
           f"the stopped step is not the short name: {stopped}")
+    # The first uncertain attempt ends interrupted in the backend: the same sentence.
+    control(browser, createFinished={"run": "run-elev", "state": "interrupted", "code": "elevation-ambiguous"})
+    check(browser.wait("create.finished && create.finished.state === 'interrupted'"), "the interrupted state did not arrive")
+    check(browser.evaluate("document.getElementById('createResultState').textContent").strip() == elevation_words.strip() and
+          browser.evaluate("document.getElementById('createResultReason').textContent") == "",
+          "an interrupted uncertain install is not explained once with the honest sentence")
     # Unsettled with elevationUncertain true: same truth in the notice.
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-elev-1")
     control(browser, createPhase="ready", createPreview=plan, createFinished=None, createProgress=None,
@@ -3595,6 +3601,61 @@ def c_create_finished_refreshes_environments_once(browser, lang):
     check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
 
 
+def c_create_words_are_its_own(browser, lang):
+    """A code the backup or the install also uses is explained with the words of creating."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    index = 0 if lang == "es" else 1
+    control(browser, createPhase="error", createError={"code": "authorization-stale"})
+    check(browser.wait("document.getElementById('createError').textContent !== ''"), "no refusal was shown")
+    shown = browser.evaluate("document.getElementById('createError').textContent")
+    check(shown == browser.evaluate(f"CREATE_REASONS['authorization-stale'][{index}]"),
+          f"the creation refusal does not use its own words: {shown}")
+    borrowed = browser.evaluate(
+        "[CREATE_ERRORS, CREATE_REASONS, CREATE_PROBLEMS, CREATE_JOURNAL_ERRORS].flatMap((map) => Object.keys(map))"
+        ".filter((code) => [createWords(code), createReasonWords(code)].some((words) =>"
+        " ![CREATE_ERRORS, CREATE_REASONS, CREATE_PROBLEMS, CREATE_JOURNAL_ERRORS]"
+        f".some((map) => map[code] && map[code][{index}] === words))).join(' ')")
+    check(borrowed == "", f"codes explained with the words of another part: {borrowed}")
+
+
+def c_create_quick_end_and_blocked_back(browser, lang):
+    """A run that ends before any poll saw it running still refreshes the environments once, a
+    damaged answer is not explained as a foreign request, and Back never leads nowhere."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    control(browser, createPhase="ready", createPreview=create_plan(plan_id="create-plan-quick"))
+    check(browser.wait("document.getElementById('createGo').getClientRects().length > 0"), "the plan did not show")
+    clicked(browser, "#createConsent")
+    # An answer that is not JSON.
+    browser.evaluate("window.realFetch = window.fetch; window.fetch = (path, options) => path === '/api/create/start'"
+                     " ? Promise.resolve(new Response('<html>', { status: 500 })) : window.realFetch(path, options); true")
+    clicked(browser, "#createStart")
+    check(browser.wait("document.getElementById('createError').textContent === createWords('internal-error')"),
+          "a damaged answer is not explained as an internal failure")
+    # The run ends before the first poll after Start.
+    fetches = control_state(browser)["inventoryFetches"]
+    ended = json.dumps({"createPhase": "finished", "createProgress": [{"id": "distro", "state": "failed", "code": "command-failed"}],
+                        "createFinished": {"run": "run-quick", "state": "partial", "code": "command-failed"}})
+    browser.evaluate("window.fetch = async (path, options) => { if (path !== '/api/create/start') return window.realFetch(path, options);"
+                     f" await window.realFetch('/__control', {{ method: 'POST', body: {json.dumps(ended)} }});"
+                     " return new Response('{\"ok\":true}'); }; true")
+    clicked(browser, "#createConsent")
+    clicked(browser, "#createStart")
+    check(browser.wait("!document.getElementById('createResult').hidden"), "the quick result did not show")
+    time.sleep(2.4)
+    check(control_state(browser)["inventoryFetches"] == fetches + 1,
+          f"a quick run did not refresh the environments exactly once: {control_state(browser)['inventoryFetches'] - fetches}")
+    check(browser.evaluate("!document.getElementById('createResultBack').hidden"), "Back is missing")
+    # While the journal blocks a new start there is no form to go back to.
+    control(browser, createUnsettled={"run": "run-quick", "distro": "Ubuntu-Test", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False})
+    check(browser.wait("document.getElementById('createResultBack').hidden"), "Back leads to an empty section")
+    control(browser, reset=True)
+    reload_page(browser, lang)
+
+
 CHECKS = [
     (c_chosen_drive_kept_across_refreshes, "chosen drive kept across refreshes"),
     (c_tick_required_for_each_preview, "tick required for each preview"),
@@ -3659,6 +3720,8 @@ CHECKS = [
     (c_create_truthful_uncertain_and_elevation_words, "create truthful uncertain and elevation words"),
     (c_create_codes_exist_and_words_are_clean, "create codes exist and words are clean"),
     (c_create_finished_refreshes_environments_once, "create finished refreshes environments once"),
+    (c_create_words_are_its_own, "create explains every code with its own words"),
+    (c_create_quick_end_and_blocked_back, "create quick end, damaged answer and blocked Back"),
 ]
 
 

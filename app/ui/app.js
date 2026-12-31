@@ -231,7 +231,6 @@ const TEXTS = {
     createResultFresh: 'WSL está listo, pero el entorno todavía NO está creado.',
     createResultFreshNote: 'Solo se preparó WSL2. Para crear el entorno hace falta una vista previa nueva, después de reiniciar Windows si hace falta.',
     createFreshPreview: 'Ver una vista previa nueva',
-    createResultPendingRestart: 'WSL2 está instalado, pero Windows necesita reiniciarse. Reinicia Windows tú mismo y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
     createResultElevationAmbiguous: 'No se sabe si la instalación de WSL2 terminó. El instalador de Windows puede seguir abierto: deja que termine, reinicia Windows y vuelve a abrir la aplicación. La aplicación nunca reinicia Windows.',
     createResultStates: {
       partial: 'La creación no terminó: se detuvo antes de completar todos los pasos.',
@@ -239,7 +238,7 @@ const TEXTS = {
       interrupted: 'La creación se interrumpió: no se sabe hasta dónde llegó.',
       uncertain: 'No se sabe si el entorno llegó a crearse; no se ha tocado.',
       'pending-restart': 'WSL2 está instalado, pero Windows necesita reiniciarse. Reinicia Windows tú mismo y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
-      'removal-incomplete': 'No se pudo terminar de quitar el entorno creado. Se puede intentar de nuevo.',
+      'removal-incomplete': 'No se pudo terminar de quitar el entorno creado.',
       removed: 'El entorno creado se quitó.',
       closed: 'La creación se dio por cerrada sin tocar nada.',
     },
@@ -484,7 +483,6 @@ const TEXTS = {
     createResultFresh: 'WSL is ready, but the environment is NOT created yet.',
     createResultFreshNote: 'Only WSL2 was prepared. Creating the environment needs a new preview, after restarting Windows if needed.',
     createFreshPreview: 'See a new preview',
-    createResultPendingRestart: 'WSL2 is installed, but Windows needs a restart. Restart Windows yourself and open the application again: the application never restarts Windows.',
     createResultElevationAmbiguous: 'It is not known whether the WSL2 installation finished. The Windows installer may still be open: let it finish, restart Windows and open the application again. The application never restarts Windows.',
     createResultStates: {
       partial: 'The creation did not finish: it stopped before completing every step.',
@@ -492,7 +490,7 @@ const TEXTS = {
       interrupted: 'The creation was interrupted: how far it got is not known.',
       uncertain: 'It is not known whether the environment was created; it has not been touched.',
       'pending-restart': 'WSL2 is installed, but Windows needs a restart. Restart Windows yourself and open the application again: the application never restarts Windows.',
-      'removal-incomplete': 'The created environment could not be removed completely. It can be tried again.',
+      'removal-incomplete': 'The created environment could not be removed completely.',
       removed: 'The created environment was removed.',
       closed: 'The creation was closed without touching anything.',
     },
@@ -690,7 +688,7 @@ const CREATE_REASONS = {
   'running-distro': ['La aplicación está abierta dentro de ese entorno, así que no se puede quitar desde ahí.', 'The application is open inside that environment, so it cannot be removed from there.'],
   'not-resumable': ['Esa creación no se puede continuar.', 'That creation cannot be continued.'],
   locked: ['Otra copia de la aplicación está usando la carpeta de datos; vuelve a intentarlo en un momento.', 'Another copy of the application is using the data folder; try again in a moment.'],
-  'removal-incomplete': ['No se pudo terminar de quitar el entorno creado. Se puede intentar de nuevo.', 'The created environment could not be removed completely. It can be tried again.'],
+  'removal-incomplete': ['No se pudo terminar de quitar el entorno creado.', 'The created environment could not be removed completely.'],
   'registry-unreadable': ['No se pudieron leer los entornos registrados.', 'The registered environments could not be read.'],
   'distro-missing': ['El entorno nuevo ya no está.', 'The new environment is no longer there.'],
   'distro-mismatch': ['La configuración se intentó aplicar en otro entorno; no se ha tocado nada.', 'The setup was tried in another environment; nothing has been touched.'],
@@ -698,10 +696,16 @@ const CREATE_REASONS = {
   apply: ['No se pudo aplicar la configuración del entorno.', 'The environment setup could not be applied.'],
 };
 
+/** The one lookup of creation codes: the words of creating come first, and the ones shared
+ * with the other parts are only used for codes creating has no words for. */
+function createEntry(code) {
+  return CREATE_ERRORS[code] || CREATE_REASONS[code] || CREATE_PROBLEMS[code] || CREATE_JOURNAL_ERRORS[code]
+    || ERRORS[code] || ANALYSIS_ERRORS[code] || INSTALL_ERRORS[code];
+}
+
 /** Plain words for a creation error or refusal; an unknown code never reaches the reader. */
 function createWords(code) {
-  const entry = CREATE_ERRORS[code] || ERRORS[code] || ANALYSIS_ERRORS[code] || INSTALL_ERRORS[code]
-    || CREATE_JOURNAL_ERRORS[code] || CREATE_PROBLEMS[code] || CREATE_REASONS[code];
+  const entry = createEntry(code);
   if (!entry) return TEXTS[lang].createFallbackError;
   return lang === 'es' ? entry[0] : entry[1];
 }
@@ -718,8 +722,7 @@ function createProblemWords(code) {
 
 /** Plain words for why a creation stopped; unknown codes get a plain sentence. */
 function createReasonWords(code) {
-  const entry = CREATE_REASONS[code] || CREATE_ERRORS[code] || ERRORS[code] || ANALYSIS_ERRORS[code]
-    || INSTALL_ERRORS[code] || CREATE_JOURNAL_ERRORS[code] || CREATE_PROBLEMS[code];
+  const entry = createEntry(code);
   if (!entry) {
     return lang === 'es' ? 'La preparación no terminó como se esperaba.'
       : 'The preparation did not finish as expected.';
@@ -1976,6 +1979,8 @@ let createPlanKey = '';
 let createProgressKey = '';
 let createRunsKey = '';
 /** Set once when this page sees running -> finished, so the inventory is read again once. */
+/** True from an accepted Start, or a run seen running, until its end is seen. */
+let createAwaitingEnd = false;
 let createRefreshPending = false;
 /** Page-side elapsed time while running (the state carries no start time). */
 let createStartedAt = null;
@@ -2023,7 +2028,7 @@ async function postCreate(path, body) {
   try {
     return await response.json();
   } catch {
-    return { ok: false, code: 'refused' };
+    return { ok: false, code: 'internal-error' };
   }
 }
 
@@ -2044,8 +2049,13 @@ async function pollCreate() {
     }
     const previousPhase = create ? create.phase : null;
     create = next;
-    // The page refreshes the inventory once when a run it saw running ends; never in a loop.
-    if (previousPhase === 'running' && next.phase === 'finished') createRefreshPending = true;
+    // The page refreshes the inventory once when a run it started or saw running ends, even
+    // if no poll saw it running; never in a loop.
+    if (next.phase === 'running') createAwaitingEnd = true;
+    if (createAwaitingEnd && ['finished', 'error'].includes(next.phase)) {
+      createAwaitingEnd = false;
+      createRefreshPending = true;
+    }
     // A new preview arriving from the backend after another phase shows its plan again,
     // unless the user is still on the form of the same ready phase (Back).
     if (previousPhase && previousPhase !== next.phase && next.phase === 'ready') {
@@ -2075,6 +2085,7 @@ async function actCreate(path, body) {
   let answer = null;
   try {
     answer = await postCreate(path, body);
+    if (answer.ok && path === '/api/create/start') createAwaitingEnd = true;
     if (epoch === createEpoch && !answer.ok) {
       createRefusal = answer.code;
       if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
@@ -2159,7 +2170,6 @@ function renderCreatePlan(t, preview, blockedByJournal) {
     $('createPlatformOnly').hidden = !platformOnly;
     $('createPassword').hidden = platformOnly;
     $('createExit').hidden = platformOnly;
-    $('createCancelNotePreview').textContent = platformOnly ? t.createCancelNoteWslOnly : t.createCancelNote;
     const warnings = $('createWarnings');
     warnings.replaceChildren();
     for (const code of preview.warnings || []) {
@@ -2173,6 +2183,8 @@ function renderCreatePlan(t, preview, blockedByJournal) {
     say($('createPlanRefusal'), refusalText);
     $('createGo').hidden = blocked || blockedByJournal;
   }
+  // Outside the key: a full redraw writes the general note back from its data-text.
+  $('createCancelNotePreview').textContent = platformOnly ? t.createCancelNoteWslOnly : t.createCancelNote;
   if (blocked || blockedByJournal) {
     clearCreateConsent();
   } else {
@@ -2243,7 +2255,8 @@ function renderCreateResult(t) {
     const touched = progress.filter((step) => step.state !== 'pending');
     stopped = touched.length ? touched[touched.length - 1] : null;
   }
-  const elevationAmbiguous = state === 'pending-restart' &&
+  // The first uncertain attempt ends interrupted and a resumed one pending-restart.
+  const elevationAmbiguous = state !== 'done' &&
     (finished.code === 'elevation-ambiguous' || Boolean(stopped && stopped.code === 'elevation-ambiguous'));
   let headline;
   let reason = '';
@@ -2256,7 +2269,7 @@ function renderCreateResult(t) {
     headline = t.createResultElevationAmbiguous;
     if (finished.code && finished.code !== 'elevation-ambiguous') reason = createReasonWords(finished.code);
   } else if (state === 'pending-restart') {
-    headline = t.createResultPendingRestart;
+    headline = t.createResultStates['pending-restart'];
     if (finished.code && finished.code !== 'pending-restart') reason = createReasonWords(finished.code);
   } else if (state === 'uncertain') {
     headline = finished.code === 'distro-unowned' ? t.createResultUncertainUnowned : t.createResultStates.uncertain;
@@ -2306,7 +2319,9 @@ function renderCreate() {
   $('createPlan').hidden = !planView;
   $('createRun').hidden = !runView;
   $('createResult').hidden = !resultView;
-  $('createErrorRow').hidden = !errorPhase;
+  // While the journal blocks a new start there is no form to go back to.
+  $('createErrorRow').hidden = !errorPhase || blockedByJournal;
+  $('createResultBack').hidden = blockedByJournal;
   const freshFormNote = formView && create && create.freshPreviewRequired && create.phase === 'finished';
   say($('createFormNote'), freshFormNote ? `${t.createResultFresh} ${t.createResultFreshNote}` : '');
   const focused = $('create').contains(document.activeElement) ? document.activeElement : null;
