@@ -293,7 +293,7 @@ fn glue(window_handle: Arc<Mutex<Option<isize>>>, tray_shown: Arc<Mutex<bool>>) 
 
 pub fn open() -> Result<(), String> {
     // Keep the embedded Linux guest in the release executable despite link-time garbage collection
-    // and stripping; the native executor will read it from there in a later slice.
+    // and stripping; the creation part receives it below and the engine sends it over stdin.
     std::hint::black_box(win_wsl_manager::embedded_guest::GUEST);
     let text = |error: &dyn std::fmt::Display| error.to_string();
     let events = EventLoop::new();
@@ -332,8 +332,17 @@ pub fn open() -> Result<(), String> {
             notify: notify_closure(window_handle.clone(), tray_shown.clone(), Notice::Install),
         },
     ));
-    // The creation preview shares the same read-only host and busy place; it never executes.
-    let create_app = Arc::new(CreateApp::new(host.clone(), busy.clone()));
+    // The creation part shares the same host and busy place; it receives the embedded guest
+    // bytes and the engine's normal host journal folder, never the WebView data folder.
+    // Without that folder creation refuses to start: a temporary one could be emptied, and the
+    // application would forget which distro it owns and which run is unfinished.
+    let journal = win_wsl_manager_engine::run_cli::default_state(true, |key| std::env::var(key).ok());
+    let create_app = Arc::new(CreateApp::new(
+        host.clone(),
+        busy.clone(),
+        win_wsl_manager::embedded_guest::GUEST.to_vec(),
+        journal,
+    ));
     let app_for_requests = app.clone();
     let analysis_for_requests = analysis_app.clone();
     let install_for_requests = install_app.clone();
@@ -386,6 +395,7 @@ pub fn open() -> Result<(), String> {
 
     let app_for_close = app.clone();
     let install_for_close = install_app.clone();
+    let create_for_close = create_app.clone();
     let handle_for_loop = window_handle.clone();
     let tray_for_loop = tray_shown.clone();
     events.run(move |event, _, flow| {
@@ -396,11 +406,12 @@ pub fn open() -> Result<(), String> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 // Signing out or shutting Windows down is not refused, only closing the window.
                 // During a run the window refuses to close and the page says to cancel first (V5),
-                // and while an install's terminal is open it refuses for the same reason (X9).
-                // An analysis never blocks closing: the page's program ends with the window,
-                // and whether the Linux side stops at once is not proven; the script the
-                // program runs writes nothing itself, but the user's start-up files may.
-                if may_close(&app_for_close, &install_for_close) {
+                // while an install's terminal is open it refuses for the same reason (X9), and
+                // while a creation runs it refuses too. An analysis never blocks closing: the
+                // page's program ends with the window, and whether the Linux side stops at once
+                // is not proven; the script the program runs writes nothing itself, but the
+                // user's start-up files may.
+                if may_close(&app_for_close, &install_for_close, &create_for_close) {
                     remove_tray(&handle_for_loop, &tray_for_loop, true);
                     *flow = ControlFlow::Exit;
                 }

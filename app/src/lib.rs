@@ -1,8 +1,8 @@
 //! What the window can ask for. Everything is embedded in the executable. The answers here are
 //! read-only; the other parts live in [`backup_ui`] (the copy of every distro),
 //! [`analysis_ui`] (the read-only analysis of one distro), [`install_ui`] (installing what is
-//! missing, in the user's own terminal) and [`create_ui`] (the read-only preview of a new
-//! distro), and share one busy place.
+//! missing, in the user's own terminal) and [`create_ui`] (the preview and consented run of a
+//! new distro), and share one busy place.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,9 +18,9 @@ pub mod embedded_guest;
 pub mod install_ui;
 
 /// The one busy place shared by the four parts — the backup, the analysis, the install and
-/// the creation preview (W6, X8): a request claims it under one lock, so two requests that
-/// arrive at the same moment cannot both start. Each part also keeps its own phase, but the
-/// claim is the final arbiter across all four.
+/// the creation part (W6, X8): a request claims it under one lock, so two requests that arrive
+/// at the same moment cannot both start. Each part also keeps its own phase, but the claim is
+/// the final arbiter across all four.
 pub struct Busy {
     owner: Mutex<Option<&'static str>>,
 }
@@ -32,7 +32,7 @@ impl Busy {
     }
 
     /// One busy place shared by the four parts of the window: backup, analysis, install and
-    /// creation preview (W6, X8).
+    /// creation (W6, X8).
     pub fn shared() -> Arc<Self> {
         Arc::new(Self::new())
     }
@@ -90,12 +90,25 @@ pub fn balloon_text(notice: Notice, end: RunEnd, lang: &str) -> (&'static str, &
     }
 }
 
-/// Asks both parts that can block closing whether the window may close: the backup first,
-/// then the install. A refusal by the backup never asks the install, the only part that
-/// remembers an accepted close; the backup keeps nothing when it accepts, so a refusal by the
-/// install leaves it working. The order matters.
-pub fn may_close(backup: &backup_ui::App, install: &install_ui::App) -> bool {
-    backup.request_close() && install.request_close()
+/// Whether the window may close: the backup is asked first, then creation, then the install. A
+/// refusal asks nobody after it. The backup does not remember an accepted close; creation does,
+/// so it is withdrawn when the install refuses; nothing comes after the install.
+pub fn may_close(
+    backup: &backup_ui::App,
+    install: &install_ui::App,
+    create: &create_ui::App,
+) -> bool {
+    if !backup.request_close() {
+        return false;
+    }
+    if !create.request_close() {
+        return false;
+    }
+    if !install.request_close() {
+        create.withdraw_close();
+        return false;
+    }
+    true
 }
 
 /// The page may only load what the executable embeds.

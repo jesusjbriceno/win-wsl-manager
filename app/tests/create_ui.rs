@@ -1,45 +1,81 @@
 //! The creation preview backend (T5c, S10, S14), tested on any system through the public
 //! routes against a fake host: nothing real is probed and no Windows or WSL command runs.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
-use win_wsl_manager::backup_ui::Request;
+use win_wsl_manager::backup_ui::{App as BackupApp, Drive, Glue as BackupGlue, Request};
 use win_wsl_manager::create_ui::App;
-use win_wsl_manager::Busy;
-use win_wsl_manager_engine::host::{Host, Registered};
+use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
+use win_wsl_manager::{may_close, Busy};
+use win_wsl_manager_engine::analysis::ANALYSIS_SCRIPT;
+use win_wsl_manager_engine::guest::GUEST_INSTALL_PATH;
+use win_wsl_manager_engine::host::{ElevatedError, Host, Registered};
+use win_wsl_manager_engine::install::PREVIEW_SCRIPT;
+use win_wsl_manager_engine::store::{Journal, Store};
 use win_wsl_manager_engine::{
     CommandOutput, SystemProbe, POWERSHELL_EXE, WSL_EXE, WSL_PACKAGE_EXE,
 };
 
+const GUEST_BYTES: &[u8] = b"fake wwm-guest bytes";
+const OS_RELEASE: &str = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nVERSION_ID=\"26.04\"\n";
+const INSTALL_ANALYSIS: &str = "user\t-\t1000\nshell\t-\tok\nnone\tjq\t-\nWWM-END\t3\n";
+const INSTALL_PREVIEW: &str = "aptget\t1\naptcache\t1\nroot\t0\nsudo\t1\nofflist\t1\noffer\tjq\tjq\t1.0-1\nsim\t1\t0\t0\t0\nWWM-END\t7\n";
+
 struct Inner {
     installed: bool,
+    version_ok: bool,
     distros: Vec<(String, String, bool)>,
     registry: Vec<(String, String)>,
     registry_error: Option<String>,
     probe_error: Option<String>,
     registry_panics: bool,
     gate: Option<Arc<(AtomicBool, AtomicBool)>>,
+    console_gate: Option<Arc<(AtomicBool, AtomicBool)>>,
     probes: Vec<String>,
     mutations: Vec<String>,
     os: String,
+    uid: Vec<(String, u32)>,
+    conf: Vec<String>,
+    terminated: Vec<String>,
+    delivered: Vec<u8>,
+    fail_distro: bool,
+    fail_delivery: bool,
+    elevated_error: Option<ElevatedError>,
+    elevated_calls: usize,
+    cannot_start: bool,
+    next_guid: u32,
 }
 
 impl Default for Inner {
     fn default() -> Self {
         Self {
             installed: true,
+            version_ok: true,
             distros: Vec::new(),
             registry: Vec::new(),
             registry_error: None,
             probe_error: None,
             registry_panics: false,
             gate: None,
+            console_gate: None,
             probes: Vec::new(),
             mutations: Vec::new(),
             os: "windows".into(),
+            uid: Vec::new(),
+            conf: Vec::new(),
+            terminated: Vec::new(),
+            delivered: Vec::new(),
+            fail_distro: false,
+            fail_delivery: false,
+            elevated_error: None,
+            elevated_calls: 0,
+            cannot_start: false,
+            next_guid: 2,
         }
     }
 }
@@ -97,6 +133,68 @@ impl Fake {
     fn note_mutation(&self, what: &str) {
         self.0.lock().unwrap().mutations.push(what.to_string());
     }
+
+    fn cannot_start(&self) -> &Self {
+        self.0.lock().unwrap().cannot_start = true;
+        self
+    }
+
+    fn fail_distro_create(&self) -> &Self {
+        self.0.lock().unwrap().fail_distro = true;
+        self
+    }
+
+    fn fail_delivery(&self) -> &Self {
+        self.0.lock().unwrap().fail_delivery = true;
+        self
+    }
+
+    fn console_gate(&self, gate: Arc<(AtomicBool, AtomicBool)>) -> &Self {
+        self.0.lock().unwrap().console_gate = Some(gate);
+        self
+    }
+
+    fn elevated_error(&self, error: ElevatedError) -> &Self {
+        self.0.lock().unwrap().elevated_error = Some(error);
+        self
+    }
+
+    fn elevated_calls(&self) -> usize {
+        self.0.lock().unwrap().elevated_calls
+    }
+
+    fn delivered(&self) -> Vec<u8> {
+        self.0.lock().unwrap().delivered.clone()
+    }
+
+    fn register_locked(inner: &mut Inner, name: &str) {
+        let number = inner.next_guid;
+        inner.next_guid += 1;
+        let guid = format!("22222222-0000-0000-0000-{number:012}");
+        inner.registry.push((guid, name.to_string()));
+        inner.distros.push((name.to_string(), "Stopped".into(), false));
+        inner.uid.push((name.to_string(), 0));
+    }
+}
+
+fn out(exit_code: i32, text: &str) -> CommandOutput {
+    plain(Some(exit_code), text)
+}
+
+fn list_utf16(names: &[String]) -> CommandOutput {
+    let text = names.join("\r\n");
+    let mut bytes = vec![0xFFu8, 0xFE];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    CommandOutput { exit_code: Some(0), stdout: bytes, stderr: Vec::new(), timed_out: false, truncated: false }
+}
+
+fn verbose_list(distros: &[(String, String, bool)]) -> String {
+    let mut lines = Vec::new();
+    for (name, state, is_default) in distros {
+        let mark = if *is_default { "* " } else { "" };
+        lines.push(format!("{mark}{name}    {state}    2"));
+    }
+    lines.join("\r\n")
 }
 
 fn plain(exit_code: Option<i32>, text: &str) -> CommandOutput {
@@ -200,20 +298,141 @@ impl Host for Fake {
             .map(|(guid, name)| Registered { guid, name })
             .collect())
     }
-    fn run_attached(&self, _: &[String]) -> Result<CommandOutput, String> {
+    fn run_attached(&self, args: &[String]) -> Result<CommandOutput, String> {
+        if self.0.lock().unwrap().cannot_start {
+            return Err("SECRET_RAW_HOST cannot start wsl.exe".into());
+        }
         self.note_mutation("attached");
-        Err("no".into())
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        match a.as_slice() {
+            ["--install", "Ubuntu-26.04", "--name", name, "--no-launch", "--version", "2"] => {
+                let mut inner = self.0.lock().unwrap();
+                Fake::register_locked(&mut inner, name);
+                let failed = inner.fail_distro;
+                Ok(out(if failed { 1 } else { 0 }, ""))
+            }
+            ["--terminate", name] => {
+                self.0.lock().unwrap().terminated.push(name.to_string());
+                Ok(out(0, ""))
+            }
+            _ => Ok(out(1, "")),
+        }
     }
-    fn run_read_only(&self, _: &[String], _: Duration) -> Result<CommandOutput, String> {
-        Err("no".into())
+    fn run_read_only(&self, args: &[String], _: Duration) -> Result<CommandOutput, String> {
+        if self.0.lock().unwrap().cannot_start {
+            return Err("SECRET_RAW_HOST cannot start wsl.exe".into());
+        }
+        let mut inner = self.0.lock().unwrap();
+        inner.probes.push(format!("readonly {args:?}"));
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        match a.as_slice() {
+            ["--version"] => {
+                if inner.installed && inner.version_ok {
+                    Ok(out(0, "WSL version: 3.0.5.0\nKernel version: 6.6\n"))
+                } else {
+                    Ok(out(1, ""))
+                }
+            }
+            ["--list", "--verbose"] => Ok(out(0, &verbose_list(&inner.distros))),
+            ["--distribution", name, "--exec", program, rest @ ..] => {
+                let program: &str = program;
+                let rest: &[&str] = rest;
+                let uid = inner.uid.iter().find(|(known, _)| known == name).map(|(_, uid)| *uid).unwrap_or(0);
+                let enabled = inner.conf.iter().any(|known| known == name);
+                let terminated = inner.terminated.iter().any(|known| known == name);
+                if program == "/usr/bin/id" && rest == ["-u"] {
+                    Ok(out(0, &format!("{uid}\n")))
+                } else if program == "/usr/bin/cat" && rest == ["/etc/os-release"] {
+                    Ok(out(0, OS_RELEASE))
+                } else if program == "/usr/bin/cat" && rest == ["/etc/wsl.conf"] && enabled {
+                    Ok(out(0, "# >>> win-wsl-manager:wsl-boot\n[boot]\nsystemd=true\n"))
+                } else if program == "/usr/bin/cat" && rest == ["/etc/wsl.conf"] {
+                    Ok(out(1, ""))
+                } else if program == "/usr/bin/ps" && enabled && terminated {
+                    Ok(out(0, "systemd\n"))
+                } else if program == "/usr/bin/ps" {
+                    Ok(out(0, "init\n"))
+                } else {
+                    Ok(out(1, ""))
+                }
+            }
+            _ => Ok(out(1, "")),
+        }
     }
-    fn run_stdin(&self, _: &[String], _: &[u8], _: Duration) -> Result<CommandOutput, String> {
+    fn run_read_only_until_cancelled(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        _: &win_wsl_manager_engine::apply::Cancel,
+    ) -> Result<CommandOutput, String> {
+        if args == ["--list", "--quiet"] || args == ["--list", "--running", "--quiet"] {
+            let names: Vec<String> = self.0.lock().unwrap().registry.iter().map(|(_, name)| name.clone()).collect();
+            return Ok(list_utf16(&names));
+        }
+        if args.iter().any(|arg| arg == ANALYSIS_SCRIPT) {
+            return Ok(out(0, INSTALL_ANALYSIS));
+        }
+        if args.iter().any(|arg| arg == PREVIEW_SCRIPT) {
+            return Ok(out(0, INSTALL_PREVIEW));
+        }
+        self.run_read_only(args, timeout)
+    }
+    fn run_stdin(&self, args: &[String], stdin: &[u8], _: Duration) -> Result<CommandOutput, String> {
+        if self.0.lock().unwrap().cannot_start {
+            return Err("SECRET_RAW_HOST cannot start wsl.exe".into());
+        }
         self.note_mutation("stdin");
-        Err("no".into())
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        match a.as_slice() {
+            ["--distribution", name, "--user", "root", "--exec", "/usr/bin/install", "-D", "-m", "0755", "/dev/stdin", path]
+                if *path == GUEST_INSTALL_PATH =>
+            {
+                let mut inner = self.0.lock().unwrap();
+                inner.delivered = stdin.to_vec();
+                let failed = inner.fail_delivery;
+                Ok(out(if failed { 1 } else { 0 }, ""))
+            }
+            ["--distribution", name, "--user", "root", "--exec", path, arg]
+                if *path == GUEST_INSTALL_PATH && arg == name =>
+            {
+                self.0.lock().unwrap().conf.push(name.to_string());
+                Ok(out(0, "applied run-0000000000000-0-0\n"))
+            }
+            _ => Ok(out(1, "")),
+        }
     }
-    fn run_console(&self, _: &[String]) -> Result<CommandOutput, String> {
+    fn run_console(&self, args: &[String]) -> Result<CommandOutput, String> {
+        if self.0.lock().unwrap().cannot_start {
+            return Err("SECRET_RAW_HOST cannot start wsl.exe".into());
+        }
         self.note_mutation("console");
-        Err("no".into())
+        let gate = self.0.lock().unwrap().console_gate.clone();
+        if let Some(gate) = gate {
+            gate.0.store(true, Ordering::SeqCst);
+            let start = Instant::now();
+            while !gate.1.load(Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(10), "the console gate was never released");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if let ["--distribution", name] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            let mut inner = self.0.lock().unwrap();
+            inner.uid.retain(|(known, _)| known != name);
+            inner.uid.push((name.to_string(), 1000));
+        }
+        Ok(out(0, ""))
+    }
+    fn run_elevated_platform_install(&self) -> Result<CommandOutput, ElevatedError> {
+        self.note_mutation("elevated");
+        let mut inner = self.0.lock().unwrap();
+        inner.elevated_calls += 1;
+        if inner.cannot_start {
+            return Err(ElevatedError::not_launched(None, "SECRET_RAW_ELEVATION cannot start"));
+        }
+        if let Some(error) = inner.elevated_error.take() {
+            return Err(error);
+        }
+        Ok(out(0, ""))
     }
     fn export(
         &self,
@@ -226,19 +445,55 @@ impl Host for Fake {
     }
 }
 
-struct Fixture {
-    app: Arc<App>,
-    analysis: Arc<AnalysisApp>,
-    fake: Arc<Fake>,
-    busy: Arc<Busy>,
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
-fn fixture(_name: &str) -> Fixture {
+struct Fixture {
+    _temp: Temp,
+    app: Arc<App>,
+    analysis: Arc<AnalysisApp>,
+    backup: Arc<BackupApp>,
+    install: Arc<InstallApp>,
+    fake: Arc<Fake>,
+    busy: Arc<Busy>,
+    journal: PathBuf,
+}
+
+fn fixture(name: &str) -> Fixture {
+    let base = std::env::temp_dir().join(format!("wwm-create-ui-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let temp = Temp(base.clone());
     let fake = Arc::new(Fake::default());
     let busy = Busy::shared();
-    let app = Arc::new(App::new(fake.clone(), busy.clone()));
+    let journal = base.join("host-journal");
+    let app = Arc::new(App::new(fake.clone(), busy.clone(), GUEST_BYTES.to_vec(), Some(journal.clone())));
     let analysis = Arc::new(AnalysisApp::new(fake.clone(), busy.clone()));
-    Fixture { app, analysis, fake, busy }
+    let install = Arc::new(InstallApp::new(
+        fake.clone(),
+        busy.clone(),
+        InstallGlue { now: Arc::new(Instant::now), notify: Arc::new(|_, _| ()) },
+    ));
+    let backup_base = base.clone();
+    let backup = Arc::new(BackupApp::with_busy(
+        fake.clone(),
+        BackupGlue {
+            drives: Box::new(|| vec![Drive { letter: "C:".into(), free: 100 }]),
+            stamp: Box::new(|| "2026-02-14-153004".into()),
+            now: Arc::new(Instant::now),
+            path_for: Box::new(move |display| backup_base.join(display.replace('\\', "/"))),
+            keep_awake: Arc::new(|_| ()),
+            notify: Arc::new(|_, _| ()),
+        },
+        PathBuf::from(r"C:\WinWslManager\wwm.exe"),
+        busy.clone(),
+    ));
+    Fixture { _temp: temp, app, analysis, backup, install, fake, busy, journal }
 }
 
 fn get(app: &App) -> (u16, String) {
@@ -322,6 +577,46 @@ fn wait_started(gate: &Arc<(AtomicBool, AtomicBool)>) {
     }
 }
 
+fn plan_id(json: &str) -> String {
+    field(json, "planId").expect("the ready preview carries planId")
+}
+
+fn start_plan(app: &App, id: &str) -> (u16, String) {
+    post(
+        app,
+        "/api/create/start",
+        &format!("{{\"planId\":\"{id}\"}}"),
+        Some(&token(app)),
+        Some("http://wwm.localhost"),
+    )
+}
+
+fn cancel(app: &App) -> (u16, String) {
+    post(app, "/api/create/cancel", "{}", Some(&token(app)), Some("http://wwm.localhost"))
+}
+
+fn craft_unsettled(journal: &Path) {
+    let _ = Store::open(journal).unwrap();
+    let id = "run-0000000000000-0-0";
+    let dir = journal.join("runs").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let mut log = Journal::create(&dir.join("journal")).unwrap();
+    log.append(&["begin", "host-1", "plan-id", "wsl-base", "wwm-lab", "hash", "0"]).unwrap();
+    log.append(&["step", "0", "wsl2"]).unwrap();
+    log.append(&["prepared", "0"]).unwrap();
+}
+
+fn wait_close_requested(app: &App) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if get(app).1.contains("\"closeRequested\":true") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("closeRequested never became true: {}", get(app).1);
+}
+
 #[test]
 fn the_routes_are_guarded_and_start_nothing() {
     let f = fixture("guard");
@@ -349,11 +644,21 @@ fn the_routes_are_guarded_and_start_nothing() {
     assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
     assert!(json.contains("\"preview\":null") && json.contains("\"error\":null"), "{json}");
     assert!(f.fake.probes().is_empty(), "a guarded request probed: {:?}", f.fake.probes());
-    // No start, apply or remove route exists.
-    for path in ["/api/create/start", "/api/create/apply", "/api/create/remove"] {
+    // The changing routes share the guard; apply, resume, close and remove do not exist.
+    let start_body = "{\"planId\":\"x\"}";
+    let (status, body) = post(&f.app, "/api/create/start", start_body, Some("wrong"), None);
+    assert_eq!((status, body.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
+    let (status, body) = post(&f.app, "/api/create/cancel", "{}", Some(&t), Some("http://evil.example"));
+    assert_eq!((status, body.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
+    let get_start = f.app.reply(Request { method: "GET", path: "/api/create/start", origin: None, token: None, body: &[] });
+    assert_eq!(get_start.status, 405);
+    let get_cancel = f.app.reply(Request { method: "GET", path: "/api/create/cancel", origin: None, token: None, body: &[] });
+    assert_eq!(get_cancel.status, 405);
+    for path in ["/api/create/apply", "/api/create/resume", "/api/create/close", "/api/create/remove"] {
         let (status, _) = post(&f.app, path, good, Some(&t), None);
         assert_eq!(status, 404, "{path}");
     }
+    assert!(f.fake.probes().is_empty(), "a guarded request probed: {:?}", f.fake.probes());
     assert!(f.fake.mutations().is_empty());
 }
 
@@ -681,4 +986,405 @@ fn panics_spawn_failures_and_non_windows_hosts_are_errors_and_free_busy() {
     assert!(!json.contains("Windows inventory"), "{json}");
     assert!(f.busy.claim("backup"));
     f.busy.release("backup");
+}
+
+// --- T5c unit 1: running the consented creation preview ----------------------
+
+#[test]
+fn an_accepted_preview_runs_to_done_with_progress_and_injected_guest_and_journal() {
+    let f = fixture("accepted");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"phase\":\"finished\""), "{done}");
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"state\":\"done\""), "{finished}");
+    assert!(finished.contains("\"code\":null"), "{finished}");
+    let run = field(finished, "run").expect("finished carries the run id");
+    assert!(run.starts_with("run-"), "{run}");
+    assert!(done.contains("\"preview\":null"), "{done}");
+    // The injected bytes and journal folder were used, never the WebView data folder.
+    assert_eq!(f.fake.delivered(), GUEST_BYTES);
+    assert!(f.journal.join("runs").join(&run).join("journal").is_file());
+    let mutations = f.fake.mutations();
+    assert!(mutations.iter().any(|m| m == "attached"), "{mutations:?}");
+    assert!(mutations.iter().any(|m| m == "console"), "{mutations:?}");
+    assert!(mutations.iter().any(|m| m == "stdin"), "{mutations:?}");
+    assert!(!mutations.iter().any(|m| m == "elevated" || m == "export"), "{mutations:?}");
+    // The preview was consumed: the same consent starts nothing a second time.
+    let probes = f.fake.probes().len();
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":false,\"code\":\"no-preview\"}");
+    assert_eq!(f.fake.probes().len(), probes, "a reused planId probed the host");
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+}
+
+#[test]
+fn start_refuses_extra_wrong_stale_blocked_and_guarded_bodies_before_host_or_state() {
+    let f = fixture("refusals");
+    let shown = ready(&f.app, "wwm-lab");
+    let first = plan_id(&shown);
+    let probes = f.fake.probes().len();
+    let mutations = f.fake.mutations().len();
+    let t = token(&f.app);
+    let reject_guard = |body: &str| {
+        let (status, answer) = post(&f.app, "/api/create/start", body, Some("wrong"), Some("http://wwm.localhost"));
+        assert_eq!((status, answer.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
+    };
+    reject_guard(&format!("{{\"planId\":\"{first}\"}}"));
+    let big = format!("{{\"planId\":\"{}\",\"pad\":\"{}\"}}", first, "x".repeat(16_000));
+    let (status, answer) = post(&f.app, "/api/create/start", &big, Some(&t), None);
+    assert_eq!((status, answer.as_str()), (403, "{\"ok\":false,\"code\":\"refused\"}"));
+    let reject = |body: &str| {
+        let (_, answer) = post(&f.app, "/api/create/start", body, Some(&t), Some("http://wwm.localhost"));
+        assert_eq!(answer, "{\"ok\":false,\"code\":\"invalid-request\"}", "{body}: {answer}");
+    };
+    for body in [
+        format!("{{\"planId\":\"{first}\",\"extra\":1}}"),
+        format!("{{\"planId\":\"{first}\",\"planId\":\"{first}\"}}"),
+        format!("{{\"planId\":\"{first}\",\"name\":\"wwm-lab\"}}"),
+        "{\"name\":\"wwm-lab\"}".into(),
+        "{\"planId\":123}".into(),
+        "{\"planId\":[\"x\"]}".into(),
+        format!("{{\"planId\":\"{first}\"}} trailing"),
+        "{}".into(),
+        "".into(),
+    ] {
+        reject(&body);
+    }
+    let (_, answer) = post(&f.app, "/api/create/start", "{\"planId\":\"x\"}", Some(&t), Some("http://wwm.localhost"));
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"preview-stale\"}");
+    // A different finished preview makes the old id stale and keeps the shown one.
+    let other = ready(&f.app, "other-lab");
+    let second = plan_id(&other);
+    assert_ne!(first, second);
+    let probes_before = f.fake.probes().len();
+    let mutations_before = f.fake.mutations().len();
+    assert_eq!(start_plan(&f.app, &first).1, "{\"ok\":false,\"code\":\"preview-stale\"}");
+    let (_, json) = get(&f.app);
+    assert!(json.contains(&second), "the shown preview changed: {json}");
+    assert_eq!(f.fake.probes().len(), probes_before, "a stale start probed");
+    assert_eq!(f.fake.mutations().len(), mutations_before);
+    // A blocked preview refuses its own id and stays shown.
+    f.fake.existing("wwm-lab");
+    let blocked = ready(&f.app, "wwm-lab");
+    let blocked_id = plan_id(&blocked);
+    assert!(blocked.contains("\"blocked\":true"), "{blocked}");
+    let probes_before = f.fake.probes().len();
+    let mutations_before = f.fake.mutations().len();
+    assert_eq!(start_plan(&f.app, &blocked_id).1, "{\"ok\":false,\"code\":\"preview-blocked\"}");
+    let (_, json) = get(&f.app);
+    assert!(json.contains(&blocked_id), "the blocked preview was consumed: {json}");
+    assert_eq!(f.fake.probes().len(), probes_before, "a blocked start probed");
+    assert_eq!(f.fake.mutations().len(), mutations_before);
+    assert!(f.fake.probes().len() >= probes && f.fake.mutations().len() >= mutations);
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+}
+
+#[test]
+fn busy_is_refused_both_ways_and_unsettled_or_engine_refusals_map_cleanly() {
+    // Another part holds Busy: the start is refused without consuming the preview or probing.
+    let f = fixture("busy-start");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    let probes = f.fake.probes().len();
+    let mutations = f.fake.mutations().len();
+    assert!(f.busy.claim("backup"));
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":false,\"code\":\"busy\"}");
+    f.busy.release("backup");
+    assert_eq!(f.fake.probes().len(), probes);
+    assert_eq!(f.fake.mutations().len(), mutations);
+    let (_, json) = get(&f.app);
+    assert!(json.contains(&id), "a busy refusal consumed the preview: {json}");
+    // While the creation runs, Busy is held both ways.
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":true}");
+    wait_started(&g);
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":false,\"code\":\"busy\"}");
+    assert_eq!(ask(&f.app, "other-lab").1, "{\"ok\":false,\"code\":\"busy\"}");
+    assert!(!f.busy.claim("backup"), "Busy was free while creation ran");
+    g.1.store(true, Ordering::SeqCst);
+    poll(&f.app, &["finished"], 10);
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+
+    // A pending-restart run is unsettled: a new preview works, its start is refused.
+    let pending = fixture("pending-restart");
+    pending.fake.missing_wsl();
+    let shown = ready(&pending.app, "wwm-lab");
+    assert_eq!(start_plan(&pending.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&pending.app, &["finished", "error"], 10);
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(done.contains("\"phase\":\"finished\""), "{done}");
+    assert!(finished.contains("\"state\":\"pending-restart\""), "{finished}");
+    assert!(finished.contains("\"code\":\"pending-restart\""), "{finished}");
+    assert!(field(finished, "run").is_some(), "{finished}");
+    let next = ready(&pending.app, "next-lab");
+    let probes = pending.fake.probes().len();
+    let mutations = pending.fake.mutations().len();
+    assert_eq!(start_plan(&pending.app, &plan_id(&next)).1, "{\"ok\":false,\"code\":\"unfinished-run\"}");
+    assert_eq!(pending.fake.probes().len(), probes, "an unsettled refusal probed");
+    assert_eq!(pending.fake.mutations().len(), mutations);
+    let (_, json) = get(&pending.app);
+    assert!(json.contains(&plan_id(&next)) && json.contains("\"phase\":\"ready\""), "{json}");
+
+    // The engine's own unfinished-run refusal also ends with its stable code.
+    let engine = fixture("engine-unfinished");
+    let shown = ready(&engine.app, "wwm-lab");
+    let gate = gate();
+    engine.app.set_apply_gate(Some(gate.clone()));
+    assert_eq!(start_plan(&engine.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    wait_started(&gate);
+    let probes = engine.fake.probes().len();
+    let mutations = engine.fake.mutations().len();
+    craft_unsettled(&engine.journal);
+    gate.1.store(true, Ordering::SeqCst);
+    let done = poll(&engine.app, &["error", "finished"], 5);
+    assert!(done.contains("\"phase\":\"error\""), "{done}");
+    assert!(done.contains("\"error\":{\"code\":\"unfinished-run\"}"), "{done}");
+    assert_eq!(engine.fake.probes().len(), probes);
+    assert_eq!(engine.fake.mutations().len(), mutations);
+    assert!(engine.busy.claim("backup"));
+    engine.busy.release("backup");
+}
+
+#[test]
+fn command_pending_elevation_uncertain_and_delivery_failures_report_codes_only() {
+    // A host command that cannot start: stable code, run id and RunState, no raw text.
+    let f = fixture("command-failure");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.cannot_start();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(!done.contains("SECRET_RAW"), "raw host text travelled: {done}");
+    assert!(!done.contains("wsl.exe"), "a path travelled: {done}");
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"code\":\"command-failed\""), "{done}");
+    assert!(finished.contains("\"state\":\"interrupted\""), "{done}");
+    assert!(field(finished, "run").is_some(), "{finished}");
+
+    // An ambiguous elevated launch: run created, stable code, no repeated elevation.
+    let f = fixture("elevated-ambiguous");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.elevated_error(ElevatedError::ambiguous(Some(258), "SECRET_RAW_ELEVATION detail"));
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"phase\":\"finished\""), "{done}");
+    assert!(!done.contains("SECRET_RAW"), "raw elevation text travelled: {done}");
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"code\":\"elevation-ambiguous\""), "{done}");
+    assert!(field(finished, "run").is_some(), "{finished}");
+    assert_eq!(f.fake.elevated_calls(), 1);
+
+    // An unclean install that left a distro: uncertain and nothing adopted or entered.
+    let f = fixture("uncertain");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_distro_create();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"state\":\"uncertain\""), "{done}");
+    assert!(finished.contains("\"code\":\"distro-unowned\""), "{done}");
+    assert!(field(finished, "run").is_some(), "{finished}");
+    assert!(!f.fake.mutations().iter().any(|m| m == "console" || m == "stdin"), "{:?}", f.fake.mutations());
+    let run = field(finished, "run").unwrap();
+    let journal = fs::read_to_string(f.journal.join("runs").join(&run).join("journal")).unwrap();
+    assert!(!journal.contains("\towned\t") && !journal.starts_with("owned\t"), "the distro was adopted: {journal}");
+
+    // A failed guest delivery ends partial with its stable code.
+    let f = fixture("delivery-failure");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_delivery();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"state\":\"partial\""), "{done}");
+    assert!(finished.contains("\"code\":\"guest-delivery\""), "{done}");
+    assert!(field(finished, "run").is_some(), "{finished}");
+}
+
+#[test]
+fn cancel_between_steps_reports_requested_and_never_sends_the_guest() {
+    let f = fixture("cancel");
+    assert_eq!(cancel(&f.app).1, "{\"ok\":true,\"requested\":false}");
+    let shown = ready(&f.app, "wwm-lab");
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    wait_started(&g);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let running = loop {
+        let (_, json) = get(&f.app);
+        if json.contains("\"id\":\"linux-user\",\"state\":\"started\"") {
+            break json;
+        }
+        assert!(Instant::now() < deadline, "progress never showed linux-user started: {json}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(running.contains("\"phase\":\"running\""), "{running}");
+    assert!(running.contains("\"id\":\"wsl2\",\"state\":\"checked\""), "{running}");
+    assert!(running.contains("\"id\":\"distro\",\"state\":\"checked\""), "{running}");
+    assert!(running.contains("\"cancelRequested\":false"), "{running}");
+    assert_eq!(cancel(&f.app).1, "{\"ok\":true,\"requested\":true}");
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"cancelRequested\":true"), "{json}");
+    g.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished"], 10);
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"state\":\"cancelled\""), "{done}");
+    assert!(finished.contains("\"code\":null"), "{done}");
+    assert!(field(finished, "run").is_some(), "{finished}");
+    assert!(f.fake.delivered().is_empty(), "the guest was sent after cancel");
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+}
+
+#[test]
+fn panic_and_spawn_failure_release_busy_and_keep_the_window_able_to_close() {
+    let f = fixture("start-spawn");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    let probes = f.fake.probes().len();
+    let mutations = f.fake.mutations().len();
+    f.app.set_spawn_failure(true);
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":false,\"code\":\"internal-error\"}");
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"phase\":\"ready\"") && json.contains(&id), "{json}");
+    assert_eq!(f.fake.probes().len(), probes);
+    assert_eq!(f.fake.mutations().len(), mutations);
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+    assert!(f.app.request_close(), "a failed start spawn left the window unable to close");
+    f.app.set_spawn_failure(false);
+
+    let f = fixture("start-panic");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    f.fake.registry_panics();
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["error", "finished"], 10);
+    assert!(done.contains("\"phase\":\"error\""), "{done}");
+    assert!(done.contains("\"error\":{\"code\":\"internal-error\"}"), "{done}");
+    assert!(!done.contains("SECRET_RAW"), "{done}");
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+    assert!(f.app.request_close(), "a panic left the window unable to close");
+}
+
+#[test]
+fn close_refuses_while_creating_and_an_accepted_close_is_withdrawn_both_ways() {
+    // Create is running: the window refuses, install is not marked closing.
+    let f = fixture("close-create-running");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":true}");
+    wait_started(&g);
+    assert!(!may_close(&f.backup, &f.install, &f.app));
+    wait_close_requested(&f.app);
+    // The install part was never asked to accept closing: it is busy, not closing.
+    let itoken = field(
+        &String::from_utf8(
+            f.install
+                .reply(Request { method: "GET", path: "/api/install/state", origin: None, token: None, body: &[] })
+                .body,
+        )
+        .unwrap(),
+        "token",
+    )
+    .unwrap();
+    let install_preview = f.install.reply(Request {
+        method: "POST",
+        path: "/api/install/preview",
+        origin: Some("http://wwm.localhost"),
+        token: Some(&itoken),
+        body: b"{\"guid\":\"11111111-1111-1111-1111-111111111111\",\"ids\":[\"jq\"],\"allowStart\":false}",
+    });
+    let answer = String::from_utf8(install_preview.body).unwrap();
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"busy\"}", "{answer}");
+    g.1.store(true, Ordering::SeqCst);
+    poll(&f.app, &["finished"], 10);
+    assert!(may_close(&f.backup, &f.install, &f.app));
+    assert_eq!(ask(&f.app, "other-lab").1, "{\"ok\":false,\"code\":\"closing\"}");
+
+    // Install is running: create accepted closing first, then withdrew it when install refused.
+    let f = fixture("close-install-running");
+    f.fake.existing("Alpha");
+    let shown = ready(&f.app, "wwm-lab");
+    let id = plan_id(&shown);
+    let install_get = |path: &str| {
+        let answer = f.install.reply(Request { method: "GET", path, origin: None, token: None, body: &[] });
+        String::from_utf8(answer.body).unwrap()
+    };
+    let itoken = field(&install_get("/api/install/state"), "token").unwrap();
+    let install_post = |path: &str, body: &str| {
+        let answer = f.install.reply(Request {
+            method: "POST",
+            path,
+            origin: Some("http://wwm.localhost"),
+            token: Some(&itoken),
+            body: body.as_bytes(),
+        });
+        String::from_utf8(answer.body).unwrap()
+    };
+    assert_eq!(
+        install_post("/api/install/preview", "{\"guid\":\"11111111-1111-1111-1111-111111111111\",\"ids\":[\"jq\"],\"allowStart\":false}"),
+        "{\"ok\":true}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let preview_id = loop {
+        let json = install_get("/api/install/state");
+        if json.contains("\"phase\":\"ready\"") {
+            break field(&json[json.find("\"preview\":").unwrap()..], "previewId").expect("preview id");
+        }
+        assert!(Instant::now() < deadline, "install preview never ready: {json}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(
+        install_post(
+            "/api/install/start",
+            &format!("{{\"guid\":\"11111111-1111-1111-1111-111111111111\",\"ids\":[\"jq\"],\"previewId\":\"{preview_id}\",\"consent\":true,\"lang\":\"en\",\"allowStart\":false}}")
+        ),
+        "{\"ok\":true}"
+    );
+    wait_started(&g);
+    assert!(!may_close(&f.backup, &f.install, &f.app));
+    assert!(install_get("/api/install/state").contains("\"closeRequested\":true"));
+    // Create accepted closing before install refused: it must not stay in closing.
+    let probes = f.fake.probes().len();
+    g.1.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while install_get("/api/install/state").contains("\"phase\":\"running\"") {
+        assert!(Instant::now() < deadline, "install never ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The withdrawn closing lets the shown creation preview start (it refused "closing" before).
+    assert_eq!(start_plan(&f.app, &id).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"phase\":\"finished\""), "{done}");
+    assert!(f.fake.probes().len() >= probes);
+}
+
+#[test]
+fn without_a_journal_folder_nothing_starts() {
+    let f = fixture("no-journal");
+    let app = App::new(f.fake.clone(), f.busy.clone(), GUEST_BYTES.to_vec(), None);
+    let t = token(&app);
+    assert_eq!(post(&app, "/api/create/preview", r#"{"name":"lab"}"#, Some(&t), None).1, r#"{"ok":true}"#);
+    let shown = poll(&app, &["ready"], 5);
+    let plan_id = field(&shown, "planId").unwrap();
+    let body = format!("{{\"planId\":\"{plan_id}\"}}");
+    let answer = post(&app, "/api/create/start", &body, Some(&t), None).1;
+    assert_eq!(answer, r#"{"ok":false,"code":"no-state-folder"}"#);
+    // The preview stays shown, nothing ran and the busy place is free.
+    assert_eq!(get(&app).1, shown);
+    assert!(f.fake.mutations().is_empty());
+    assert!(f.busy.claim("backup"));
 }
