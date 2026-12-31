@@ -2290,3 +2290,85 @@ fn state_never_shows_our_own_running_run_as_unsettled() {
     let done = poll(&f.app, &["finished", "error"], 10);
     assert!(done.contains("\"state\":\"done\""), "{done}");
 }
+
+fn finished_run(done: &str) -> String {
+    field(&done[done.find("\"finished\":").unwrap()..], "run").expect("run id")
+}
+
+#[test]
+fn a_repeated_engine_error_on_resume_marks_the_step_failed() {
+    let f = fixture("resume-error-again");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let run = finished_run(&poll(&f.app, &["finished", "error"], 10));
+    f.fake.fail_console();
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"id\":\"distro\",\"state\":\"checked\""), "{done}");
+    assert!(done.contains("\"id\":\"linux-user\",\"state\":\"failed\",\"code\":\"command-failed\""), "{done}");
+}
+
+#[test]
+fn a_second_declined_elevation_marks_the_platform_step_failed() {
+    let f = fixture("resume-declined-again");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.elevated_error(ElevatedError::not_launched(Some(1223), "declined"));
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let run = finished_run(&poll(&f.app, &["finished", "error"], 10));
+    f.fake.elevated_error(ElevatedError::not_launched(Some(1223), "declined"));
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"id\":\"wsl2\",\"state\":\"failed\",\"code\":\"command-failed\""), "{done}");
+}
+
+#[test]
+fn a_resume_refused_or_cancelled_before_a_step_blames_none() {
+    let f = fixture("resume-no-blame");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let run = finished_run(&poll(&f.app, &["finished", "error"], 10));
+
+    // Another process holds the journal: refused before any step runs.
+    let g = gate();
+    f.app.set_apply_gate(Some(g.clone()));
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    wait_started(&g);
+    let held = win_wsl_manager_engine::store::Store::open(&f.journal).unwrap();
+    let lock = held.lock().unwrap();
+    g.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished", "error"], 10);
+    drop(lock);
+    assert!(done.contains("\"code\":\"locked\""), "{done}");
+    assert!(done.contains("\"id\":\"linux-user\",\"state\":\"pending\",\"code\":null"), "{done}");
+
+    // Cancelled before the first pending step: nothing failed and nothing is still running.
+    let g = gate();
+    f.app.set_apply_gate(Some(g.clone()));
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    wait_started(&g);
+    cancel(&f.app);
+    g.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished", "error"], 10);
+    f.app.set_apply_gate(None);
+    assert!(done.contains("\"state\":\"cancelled\""), "{done}");
+    assert!(done.contains("\"id\":\"linux-user\",\"state\":\"pending\",\"code\":null"), "{done}");
+}
+
+#[test]
+fn a_damaged_unrelated_journal_does_not_block_a_readable_unsettled_run() {
+    let f = fixture("damaged-neighbour");
+    craft_unsettled(&f.journal);
+    let run = "run-0000000000000-0-0";
+    let other = run_journal(&f, "run-9999999999999-0-0");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, b"begin\tbad\t0000000000000000\n").unwrap();
+    let (_, json) = get(&f.app);
+    assert!(unsettled_json(&json).contains(run), "{json}");
+    assert_eq!(settle_run(&f.app, run, true).1, "{\"ok\":true}");
+    // With nothing else pending the damage is reported, never read as nothing pending.
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"journalError\":{\"code\":\"journal-corrupt\"}"), "{json}");
+}

@@ -936,7 +936,10 @@ impl Executor {
             }
             let (steps, checked, skipped) = step_lists(&data);
             // A failure whose step passed in a later attempt no longer says where it stopped.
-            let failed = data.failed.as_ref().filter(|(index, _)| !data.checked.contains(index));
+            let failed = data
+                .failed
+                .as_ref()
+                .filter(|(index, _)| !data.checked.contains(index) && !data.skipped.contains(index));
             let (step, code) = match failed {
                 Some((index, code)) => (data.steps.get(*index).map(|step| step.id.clone()), Some(code.clone())),
                 None => (first_unfinished(&data), None),
@@ -1077,7 +1080,7 @@ impl Executor {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
-        self.resume_with(host, run, guest, cancel, observe, ResumeOptIn::Generic)
+        self.resume_with(host, run, guest, cancel, observe, &mut || {}, ResumeOptIn::Generic)
     }
 
     /// Opt-in native Windows resume: same as [`Executor::resume`], and also permits a journal
@@ -1091,7 +1094,22 @@ impl Executor {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
-        self.resume_with(host, run, guest, cancel, observe, ResumeOptIn::NativeWindowsElevated)
+        self.resume_windows_begun(host, run, guest, cancel, observe, &mut || {})
+    }
+
+    /// Same as [`Executor::resume_windows`], and calls `begun` once the run was accepted and
+    /// its resumption is durable, before executing any step. `begun` is never called when the
+    /// resume is refused, so a caller can tell a refusal from a step that failed.
+    pub fn resume_windows_begun(
+        &self,
+        host: &dyn Host,
+        run: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+        begun: &mut dyn FnMut(),
+    ) -> Result<Outcome> {
+        self.resume_with(host, run, guest, cancel, observe, begun, ResumeOptIn::NativeWindowsElevated)
     }
 
     fn resume_with(
@@ -1101,6 +1119,7 @@ impl Executor {
         guest: &[u8],
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
+        begun: &mut dyn FnMut(),
         opt_in: ResumeOptIn,
     ) -> Result<Outcome> {
         let _lock = self.store.lock()?;
@@ -1130,6 +1149,7 @@ impl Executor {
         }
         let mut journal = Journal::reopen(&self.journal_path(run))?;
         journal.append(&["resume", &now_ms().to_string()])?;
+        begun();
         self.execute(host, run, data, journal, guest, cancel, observe).map_err(|error| named(run, error))
     }
 

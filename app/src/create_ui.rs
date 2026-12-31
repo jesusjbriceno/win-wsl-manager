@@ -312,7 +312,13 @@ fn read_journal(journal: &Path) -> Result<JournalState, String> {
     }
     let executor = Executor::open(journal).map_err(|error| error.code.to_string())?;
     let unsettled = executor.unsettled().map_err(|error| error.code.to_string())?;
-    let resumable = executor.resumable().map_err(|error| error.code.to_string())?;
+    let resumable = match executor.resumable() {
+        Ok(runs) => runs,
+        // Damage in another journal must not hide the unsettled run, which goes first anyway;
+        // it is reported once nothing else is pending.
+        Err(_) if unsettled.is_some() => Vec::new(),
+        Err(error) => return Err(error.code.to_string()),
+    };
     Ok(JournalState { unsettled, resumable })
 }
 
@@ -1001,7 +1007,8 @@ impl App {
                 wait_apply_gate(apply_gate);
                 let executor = Executor::open(&journal)?;
                 let mut observe = |event: &Event| record_event(&shared, event);
-                executor.resume_windows(&*host, &run_id, &guest, &cancel, &mut observe)
+                let mut begun = || start_next_step(&shared);
+                executor.resume_windows_begun(&*host, &run_id, &guest, &cancel, &mut observe, &mut begun)
             }));
             finish_run(&shared, &busy, &cache, &journal, result);
         });
@@ -1303,6 +1310,27 @@ fn current_run(shared: &Mutex<Shared>) -> (Vec<StepProgress>, Option<String>) {
     }
 }
 
+/// Shows the first unfinished step as started. The engine sends no `Started` for a step that an
+/// earlier attempt already started, so a resumed run would otherwise show it pending while it
+/// runs, and after it fails again.
+fn start_next_step(shared: &Mutex<Shared>) {
+    let mut state = lock(shared);
+    if let Phase::Running { progress, .. } = &mut state.phase {
+        if let Some(item) = progress.iter_mut().find(|item| item.state == "pending") {
+            item.state = "started";
+        }
+    }
+}
+
+/// The step state for an engine code: waiting for a restart, or for an uncertain elevated
+/// install, is not a failure.
+fn stopped_state(code: &str) -> &'static str {
+    match code {
+        "pending-restart" | "elevation-ambiguous" => "waiting",
+        _ => "failed",
+    }
+}
+
 fn load_run_state(journal: &Path, id: &str) -> Option<RunState> {
     Executor::open(journal).ok()?.runs().ok()?.into_iter().find(|run| run.id == id).map(|run| run.state)
 }
@@ -1340,6 +1368,10 @@ fn finish_run(
                     item.code = Some(problem.code.clone());
                 }
             }
+            // A cancel before the next step leaves it pending: nothing is running any more.
+            for item in progress.iter_mut().filter(|item| item.state == "started") {
+                item.state = "pending";
+            }
             // A platform-only run leaves WSL ready and no distro: creating it needs a new
             // preview and consent (L147), whatever state the run came from.
             fresh_preview_required =
@@ -1358,7 +1390,7 @@ fn finish_run(
             };
             if engine_error {
                 if let Some(item) = progress.iter_mut().rev().find(|item| item.state == "started") {
-                    item.state = if code == "elevation-ambiguous" { "waiting" } else { "failed" };
+                    item.state = stopped_state(&code);
                     item.code = Some(code.clone());
                 }
             }
@@ -1391,8 +1423,7 @@ fn record_event(shared: &Mutex<Shared>, event: &Event) {
         Event::Checked(step) => (step, "checked", None),
         Event::Skipped(step) => (step, "skipped", None),
         Event::Failed(step, code) => {
-            let kind = if code == "pending-restart" || code == "elevation-ambiguous" { "waiting" } else { "failed" };
-            (step, kind, Some(code.clone()))
+            (step, stopped_state(code), Some(code.clone()))
         }
     };
     if let Some(item) = progress.iter_mut().find(|item| item.id == *step) {
