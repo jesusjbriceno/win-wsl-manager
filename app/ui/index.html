@@ -31,7 +31,73 @@
   </section>
   <p id="next" hidden></p>
   <button type="button" id="again" data-text="again" hidden></button>
-  <p id="analysisNotYet" hidden></p>
+  <section id="create" aria-labelledby="createTitle" hidden>
+    <h2 id="createTitle" data-text="createTitle"></h2>
+    <div id="createRuns"></div>
+    <div id="createForm" hidden>
+      <label for="createName" data-text="createNameLabel"></label>
+      <input type="text" id="createName" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="createNameHelp">
+      <p id="createNameHelp" data-text="createNameHelp"></p>
+      <p id="createPromise" data-text="createPromise"></p>
+      <p id="createFormNote" role="note" hidden></p>
+      <div class="row">
+        <button type="button" id="createPreview" data-text="createPreview"></button>
+      </div>
+    </div>
+    <div id="createPlanning" hidden>
+      <p id="createPlanningText" role="status" aria-live="polite" tabindex="-1" data-text="createPlanning"></p>
+    </div>
+    <div id="createPlan" hidden>
+      <p id="createPlanTitle" data-text="createPlanTitle" tabindex="-1"></p>
+      <p id="createPlanName"></p>
+      <ol id="createSteps"></ol>
+      <p id="createUntouched" data-text="createUntouched"></p>
+      <p id="createPlatformOnly" role="note" data-text="createPlatformOnly" hidden></p>
+      <ul id="createWarnings"></ul>
+      <p id="createPlanRefusal" role="alert" hidden></p>
+      <div id="createGo" hidden>
+        <p id="createPassword" data-text="createPassword"></p>
+        <p id="createExit" data-text="createExit"></p>
+        <p id="createCancelNotePreview" data-text="createCancelNote"></p>
+        <p id="createCloseNotePreview" data-text="createCloseNote"></p>
+        <label class="confirm"><input type="checkbox" id="createConsent"> <span data-text="createConsent"></span></label>
+        <div class="row">
+          <button type="button" id="createStart" data-text="createStart" disabled></button>
+        </div>
+      </div>
+      <div class="row">
+        <button type="button" id="createBack" data-text="createBack"></button>
+      </div>
+    </div>
+    <div id="createRun" hidden>
+      <p id="createRunStatus" role="status" aria-live="polite" tabindex="-1" data-text="createRunning"></p>
+      <ul id="createProgress"></ul>
+      <p id="createNow" role="status" aria-live="polite"></p>
+      <p id="createRunElapsed"></p>
+      <p id="createCancelAccepted" role="status" aria-live="polite" hidden></p>
+      <p id="createCloseWarning" role="alert" data-text="createCloseWarning" hidden></p>
+      <p id="createCancelHint" data-text="createCancelNote"></p>
+      <div class="row">
+        <button type="button" id="createCancel" data-text="createCancel"></button>
+      </div>
+    </div>
+    <div id="createResult" hidden>
+      <p id="createResultState" role="status" aria-live="polite" tabindex="-1"></p>
+      <p id="createResultReason"></p>
+      <p id="createResultStep"></p>
+      <p id="createResultNoDelete"></p>
+      <div class="row" id="createFreshRow" hidden>
+        <button type="button" id="createFreshPreview" data-text="createFreshPreview"></button>
+      </div>
+      <div class="row">
+        <button type="button" id="createResultBack" data-text="createBack"></button>
+      </div>
+    </div>
+    <p id="createError" role="alert"></p>
+    <div class="row" id="createErrorRow" hidden>
+      <button type="button" id="createErrorBack" data-text="createBack"></button>
+    </div>
+  </section>
   <section id="analysis" aria-labelledby="analysisTitle" hidden>
     <h2 id="analysisTitle" data-text="analysisTitle"></h2>
     <div id="analysisChoose" hidden>

@@ -4,7 +4,7 @@ const TEXTS = {
   es: {
     title: 'Esto es lo que hay en tu equipo',
     lede: 'Antes de proponerte nada, comprobamos si ya tienes WSL y qué entornos hay.',
-    readOnly: 'Esta versión consulta el equipo, puede copiar todos los entornos en la unidad que elijas y puede instalar lo que falte en el entorno que elijas, en su propia terminal. No borra nada y no instala nada sin que lo pidas.',
+    readOnly: 'Esta versión consulta el equipo, puede crear un entorno nuevo, puede copiar todos los entornos en la unidad que elijas y puede instalar lo que falte en el entorno que elijas, en su propia terminal. No borra nada y no crea ni instala nada sin que lo pidas.',
     distros: 'Entornos de Linux',
     again: 'Comprobar de nuevo',
     busy: 'Comprobando tu equipo…',
@@ -17,9 +17,9 @@ const TEXTS = {
     build: (b) => `compilación ${b}`,
     isDefault: 'Predeterminado',
     states: { Running: 'En marcha', Stopped: 'Detenido' },
-    nextNoWsl: 'Para trabajar con Linux habrá que instalar WSL y crear un entorno.',
-    nextEmpty: 'WSL está listo, pero todavía no hay ningún entorno. Podrás crear uno.',
-    nextSome: 'Podrás completar uno de estos entornos o crear otro sin tocar los que ya tienes.',
+    nextNoWsl: 'Para trabajar con Linux hace falta WSL y un entorno. Puedes crear uno aquí abajo.',
+    nextEmpty: 'WSL está listo, pero todavía no hay ningún entorno. Puedes crear uno aquí abajo.',
+    nextSome: 'Puedes revisar o completar uno de estos entornos, crear otro aquí abajo o hacer una copia sin tocar los que ya tienes.',
     nextUnknown: 'No se pudieron leer los entornos, así que no se propone ningún cambio.',
     backupTitle: 'Respaldar todos los entornos',
     backupOpen: 'Preparar la copia',
@@ -68,7 +68,6 @@ const TEXTS = {
     elapsed: (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`),
     // The analysis of one environment (T5a, W1-W8).
     analysisTitle: 'Revisar un entorno',
-    createNotYet: 'Crear un entorno nuevo: todavía no está disponible en esta versión.',
     envLegend: 'Elige el entorno que quieres revisar',
     envUnknown: 'No se pudo leer la lista de entornos. Pulsa «Comprobar de nuevo» arriba para intentarlo otra vez.',
     otherPrograms: 'Estos entornos pertenecen a otros programas y no se ofrecen:',
@@ -183,11 +182,82 @@ const TEXTS = {
       'timed-out': 'no se pudo comprobar: no hubo tiempo',
       error: 'no se pudo comprobar',
     },
+    // Creating a new environment (T5c, S10, S11, S14).
+    createTitle: 'Crear un entorno',
+    createNameLabel: 'Nombre del entorno nuevo',
+    createNameHelp: 'Usa letras, números, puntos (.), guiones (-) y guiones bajos (_), empezando por una letra o un número. Hasta 64 caracteres.',
+    createPromise: 'Primero verás qué se hará, sin cambiar nada. Solo se empieza si lo confirmas.',
+    createPreview: 'Ver qué se hará',
+    createPlanning: 'Comprobando qué se hará…',
+    createPlanTitle: 'Esto es lo que se hará, en orden:',
+    createPlanName: (name) => `Entorno nuevo: ${name}`,
+    createUntouched: 'Tus entornos actuales y el predeterminado no se cambian.',
+    createPlatformOnly: 'Solo se preparará WSL2. El entorno se crea después, con una vista previa nueva, tras reiniciar Windows si hace falta.',
+    createStepDetails: {
+      wsl2: 'Instalar WSL2 (Windows pedirá permiso de administrador; puede hacer falta reiniciar).',
+      distro: 'Descargar Ubuntu 26.04 LTS; puede tardar varios minutos.',
+      'linux-user': 'Elegir el usuario y la contraseña de Linux en una ventana que abre Linux.',
+      'wsl-conf': 'Configuración final del entorno.',
+      'distro-restart': 'Configuración final: reiniciar el entorno nuevo para aplicar los cambios.',
+    },
+    createStepNames: {
+      wsl2: 'Instalar WSL2',
+      distro: 'Descargar Ubuntu 26.04 LTS',
+      'linux-user': 'Crear tu usuario de Linux',
+      'wsl-conf': 'Configurar el entorno',
+      'distro-restart': 'Reiniciar el entorno nuevo',
+    },
+    createUnknownStep: 'Paso de la preparación',
+    createPassword: 'La aplicación nunca ve ni guarda la contraseña: la escribes en la ventana de Linux.',
+    createExit: 'Cuando ya hayas creado el usuario, escribe exit en esa ventana para continuar.',
+    createCancelNote: 'Cancelar solo actúa entre pasos: no detiene una descarga, la ventana de Linux ni el instalador de Windows.',
+    createCancelNoteWslOnly: 'Cancelar solo actúa entre pasos: no detiene el instalador de Windows.',
+    createCloseNote: 'Mientras se prepara el entorno, esta ventana no se puede cerrar.',
+    createConsent: 'He leído lo que se hará y quiero empezar',
+    createStart: 'Empezar',
+    createBack: 'Volver',
+    createRunning: 'Preparando el entorno…',
+    createNowWsl2: 'Acepta el permiso de administrador que te pedirá Windows.',
+    createNowLinuxUser: 'Usa la ventana de Linux: crea tu usuario y contraseña y, cuando termines, escribe exit en esa ventana.',
+    createNowDownloading: 'Se está descargando Ubuntu 26.04 LTS; puede tardar varios minutos. Espera, no hace falta que hagas nada.',
+    createNowWaitingRestart: 'Reinicia Windows tú mismo y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
+    createNowWait: 'Espera; no hace falta que hagas nada ahora.',
+    createCancel: 'Cancelar',
+    createCancelAccepted: 'Se detendrá al terminar este paso.',
+    createCloseWarning: 'La ventana no se puede cerrar mientras se prepara o crea el entorno. Cancela y espera a que termine.',
+    createProgressStates: { pending: 'Pendiente', started: 'En marcha', checked: 'Comprobado', skipped: 'Omitido', waiting: 'Esperando', failed: 'Falló' },
+    createProgressSigns: { pending: '○', started: '▶', checked: '✓', skipped: '↷', waiting: '⏳', failed: '✗' },
+    createResultDone: 'El entorno está listo.',
+    createResultFresh: 'WSL está listo, pero el entorno todavía NO está creado.',
+    createResultFreshNote: 'Solo se preparó WSL2. Para crear el entorno hace falta una vista previa nueva, después de reiniciar Windows si hace falta.',
+    createFreshPreview: 'Ver una vista previa nueva',
+    createResultPendingRestart: 'WSL2 está instalado, pero Windows necesita reiniciarse. Reinicia Windows tú mismo y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
+    createResultElevationAmbiguous: 'No se sabe si la instalación de WSL2 terminó. El instalador de Windows puede seguir abierto: deja que termine, reinicia Windows y vuelve a abrir la aplicación. La aplicación nunca reinicia Windows.',
+    createResultStates: {
+      partial: 'La creación no terminó: se detuvo antes de completar todos los pasos.',
+      cancelled: 'La creación se canceló.',
+      interrupted: 'La creación se interrumpió: no se sabe hasta dónde llegó.',
+      uncertain: 'No se sabe si el entorno llegó a crearse; no se ha tocado.',
+      'pending-restart': 'WSL2 está instalado, pero Windows necesita reiniciarse. Reinicia Windows tú mismo y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
+      'removal-incomplete': 'No se pudo terminar de quitar el entorno creado. Se puede intentar de nuevo.',
+      removed: 'El entorno creado se quitó.',
+      closed: 'La creación se dio por cerrada sin tocar nada.',
+    },
+    createResultUncertainUnowned: 'Apareció un entorno con el nombre pedido, pero la aplicación no puede saber si lo creó ella. No se ha cambiado ni adoptado.',
+    createResultUnknownState: 'La preparación terminó de una manera no esperada.',
+    createResultStopped: (step, word) => `Se detuvo en: ${step} (${word}).`,
+    createNoDelete: 'No se borró nada que ya tuvieras.',
+    createReasonWsl2CommandFailed: 'Windows no inició o no terminó la instalación de WSL2. Suele pasar cuando no se acepta el permiso de administrador.',
+    createUnsettled: (distro) => `La creación de ${distro} quedó sin terminar.`,
+    createUnsettledBlock: 'Por ahora esta página no puede continuarla ni darla por cerrada; empezar otra no está disponible.',
+    createResumablePartial: (distro, step) => `La creación de ${distro} quedó sin terminar en el paso «${step}».`,
+    createResumableCancelled: (distro, step) => `La creación de ${distro} se canceló en el paso «${step}».`,
+    createFallbackError: 'Algo falló al preparar o crear el entorno. Vuelve a intentarlo.',
   },
   en: {
     title: 'This is what your computer has',
     lede: 'Before suggesting anything, we check whether you already have WSL and which environments exist.',
-    readOnly: 'This version looks at the computer, can copy all the environments to the drive you choose and can install what is missing in the environment you choose, in its own terminal. It deletes nothing and installs nothing unless you ask for it.',
+    readOnly: 'This version looks at the computer, can create a new environment, can copy all the environments to the drive you choose and can install what is missing in the environment you choose, in its own terminal. It deletes nothing, and creates or installs nothing unless you ask for it.',
     distros: 'Linux environments',
     again: 'Check again',
     busy: 'Checking your computer…',
@@ -200,9 +270,9 @@ const TEXTS = {
     build: (b) => `build ${b}`,
     isDefault: 'Default',
     states: { Running: 'Running', Stopped: 'Stopped' },
-    nextNoWsl: 'To work with Linux, WSL has to be installed and an environment created.',
-    nextEmpty: 'WSL is ready, but there are no environments yet. You will be able to create one.',
-    nextSome: 'You will be able to complete one of these environments or create another without touching the ones you have.',
+    nextNoWsl: 'To work with Linux you need WSL and an environment. You can create one below.',
+    nextEmpty: 'WSL is ready, but there are no environments yet. You can create one below.',
+    nextSome: 'You can review or complete one of these environments, create another below or make a copy without touching the ones you have.',
     nextUnknown: 'The environments could not be read, so no change is suggested.',
     backupTitle: 'Back up all environments',
     backupOpen: 'Prepare the backup',
@@ -251,7 +321,6 @@ const TEXTS = {
     elapsed: (s) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s`),
     // The analysis of one environment (T5a, W1-W8).
     analysisTitle: 'Review an environment',
-    createNotYet: 'Create a new environment: it is not available in this version yet.',
     envLegend: 'Choose the environment to review',
     envUnknown: 'The list of environments could not be read. Press "Check again" above to try once more.',
     otherPrograms: 'These environments belong to other programs and are not offered:',
@@ -366,6 +435,77 @@ const TEXTS = {
       'timed-out': 'could not be checked: there was no time',
       error: 'could not be checked',
     },
+    // Creating a new environment (T5c, S10, S11, S14).
+    createTitle: 'Create an environment',
+    createNameLabel: 'Name of the new environment',
+    createNameHelp: 'Use letters, numbers, dots (.), hyphens (-) and underscores (_), starting with a letter or a number. Up to 64 characters.',
+    createPromise: 'First you will see what will be done, changing nothing. It only starts if you confirm it.',
+    createPreview: 'See what will be done',
+    createPlanning: 'Checking what will be done…',
+    createPlanTitle: 'This is what will be done, in order:',
+    createPlanName: (name) => `New environment: ${name}`,
+    createUntouched: 'Your current environments and the default one are not changed.',
+    createPlatformOnly: 'Only WSL2 will be prepared. The environment is created afterwards, with a new preview, after restarting Windows if needed.',
+    createStepDetails: {
+      wsl2: 'Install WSL2 (Windows asks for administrator permission; a restart may be needed).',
+      distro: 'Download Ubuntu 26.04 LTS; it can take several minutes.',
+      'linux-user': 'Choose the Linux user and password in a window that Linux itself opens.',
+      'wsl-conf': 'Final setup of the environment.',
+      'distro-restart': 'Final setup: restart the new environment to apply the changes.',
+    },
+    createStepNames: {
+      wsl2: 'Install WSL2',
+      distro: 'Download Ubuntu 26.04 LTS',
+      'linux-user': 'Create your Linux user',
+      'wsl-conf': 'Configure the environment',
+      'distro-restart': 'Restart the new environment',
+    },
+    createUnknownStep: 'Preparation step',
+    createPassword: 'The application never sees or stores the password: you type it in the Linux window.',
+    createExit: 'Once you have created the user, type exit in that window to continue.',
+    createCancelNote: 'Cancelling only acts between steps: it does not stop a download, the Linux window or the Windows installer.',
+    createCancelNoteWslOnly: 'Cancelling only acts between steps: it does not stop the Windows installer.',
+    createCloseNote: 'While the environment is being prepared, this window cannot be closed.',
+    createConsent: 'I have read what will be done and I want to start',
+    createStart: 'Start',
+    createBack: 'Go back',
+    createRunning: 'Preparing the environment…',
+    createNowWsl2: 'Accept the administrator permission Windows asks for.',
+    createNowLinuxUser: 'Use the Linux window: create your user and password and, when you finish, type exit in that window.',
+    createNowDownloading: 'Ubuntu 26.04 LTS is being downloaded; it can take several minutes. Wait, you do not need to do anything.',
+    createNowWaitingRestart: 'Restart Windows yourself and open the application again: the application never restarts Windows.',
+    createNowWait: 'Wait; you do not need to do anything now.',
+    createCancel: 'Cancel',
+    createCancelAccepted: 'It will stop after this step.',
+    createCloseWarning: 'The window cannot be closed while the environment is being prepared or created. Cancel and wait for it to finish.',
+    createProgressStates: { pending: 'Pending', started: 'Started', checked: 'Checked', skipped: 'Skipped', waiting: 'Waiting', failed: 'Failed' },
+    createProgressSigns: { pending: '○', started: '▶', checked: '✓', skipped: '↷', waiting: '⏳', failed: '✗' },
+    createResultDone: 'The environment is ready.',
+    createResultFresh: 'WSL is ready, but the environment is NOT created yet.',
+    createResultFreshNote: 'Only WSL2 was prepared. Creating the environment needs a new preview, after restarting Windows if needed.',
+    createFreshPreview: 'See a new preview',
+    createResultPendingRestart: 'WSL2 is installed, but Windows needs a restart. Restart Windows yourself and open the application again: the application never restarts Windows.',
+    createResultElevationAmbiguous: 'It is not known whether the WSL2 installation finished. The Windows installer may still be open: let it finish, restart Windows and open the application again. The application never restarts Windows.',
+    createResultStates: {
+      partial: 'The creation did not finish: it stopped before completing every step.',
+      cancelled: 'The creation was cancelled.',
+      interrupted: 'The creation was interrupted: how far it got is not known.',
+      uncertain: 'It is not known whether the environment was created; it has not been touched.',
+      'pending-restart': 'WSL2 is installed, but Windows needs a restart. Restart Windows yourself and open the application again: the application never restarts Windows.',
+      'removal-incomplete': 'The created environment could not be removed completely. It can be tried again.',
+      removed: 'The created environment was removed.',
+      closed: 'The creation was closed without touching anything.',
+    },
+    createResultUncertainUnowned: 'An environment with the requested name appeared, but the application cannot tell whether it created it. It has not been changed or adopted.',
+    createResultUnknownState: 'The preparation ended in an unexpected way.',
+    createResultStopped: (step, word) => `It stopped at: ${step} (${word}).`,
+    createNoDelete: 'Nothing you already had was deleted.',
+    createReasonWsl2CommandFailed: 'Windows did not start or did not finish the WSL2 installation. This usually happens when the administrator permission is not accepted.',
+    createUnsettled: (distro) => `The creation of ${distro} was left unfinished.`,
+    createUnsettledBlock: 'For now this page cannot continue it or close it; starting another is not available.',
+    createResumablePartial: (distro, step) => `The creation of ${distro} was left unfinished at step "${step}".`,
+    createResumableCancelled: (distro, step) => `The creation of ${distro} was cancelled at step "${step}".`,
+    createFallbackError: 'Something failed while preparing or creating the environment. Try again.',
   },
 };
 
@@ -374,7 +514,7 @@ const TEXTS = {
 const ERRORS = {
   'program-inside-wsl': ['Este programa está dentro de un entorno de Linux. Copia su carpeta a Windows antes de hacer la copia de seguridad.', 'This program is inside a Linux environment. Copy its folder to Windows before backing up.'],
   'refused': ['La petición no viene de esta página.', 'The request does not come from this page.'],
-  'busy': ['Ya hay una copia (preparándose o en marcha), un análisis o una instalación en marcha. Espera o cancela.', 'A backup (being prepared or running), an analysis or an install is already going. Wait or cancel.'],
+  'busy': ['Ya hay una copia (preparándose o en marcha), un análisis, una instalación o la creación de un entorno en marcha. Espera o cancela.', 'A backup (being prepared or running), an analysis, an install or creating an environment is already going. Wait or cancel.'],
   'no-preview': ['Primero elige una unidad y prepara la copia.', 'First choose a drive and prepare the backup.'],
   'no-drive': ['Esa unidad no está disponible.', 'That drive is not available.'],
   'confirm-missing': ['Marca la casilla para confirmar que guardaste tu trabajo.', 'Tick the box to confirm you saved your work.'],
@@ -481,6 +621,125 @@ function installWords(code) {
   const entry = INSTALL_ERRORS[code] || ANALYSIS_ERRORS[code] || ERRORS[code];
   if (!entry) return null;
   return lang === 'es' ? entry[0] : entry[1];
+}
+
+/** Plain words for the codes the creation part answers with (T5c): [Spanish, English].
+ * Codes shared with the other parts keep their words in ERRORS, ANALYSIS_ERRORS or INSTALL_ERRORS. */
+const CREATE_ERRORS = {
+  'invalid-request': ['La petición no tenía el formato esperado.', 'The request did not have the expected shape.'],
+  'invalid-distro-name': ['El nombre no sirve: usa letras, números, puntos (.), guiones (-) y guiones bajos (_), empezando por una letra o un número, hasta 64 caracteres.', 'That name cannot be used: use letters, numbers, dots (.), hyphens (-) and underscores (_), starting with a letter or a number, up to 64 characters.'],
+  closing: ['La ventana se está cerrando.', 'The window is closing.'],
+  'no-preview': ['Primero mira la vista previa.', 'First look at the preview.'],
+  'preview-blocked': ['Esa vista previa está bloqueada: no se puede empezar.', 'That preview is blocked: it cannot start.'],
+  'preview-stale': ['La vista previa cambió desde que la miraste. Mírala de nuevo.', 'The preview changed since you looked at it. Look again.'],
+  'unfinished-run': ['Ya hay una creación sin terminar; no se puede empezar otra hasta terminarla o darla por cerrada.', 'There is already an unfinished creation; another cannot start until it is finished or closed.'],
+  'not-resumable': ['Esa creación no se puede continuar.', 'That creation cannot be continued.'],
+  'not-unsettled': ['Esa creación no está sin terminar.', 'That creation is not unfinished.'],
+  'acknowledgement-required': ['Falta confirmar que quieres dar la creación por cerrada.', 'Confirmation that you want to close the creation is missing.'],
+  'profile-without-wsl': ['El perfil no necesita WSL2.', 'The profile does not need WSL2.'],
+  'not-native-windows': ['Esta vista previa solo funciona en Windows.', 'This preview only works on Windows.'],
+  'guest-missing': ['La aplicación no tiene el programa de configuración que necesita para crear el entorno.', 'The application is missing the setup program it needs to create the environment.'],
+};
+
+/** One correct plain sentence for every journal error code (T5c 6). */
+const CREATE_JOURNAL_ERRORS = {
+  'journal-corrupt': ['El registro de la creación está dañado; no se puede empezar hasta que se arregle.', 'The creation log is damaged; nothing can start until it is fixed.'],
+  'journal-version': ['El registro de la creación lo escribió otra versión de la aplicación; no se puede empezar.', 'The creation log was written by another version of the application; nothing can start.'],
+  'state-not-private': ['La carpeta de datos de la aplicación puede leerla más gente; no se puede empezar hasta que sea privada.', 'Other people can read the application data folder; nothing can start until it is private.'],
+  'no-state-folder': ['Windows no indica la carpeta de datos de la aplicación, así que no se puede empezar.', 'Windows does not name the application data folder, so nothing can start.'],
+  'journal-unwritable': ['No se pudo escribir el registro de la creación; no se puede empezar.', 'The creation log could not be written; nothing can start.'],
+  'invalid-path': ['La carpeta de datos de la aplicación no es una ruta válida; no se puede empezar.', 'The application data folder is not a valid path; nothing can start.'],
+  io: ['No se pudo leer la carpeta de datos de la aplicación; no se puede empezar.', 'The application data folder could not be read; nothing can start.'],
+  locked: ['Otra copia de la aplicación está usando la carpeta de datos; vuelve a intentarlo en un momento.', 'Another copy of the application is using the data folder; try again in a moment.'],
+};
+
+/** Plain words for the problems and warnings a creation preview can carry (T5c). */
+const CREATE_PROBLEMS = {
+  'wsl2-unproven': ['Ningún entorno demuestra que WSL2 funcione en este equipo; puede que haga falta reiniciar Windows o activar la virtualización.', 'No environment shows that WSL2 works on this computer; WSL2 may need a Windows restart or virtualization may not be enabled.'],
+  'windows-unknown': ['No se pudo leer la versión de Windows.', 'The Windows version could not be read.'],
+  'windows-too-old': ['Esta versión de Windows es demasiado antigua para WSL: hace falta la compilación 19041 o posterior.', 'This Windows version is too old for WSL: build 19041 or later is needed.'],
+  'wsl-options-unknown': ['No se pudo comprobar qué opciones tiene WSL para instalar.', 'What WSL can install could not be checked.'],
+  'wsl-too-old': ['Esta versión de WSL no puede instalar un entorno nuevo con nombre.', 'This WSL version cannot install a new named environment.'],
+  'release-not-offered': ['WSL no ofrece Ubuntu 26.04 LTS en este equipo.', 'WSL does not offer Ubuntu 26.04 LTS on this computer.'],
+  'release-unknown': ['No se pudo leer la lista de versiones que ofrece WSL.', 'The list of releases WSL offers could not be read.'],
+  internal: ['Algo falló dentro del programa.', 'Something failed inside the program.'],
+  'wsl-unknown': ['No se pudo comprobar WSL.', 'WSL could not be checked.'],
+  'distro-exists': ['Ya existe un entorno con ese nombre; los entornos existentes no se cambian.', 'An environment with that name already exists; existing environments are not changed.'],
+  'distro-list-unknown': ['No se pudo leer la lista de entornos instalados.', 'The list of installed environments could not be read.'],
+  'registry-unreadable': ['No se pudieron leer los entornos registrados.', 'The registered environments could not be read.'],
+};
+
+/** Plain words for why a creation stopped (T5c 5). Unknown codes get a plain sentence,
+ * never the raw code. */
+const CREATE_REASONS = {
+  'command-failed': ['Windows no pudo iniciar o terminar un paso.', 'Windows could not start or finish a step.'],
+  'check-failed': ['Un paso terminó, pero su comprobación no pasó.', 'A step finished, but its check did not pass.'],
+  'guest-delivery': ['No se pudo enviar la configuración dentro del entorno.', 'The setup could not be sent into the environment.'],
+  'guest-answer': ['La configuración dentro del entorno no respondió bien.', 'The setup inside the environment did not answer well.'],
+  review: ['La configuración de /etc/wsl.conf tiene otra sección [boot] y hay que revisarla a mano; no se escribió nada.', 'The /etc/wsl.conf file has another [boot] section that needs a person to review it; nothing was written.'],
+  'elevation-ambiguous': ['No se sabe si la instalación de WSL2 terminó. El instalador de Windows puede seguir abierto: deja que termine, reinicia Windows y vuelve a abrir la aplicación.', 'It is not known whether the WSL2 installation finished. The Windows installer may still be open: let it finish, restart Windows and open the application again.'],
+  'pending-restart': ['Windows necesita reiniciarse antes de continuar.', 'Windows needs a restart before continuing.'],
+  'distro-changed': ['El entorno cambió mientras se preparaba; se detuvo antes de tocarlo.', 'The environment changed while it was being prepared; it stopped before touching it.'],
+  'distro-unowned': ['El entorno con ese nombre apareció, pero esta creación no puede reclamarlo; no se ha tocado.', 'An environment with that name appeared, but this creation cannot claim it; it has not been touched.'],
+  'not-owned': ['Esta creación no tiene ningún entorno propio que pueda tocar; no se ha tocado nada.', 'This creation has no environment of its own it can touch; nothing has been touched.'],
+  'plan-changed': ['El plan cambió desde que se preparó; no se ha continuado.', 'The plan changed since it was prepared; it did not continue.'],
+  'plan-blocked': ['El plan tiene problemas; no se puede continuar.', 'The plan has problems; it cannot continue.'],
+  'authorization-stale': ['Lo que se preparó cambió desde que lo confirmaste.', 'What was prepared changed since you confirmed it.'],
+  'still-root': ['El usuario de Linux sigue siendo root; falta crear tu usuario.', 'The Linux user is still root; your user is still missing.'],
+  'pre-existing': ['Ya existía un entorno con ese nombre antes de empezar; no se ha tocado.', 'An environment with that name already existed before starting; it has not been touched.'],
+  'running-distro': ['La aplicación está abierta dentro de ese entorno, así que no se puede quitar desde ahí.', 'The application is open inside that environment, so it cannot be removed from there.'],
+  'not-resumable': ['Esa creación no se puede continuar.', 'That creation cannot be continued.'],
+  locked: ['Otra copia de la aplicación está usando la carpeta de datos; vuelve a intentarlo en un momento.', 'Another copy of the application is using the data folder; try again in a moment.'],
+  'removal-incomplete': ['No se pudo terminar de quitar el entorno creado. Se puede intentar de nuevo.', 'The created environment could not be removed completely. It can be tried again.'],
+  'registry-unreadable': ['No se pudieron leer los entornos registrados.', 'The registered environments could not be read.'],
+  'distro-missing': ['El entorno nuevo ya no está.', 'The new environment is no longer there.'],
+  'distro-mismatch': ['La configuración se intentó aplicar en otro entorno; no se ha tocado nada.', 'The setup was tried in another environment; nothing has been touched.'],
+  'read-conf': ['No se pudo leer la configuración de /etc/wsl.conf; no se ha escrito nada.', 'The /etc/wsl.conf file could not be read; nothing was written.'],
+  apply: ['No se pudo aplicar la configuración del entorno.', 'The environment setup could not be applied.'],
+};
+
+/** Plain words for a creation error or refusal; an unknown code never reaches the reader. */
+function createWords(code) {
+  const entry = CREATE_ERRORS[code] || ERRORS[code] || ANALYSIS_ERRORS[code] || INSTALL_ERRORS[code]
+    || CREATE_JOURNAL_ERRORS[code] || CREATE_PROBLEMS[code] || CREATE_REASONS[code];
+  if (!entry) return TEXTS[lang].createFallbackError;
+  return lang === 'es' ? entry[0] : entry[1];
+}
+
+/** Plain words for a preview problem or warning; unknown codes get a plain sentence. */
+function createProblemWords(code) {
+  const entry = CREATE_PROBLEMS[code];
+  if (!entry) {
+    return lang === 'es' ? 'La vista previa informa de un problema que esta página no conoce.'
+      : 'The preview reports a problem this page does not know.';
+  }
+  return lang === 'es' ? entry[0] : entry[1];
+}
+
+/** Plain words for why a creation stopped; unknown codes get a plain sentence. */
+function createReasonWords(code) {
+  const entry = CREATE_REASONS[code] || CREATE_ERRORS[code] || ERRORS[code] || ANALYSIS_ERRORS[code]
+    || INSTALL_ERRORS[code] || CREATE_JOURNAL_ERRORS[code] || CREATE_PROBLEMS[code];
+  if (!entry) {
+    return lang === 'es' ? 'La preparación no terminó como se esperaba.'
+      : 'The preparation did not finish as expected.';
+  }
+  return lang === 'es' ? entry[0] : entry[1];
+}
+
+/** One correct plain sentence for a journal error code, including unknown ones. */
+function createJournalSentence(code) {
+  const entry = CREATE_JOURNAL_ERRORS[code];
+  if (entry) return lang === 'es' ? entry[0] : entry[1];
+  return lang === 'es' ? 'No se pudo leer el registro de la creación; no se puede empezar.'
+    : 'The creation log could not be read, so nothing can start.';
+}
+
+/** The reason a step stopped, with the special truthful words for a refused or failed WSL2
+ * install and no doubled punctuation. */
+function createStepReasonWords(t, stepId, code) {
+  if (stepId === 'wsl2' && code === 'command-failed') return t.createReasonWsl2CommandFailed;
+  return createReasonWords(code);
 }
 
 /** The engine says where a copy comes from with an English word; the page shows it in the
@@ -592,14 +851,11 @@ function render() {
     $('next').textContent = nextText(wsl, distros, t);
     $('list').replaceChildren(...(distros || []).map((distro) => distroItem(distro, t)));
   }
-  // One place decides the only not-available text: creating an environment, once the page
-  // read the computer; installing is offered after an analysis with missing tools (X1).
-  $('analysisNotYet').textContent = t.createNotYet;
-  $('analysisNotYet').hidden = state.kind !== 'ready';
   $('analysisNotes').setAttribute('aria-label', t.notesLabel);
   renderBackup();
   renderAnalysis();
   renderInstall();
+  renderCreate();
 }
 
 // --- The backup of every environment (T9, V2-V8) ------------------------------
@@ -804,18 +1060,41 @@ async function pollBackup() {
   renderBackup();
 }
 
-async function check() {
-  state = { kind: 'busy' };
-  render();
+async function readInventory() {
   try {
     const response = await fetch('/api/inventory', { cache: 'no-store' });
     if (!response.ok) throw new Error(String(response.status));
-    state = { kind: 'ready', inventory: await response.json() };
+    return await response.json();
   } catch {
-    state = { kind: 'failed' };
+    return null;
   }
+}
+
+async function check() {
+  state = { kind: 'busy' };
+  render();
+  const inventory = await readInventory();
+  state = inventory ? { kind: 'ready', inventory } : { kind: 'failed' };
   render();
   fetchEnvironments();
+}
+
+/** Reads the inventory and environment list once after a creation run this page saw end,
+ * without hiding the creation result, losing the focus or jumping the scroll. */
+async function refreshAfterCreate() {
+  const inventory = await readInventory();
+  if (!inventory) return;
+  state = { kind: 'ready', inventory };
+  await fetchEnvironments();
+  // Keep what the user has on screen and where the keyboard is while the lists redraw.
+  const focused = document.activeElement;
+  const scroll = window.scrollY;
+  render();
+  if (focused && focused.id && document.getElementById(focused.id) &&
+      document.getElementById(focused.id).getClientRects().length && document.activeElement !== focused) {
+    focused.focus({ preventScroll: true });
+  }
+  if (Math.abs(window.scrollY - scroll) > 1) window.scrollTo(0, scroll);
 }
 
 document.querySelectorAll('[data-lang]').forEach((node) => {
@@ -992,7 +1271,9 @@ async function actAnalysis(path, body) {
  * else it clears by itself, and it never sits next to a running or finished analysis (W6). */
 function busyRefusalStillTrue() {
   const backupBusy = backup && (backup.phase === 'planning' || backup.phase === 'running');
-  return Boolean((analysis && analysis.phase === 'checking') || backupBusy);
+  const installBusy = install && (install.phase === 'planning' || install.phase === 'running');
+  const createBusy = create && (create.phase === 'planning' || create.phase === 'running');
+  return Boolean((analysis && analysis.phase === 'checking') || backupBusy || installBusy || createBusy);
 }
 
 /** The environments the page may offer, read again on every check of the page. The GUIDs travel here, and the page sends only a GUID back
@@ -1670,6 +1951,497 @@ function renderInstallResult(t, result) {
   }
 }
 
+// --- Creating a new environment (T5c, S10, S11, S14) --------------------------
+
+let create = null;
+/** The code of the last refused creation request; it stays until the user tries again. */
+let createRefusal = null;
+/** The phase (or error code) the page last saw, so a stale refusal dies with its step. */
+let createPhaseSeen = null;
+/** Every creation action takes a new epoch before dispatch; a poll started before it (or
+ * older than one already applied) is discarded and never lands on newer state. */
+let createEpoch = 0;
+let createPollApplied = 0;
+/** The planId the consent tick was given for: any change of name or new preview clears it. */
+let createConsentFor = null;
+/** True while a creation request is on its way: a second one in that window is ignored. */
+let createStarting = false;
+/** True when the user went Back to the name form instead of showing the program's plan,
+ * result or error; a new preview clears it. */
+let createShowForm = false;
+/** True once the user typed in the name field, so a poll never overwrites it. */
+let createNameTouched = false;
+/** Keys of the last drawn lists, so polls do not rebuild what did not change. */
+let createPlanKey = '';
+let createProgressKey = '';
+let createRunsKey = '';
+/** Set once when this page sees running -> finished, so the inventory is read again once. */
+let createRefreshPending = false;
+/** Page-side elapsed time while running (the state carries no start time). */
+let createStartedAt = null;
+
+/** A sensible new name that is not one of the environments already listed. */
+function suggestedCreateName() {
+  const distros = inventoryDistros() || [];
+  const taken = new Set(distros.map((one) => String(one.name).toLowerCase()));
+  const base = 'Ubuntu-26.04';
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let n = 2; ; n += 1) {
+    const candidate = `${base}-${n}`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+}
+
+/** Fills the suggested name until the user types something of their own. */
+function syncCreateNameSuggestion() {
+  const input = $('createName');
+  if (!input || createNameTouched) return;
+  const suggested = suggestedCreateName();
+  if (input.value !== suggested) input.value = suggested;
+}
+
+/** Writes the consent tick and the Start button back to "not given". */
+function clearCreateConsent() {
+  createConsentFor = null;
+  const tick = $('createConsent');
+  if (tick) tick.checked = false;
+  const start = $('createStart');
+  if (start) start.disabled = true;
+}
+
+/** True when the backend would refuse a new start because of the journal. */
+function createJournalBlocked() {
+  return Boolean(create && (create.unsettled || create.journalError));
+}
+
+async function postCreate(path, body) {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Wwm-Token': create ? create.token : '' },
+    body: JSON.stringify(body),
+  });
+  try {
+    return await response.json();
+  } catch {
+    return { ok: false, code: 'refused' };
+  }
+}
+
+async function pollCreate() {
+  const asked = ++pollSeq;
+  const epoch = createEpoch;
+  try {
+    const response = await fetch('/api/create/state', { cache: 'no-store' });
+    if (!response.ok) return;
+    const next = await response.json();
+    if (epoch !== createEpoch || asked < createPollApplied) return;
+    createPollApplied = asked;
+    const errorCode = next.phase === 'error' && next.error ? next.error.code : null;
+    const episode = errorCode ? `error:${errorCode}` : next.phase;
+    if (episode !== createPhaseSeen) {
+      createRefusal = null;
+      createPhaseSeen = episode;
+    }
+    const previousPhase = create ? create.phase : null;
+    create = next;
+    // The page refreshes the inventory once when a run it saw running ends; never in a loop.
+    if (previousPhase === 'running' && next.phase === 'finished') createRefreshPending = true;
+    // A new preview arriving from the backend after another phase shows its plan again,
+    // unless the user is still on the form of the same ready phase (Back).
+    if (previousPhase && previousPhase !== next.phase && next.phase === 'ready') {
+      createShowForm = false;
+      createPlanKey = '';
+    }
+    if (next.phase === 'running') {
+      if (previousPhase !== 'running' || createStartedAt === null) createStartedAt = Date.now();
+    } else {
+      createStartedAt = null;
+    }
+  } catch {
+    // The last state stays on the page; the next poll tries again.
+  }
+  renderCreate();
+  if (createRefreshPending) {
+    createRefreshPending = false;
+    // Not awaited: reading the computer can take a minute and the other parts keep polling.
+    refreshAfterCreate().catch(() => {});
+  }
+}
+
+/** Sends one creation action and shows why it was refused, if it was. */
+async function actCreate(path, body) {
+  createRefusal = null;
+  const epoch = ++createEpoch;
+  let answer = null;
+  try {
+    answer = await postCreate(path, body);
+    if (epoch === createEpoch && !answer.ok) {
+      createRefusal = answer.code;
+      if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
+    }
+  } catch {
+    if (epoch === createEpoch) createRefusal = 'no-connection';
+    answer = null;
+  }
+  await pollCreate();
+  return answer;
+}
+
+/** The elapsed time while running: the state's own field if a future backend carries one,
+ * otherwise whole seconds since this page first saw the run running. */
+function createElapsedSeconds() {
+  if (create && typeof create.elapsed === 'number') return Math.max(0, Math.floor(create.elapsed));
+  if (createStartedAt === null) return 0;
+  return Math.max(0, Math.floor((Date.now() - createStartedAt) / 1000));
+}
+
+/** The notices of the creation journal: unfinished creations, resumable creations and
+ * journal errors. No continue or settle buttons are built here (unit 4 adds its controls
+ * next to each notice, keyed by the id in `data-run`); while the journal blocks a start the
+ * notice stands alone. */
+function renderCreateRuns(t) {
+  const key = JSON.stringify([lang, create && create.unsettled, create && create.journalError, create && create.resumable]);
+  if (key === createRunsKey && $('createRuns').childElementCount) return;
+  createRunsKey = key;
+  const box = $('createRuns');
+  box.replaceChildren();
+  if (!create) return;
+  if (create.journalError) {
+    const notice = document.createElement('p');
+    notice.className = 'notice warn';
+    notice.setAttribute('role', 'alert');
+    notice.textContent = createJournalSentence(create.journalError.code);
+    box.append(notice);
+  }
+  if (create.unsettled) {
+    const run = create.unsettled;
+    const notice = document.createElement('p');
+    notice.className = 'notice warn';
+    notice.setAttribute('role', 'alert');
+    notice.dataset.run = run.run;
+    const stateSentence = run.elevationUncertain
+      ? t.createResultElevationAmbiguous
+      : (t.createResultStates[run.state] || t.createResultUnknownState);
+    notice.textContent = [t.createUnsettled(run.distro), stateSentence, t.createUnsettledBlock].join(' ');
+    box.append(notice);
+  }
+  for (const run of create.resumable || []) {
+    const notice = document.createElement('p');
+    notice.className = 'notice';
+    notice.setAttribute('role', 'note');
+    notice.dataset.run = run.run;
+    const step = t.createStepNames[run.step] || t.createUnknownStep;
+    const first = run.state === 'cancelled'
+      ? t.createResumableCancelled(run.distro, step)
+      : t.createResumablePartial(run.distro, step);
+    const parts = [first];
+    if (run.code) parts.push(createStepReasonWords(t, run.step, run.code));
+    notice.textContent = parts.join(' ');
+    box.append(notice);
+  }
+}
+
+function renderCreatePlan(t, preview, blockedByJournal) {
+  const blocked = Boolean(preview.blocked || preview.status === 'blocked' || (preview.problems || []).length > 0);
+  const platformOnly = !(preview.steps || []).some((step) => step.id === 'distro');
+  const key = JSON.stringify([lang, preview, blockedByJournal]);
+  if (key !== createPlanKey) {
+    createPlanKey = key;
+    say($('createPlanName'), t.createPlanName(preview.name));
+    const steps = $('createSteps');
+    steps.replaceChildren();
+    for (const step of preview.steps || []) {
+      const item = document.createElement('li');
+      item.textContent = t.createStepDetails[step.id] || t.createUnknownStep;
+      item.dataset.step = step.id;
+      steps.append(item);
+    }
+    $('createPlatformOnly').hidden = !platformOnly;
+    $('createPassword').hidden = platformOnly;
+    $('createExit').hidden = platformOnly;
+    $('createCancelNotePreview').textContent = platformOnly ? t.createCancelNoteWslOnly : t.createCancelNote;
+    const warnings = $('createWarnings');
+    warnings.replaceChildren();
+    for (const code of preview.warnings || []) {
+      const item = document.createElement('li');
+      item.textContent = `⚠ ${createProblemWords(code)}`;
+      warnings.append(item);
+    }
+    const refusalText = blocked
+      ? ((preview.problems || []).map(createProblemWords).join(' ') || createWords('preview-blocked'))
+      : '';
+    say($('createPlanRefusal'), refusalText);
+    $('createGo').hidden = blocked || blockedByJournal;
+  }
+  if (blocked || blockedByJournal) {
+    clearCreateConsent();
+  } else {
+    if (createConsentFor !== preview.planId) clearCreateConsent();
+    $('createStart').disabled = !($('createConsent').checked && createConsentFor === preview.planId);
+  }
+}
+
+function renderCreateRun(t) {
+  const progress = create.progress || [];
+  const current = progress.find((step) => step.state === 'started' || step.state === 'waiting') || null;
+  let nowText = t.createNowWait;
+  if (current) {
+    if (current.state === 'waiting' && current.code === 'pending-restart') {
+      nowText = t.createNowWaitingRestart;
+    } else if (current.state === 'waiting' && current.code === 'elevation-ambiguous') {
+      nowText = t.createResultElevationAmbiguous;
+    } else if (current.id === 'wsl2') {
+      nowText = t.createNowWsl2;
+    } else if (current.id === 'distro' && current.state === 'started') {
+      nowText = t.createNowDownloading;
+    } else if (current.id === 'linux-user') {
+      nowText = t.createNowLinuxUser;
+    } else if (current.state === 'waiting') {
+      nowText = t.createNowWait;
+    }
+  }
+  const key = JSON.stringify([lang, progress, nowText]);
+  if (key !== createProgressKey) {
+    createProgressKey = key;
+    const list = $('createProgress');
+    list.replaceChildren();
+    for (const step of progress) {
+      const item = document.createElement('li');
+      item.dataset.step = step.id;
+      item.dataset.state = step.state;
+      const word = t.createProgressStates[step.state] || (lang === 'es' ? 'Estado desconocido' : 'Unknown state');
+      const sign = t.createProgressSigns[step.state] || '•';
+      const name = t.createStepNames[step.id] || t.createUnknownStep;
+      item.textContent = `${sign} ${word} — ${name}`;
+      if (step.code) {
+        const reason = document.createElement('span');
+        const reasonText = createStepReasonWords(t, step.id, step.code).replace(/\.$/, '');
+        reason.textContent = ` (${reasonText})`;
+        item.append(reason);
+      }
+      if (step.state === 'failed' || step.state === 'waiting') item.className = step.state;
+      list.append(item);
+    }
+  }
+  say($('createNow'), nowText);
+  $('createRunElapsed').textContent = t.elapsed(createElapsedSeconds());
+  const cancelAccepted = $('createCancelAccepted');
+  say(cancelAccepted, create.cancelRequested ? t.createCancelAccepted : '');
+  $('createCloseWarning').hidden = !create.closeRequested;
+  const platformOnlyProgress = progress.length > 0 &&
+    !progress.some((step) => step.id === 'distro' || step.id === 'linux-user');
+  $('createCancelHint').textContent = platformOnlyProgress ? t.createCancelNoteWslOnly : t.createCancelNote;
+}
+
+function renderCreateResult(t) {
+  const finished = create.finished || {};
+  const state = finished.state || null;
+  const fresh = Boolean(create.freshPreviewRequired);
+  const progress = create.progress || [];
+  let stopped = progress.find((step) => step.state === 'failed' || step.state === 'waiting');
+  if (!stopped && state !== 'done') {
+    const touched = progress.filter((step) => step.state !== 'pending');
+    stopped = touched.length ? touched[touched.length - 1] : null;
+  }
+  const elevationAmbiguous = state === 'pending-restart' &&
+    (finished.code === 'elevation-ambiguous' || Boolean(stopped && stopped.code === 'elevation-ambiguous'));
+  let headline;
+  let reason = '';
+  if (fresh) {
+    headline = t.createResultFresh;
+    reason = t.createResultFreshNote;
+  } else if (state === 'done') {
+    headline = t.createResultDone;
+  } else if (elevationAmbiguous) {
+    headline = t.createResultElevationAmbiguous;
+    if (finished.code && finished.code !== 'elevation-ambiguous') reason = createReasonWords(finished.code);
+  } else if (state === 'pending-restart') {
+    headline = t.createResultPendingRestart;
+    if (finished.code && finished.code !== 'pending-restart') reason = createReasonWords(finished.code);
+  } else if (state === 'uncertain') {
+    headline = finished.code === 'distro-unowned' ? t.createResultUncertainUnowned : t.createResultStates.uncertain;
+    if (finished.code && finished.code !== 'distro-unowned') {
+      reason = createStepReasonWords(t, stopped ? stopped.id : '', finished.code);
+    }
+  } else {
+    headline = t.createResultStates[state] || t.createResultUnknownState;
+    const code = finished.code || (stopped && stopped.code);
+    if (code) reason = createStepReasonWords(t, stopped ? stopped.id : '', code);
+  }
+  say($('createResultState'), headline);
+  say($('createResultReason'), reason);
+  if (stopped && state !== 'done') {
+    const stepName = t.createStepNames[stopped.id] || t.createUnknownStep;
+    const stateWord = t.createProgressStates[stopped.state] || (lang === 'es' ? 'Estado desconocido' : 'Unknown state');
+    say($('createResultStep'), t.createResultStopped(stepName, stateWord));
+  } else {
+    say($('createResultStep'), '');
+  }
+  say($('createResultNoDelete'), (state !== 'done' || fresh) ? t.createNoDelete : '');
+  $('createFreshRow').hidden = !fresh;
+}
+
+function renderCreate() {
+  const t = TEXTS[lang];
+  const readyPage = state.kind === 'ready';
+  $('create').hidden = !readyPage;
+  if (!readyPage) return;
+  syncCreateNameSuggestion();
+  const phase = create ? create.phase : 'idle';
+  renderCreateRuns(t);
+  // A busy refusal stays until fresh polls of both parts, started after the refusal, report
+  // that nothing is busy any more (X8, W6).
+  if (createRefusal === 'busy' && !busyRefusalStillTrue() &&
+      backupFresh > busyRefusedAt && createPollApplied > busyRefusedAt) createRefusal = null;
+  const blockedByJournal = createJournalBlocked();
+  const formView = !blockedByJournal &&
+    (phase === 'idle' || ((phase === 'ready' || phase === 'finished' || phase === 'error') && createShowForm));
+  const planningView = !blockedByJournal && phase === 'planning';
+  const planView = !blockedByJournal && phase === 'ready' && !createShowForm;
+  const runView = phase === 'running';
+  const resultView = phase === 'finished' && !createShowForm;
+  const errorPhase = phase === 'error' && !createShowForm;
+  $('createForm').hidden = !formView;
+  $('createPlanning').hidden = !planningView;
+  $('createPlan').hidden = !planView;
+  $('createRun').hidden = !runView;
+  $('createResult').hidden = !resultView;
+  $('createErrorRow').hidden = !errorPhase;
+  const freshFormNote = formView && create && create.freshPreviewRequired && create.phase === 'finished';
+  say($('createFormNote'), freshFormNote ? `${t.createResultFresh} ${t.createResultFreshNote}` : '');
+  const focused = $('create').contains(document.activeElement) ? document.activeElement : null;
+  if (phase !== 'ready' || blockedByJournal) clearCreateConsent();
+  if (planView) renderCreatePlan(t, create.preview, blockedByJournal);
+  if (runView) renderCreateRun(t);
+  if (resultView) renderCreateResult(t);
+  const code = createRefusal || (errorPhase && create.error && create.error.code);
+  say($('createError'), code ? createWords(code) : '');
+  // The control in use may have just disappeared: the keyboard goes on in the step that
+  // replaced it, never on a hidden button.
+  const active = document.activeElement;
+  const kept = active && $('create').contains(active) && active.getClientRects().length;
+  if (focused && !focused.getClientRects().length && !kept) {
+    if (runView) {
+      $('createRunStatus').focus();
+    } else if (resultView) {
+      $('createResultState').focus();
+    } else if (errorPhase) {
+      $('createErrorBack').focus();
+    } else if (planView) {
+      ($('createGo').hidden ? $('createBack') : $('createPlanTitle')).focus();
+    } else if (planningView) {
+      $('createPlanningText').focus();
+    } else if (formView) {
+      $('createPreview').focus();
+    }
+  }
+}
+
+$('createName').addEventListener('input', () => {
+  createNameTouched = true;
+  createRefusal = null;
+  clearCreateConsent();
+  if (create && ['ready', 'finished', 'error'].includes(create.phase)) {
+    createShowForm = true;
+    createPlanKey = '';
+  }
+  renderCreate();
+});
+
+$('createConsent').addEventListener('change', () => {
+  if (create && create.phase === 'ready' && create.preview && !createJournalBlocked() &&
+      !create.preview.blocked && !(create.preview.problems || []).length && $('createConsent').checked) {
+    createConsentFor = create.preview.planId;
+  } else {
+    createConsentFor = null;
+  }
+  const ready = create && create.phase === 'ready' && create.preview && createConsentFor === create.preview.planId;
+  $('createStart').disabled = !($('createConsent').checked && ready);
+});
+
+$('createPreview').addEventListener('click', async () => {
+  if (createStarting || (create && create.phase === 'planning')) return;
+  clearCreateConsent();
+  createStarting = true;
+  let answer = null;
+  try {
+    answer = await actCreate('/api/create/preview', { name: $('createName').value });
+  } finally {
+    createStarting = false;
+  }
+  if (answer && answer.ok) {
+    createShowForm = false;
+    createPlanKey = '';
+    renderCreate();
+    if (create && create.phase === 'planning') $('createPlanningText').focus();
+  } else if (create && create.phase !== 'idle') {
+    createShowForm = true;
+  }
+  renderCreate();
+});
+
+$('createStart').addEventListener('click', async () => {
+  const preview = create && create.phase === 'ready' ? create.preview : null;
+  if (createStarting || !preview || createJournalBlocked() || preview.blocked || (preview.problems || []).length) return;
+  if (!$('createConsent').checked || createConsentFor !== preview.planId) {
+    clearCreateConsent();
+    return;
+  }
+  createStarting = true;
+  createShowForm = false;
+  clearCreateConsent();
+  try {
+    await actCreate('/api/create/start', { planId: preview.planId });
+  } finally {
+    createStarting = false;
+  }
+  if (create && create.phase === 'running') $('createRunStatus').focus();
+});
+
+$('createCancel').addEventListener('click', async () => {
+  await actCreate('/api/create/cancel', {});
+});
+
+$('createBack').addEventListener('click', () => {
+  clearCreateConsent();
+  createRefusal = null;
+  createShowForm = true;
+  createPlanKey = '';
+  renderCreate();
+});
+
+$('createErrorBack').addEventListener('click', () => {
+  clearCreateConsent();
+  createRefusal = null;
+  createShowForm = true;
+  renderCreate();
+});
+
+$('createResultBack').addEventListener('click', () => {
+  clearCreateConsent();
+  createRefusal = null;
+  createShowForm = true;
+  renderCreate();
+});
+
+$('createFreshPreview').addEventListener('click', async () => {
+  if (createStarting || (create && create.phase === 'planning')) return;
+  clearCreateConsent();
+  createStarting = true;
+  createShowForm = false;
+  try {
+    await actCreate('/api/create/preview', { name: $('createName').value });
+  } finally {
+    createStarting = false;
+  }
+  if (create && ['ready', 'planning'].includes(create.phase)) {
+    createPlanKey = '';
+  } else if (create && create.phase !== 'idle') {
+    createShowForm = true;
+  }
+  renderCreate();
+});
+
 /** One question at a time: a slow answer never piles up more of them. A drawing error must not
  * stop the polling; the next tick draws again. */
 async function follow() {
@@ -1677,6 +2449,7 @@ async function follow() {
     await pollBackup();
     await pollAnalysis();
     await pollInstall();
+    await pollCreate();
   } catch {
     // The next tick draws everything again, even if nothing changed.
     drawn = '';
