@@ -90,13 +90,31 @@ DEFAULTS = {
     "installPhase": "idle", "installPreview": None, "installResult": None, "installError": None,
     "installCloseRequested": False, "installRefuseNext": None, "installStarts": [],
     "installElapsed": 0, "installPlanData": None,
+    # The creation part (T5c): its phase, preview, progress, result, error, journal notices,
+    # recorded requests, and deterministic ordering hooks.
+    "createPhase": "idle", "createPreview": None, "createProgress": None,
+    "createFinished": None, "createError": None, "createCloseRequested": False,
+    "createCancelRequested": False, "createUnsettled": None, "createResumable": [],
+    "createJournalError": None, "createFreshPreviewRequired": False,
+    "createRefuseNext": None, "createPreviewData": None, "createPreviews": [],
+    "createStarts": [], "createCancelBodies": [], "createCancels": 0,
+    "createPlanCounter": 0, "createNeverCalled": [], "failCreateGets": 0,
+    "holdCreateGet": False, "holdCreateGetHeld": False,
+    # An optional inventory override for the suggested name check, and the inventory read
+    # counter / hold used by the refresh-after-finish check.
+    "distroNames": None, "inventoryFetches": 0,
+    "holdInventoryGet": False, "inventoryGetHeld": False,
 }
 
 S = {}
 START_POST_RELEASE = threading.Event()
 IDLE_GET_RELEASE = threading.Event()
+CREATE_GET_RELEASE = threading.Event()
+INVENTORY_GET_RELEASE = threading.Event()
 START_POST_RELEASE.set()
 IDLE_GET_RELEASE.set()
+CREATE_GET_RELEASE.set()
+INVENTORY_GET_RELEASE.set()
 
 
 def reset():
@@ -133,8 +151,12 @@ def inventory():
     if S["wslUnknown"]:
         return {"windows_host": {"status": "present", "value": {"product_name": "Example OS", "display_version": "26H1", "build": "29999"}},
                 "wsl": {"status": "unknown", "reason": "fake"}}
-    distros = [] if S["noDistros"] else [{"name": "Example-1", "is_default": True, "state": S["distroState"], "version": "2"},
-                                         {"name": HOSTILE, "is_default": False, "state": S["distroState"], "version": "2"}]
+    if S.get("distroNames") is not None:
+        distros = [{"name": name, "is_default": index == 0, "state": S["distroState"], "version": "2"}
+                   for index, name in enumerate(S["distroNames"])]
+    else:
+        distros = [] if S["noDistros"] else [{"name": "Example-1", "is_default": True, "state": S["distroState"], "version": "2"},
+                                             {"name": HOSTILE, "is_default": False, "state": S["distroState"], "version": "2"}]
     return {"windows_host": {"status": "present", "value": {"product_name": "Example OS", "display_version": "26H1", "build": "29999"}},
             "wsl": {"status": "present", "value": {"version": {"status": "present", "value": "3.0.0.0"},
                                                    "distros": {"status": "present", "value": distros}}}}
@@ -196,6 +218,73 @@ def install_state_json():
                        "result": S["installResult"], "error": S["installError"]}).encode()
 
 
+def valid_create_name(name):
+    return (isinstance(name, str) and 0 < len(name) <= 64 and name[0].isascii() and name[0].isalnum()
+            and all(c.isascii() and (c.isalnum() or c in "._-") for c in name))
+
+
+def create_steps(ids=None):
+    facts = {"wsl2": (True, True, False), "distro": (False, False, False),
+             "linux-user": (False, False, True), "wsl-conf": (False, False, False),
+             "distro-restart": (False, False, False)}
+    out = []
+    for step in (["wsl2", "distro", "linux-user", "wsl-conf", "distro-restart"] if ids is None else ids):
+        admin, restart, interactive = facts.get(step, (False, False, False))
+        out.append({"id": step, "needsAdmin": admin, "mayRestartWindows": restart, "interactive": interactive})
+    return out
+
+
+def create_plan(name="Ubuntu-26.04", steps=None, warnings=None, problems=None, blocked=False,
+                plan_id="create-plan-0001"):
+    problems = list(problems or [])
+    chosen = create_steps() if steps is None else steps
+    return {"planId": plan_id, "name": name, "profile": "wsl-base", "release": "Ubuntu-26.04",
+            "status": "blocked" if (blocked or problems) else "ready",
+            "blocked": bool(blocked or problems), "replanAfter": bool(chosen),
+            "warnings": list(warnings or []), "problems": problems, "steps": chosen}
+
+
+def default_create_preview(name):
+    if S.get("wslAbsent"):
+        return create_plan(name, steps=create_steps(["wsl2"]), plan_id=None)
+    return create_plan(name, plan_id=None)
+
+
+def new_create_plan_id():
+    S["createPlanCounter"] = S.get("createPlanCounter", 0) + 1
+    return f"create-plan-{S['createPlanCounter']:064d}"
+
+
+def finish_create_preview(name, data):
+    if S["createPhase"] != "planning":
+        return
+    preview = default_create_preview(name) if data is None else json.loads(json.dumps(data))
+    preview.setdefault("profile", "wsl-base")
+    preview.setdefault("release", "Ubuntu-26.04")
+    preview.setdefault("warnings", [])
+    preview.setdefault("problems", [])
+    preview.setdefault("steps", create_steps())
+    preview["name"] = name
+    preview["blocked"] = bool(preview.get("blocked") or preview.get("problems"))
+    preview["status"] = "blocked" if preview["blocked"] else "ready"
+    preview["replanAfter"] = bool(preview.get("steps"))
+    preview["planId"] = new_create_plan_id()
+    S["createPreview"] = preview
+    S["createPhase"] = "ready"
+    S["createFreshPreviewRequired"] = False
+
+
+def create_state_json():
+    return json.dumps({"token": TOKEN, "phase": S["createPhase"],
+                       "closeRequested": S["createCloseRequested"],
+                       "cancelRequested": S["createCancelRequested"],
+                       "preview": S["createPreview"], "progress": S["createProgress"],
+                       "finished": S["createFinished"], "error": S["createError"],
+                       "unsettled": S["createUnsettled"], "journalError": S["createJournalError"],
+                       "resumable": S["createResumable"],
+                       "freshPreviewRequired": S["createFreshPreviewRequired"]}).encode()
+
+
 def state_json():
     if S["freeDrift"]:
         for drive in S["drives"]:
@@ -217,6 +306,8 @@ def apply_control(**kw):
         reset()
         START_POST_RELEASE.set()
         IDLE_GET_RELEASE.set()
+        CREATE_GET_RELEASE.set()
+        INVENTORY_GET_RELEASE.set()
     for key in ("phase", "preview", "progress", "result", "error", "blocked", "drives",
                 "drivesKnown", "closeRequested", "refuseNext", "failPosts", "failBackupGets",
                 "failAnalysisGets", "poison", "freeDrift", "elapsed", "planDistros", "planId",
@@ -225,9 +316,30 @@ def apply_control(**kw):
                 "noDistros", "wslAbsent", "wslUnknown", "distroState",
                 "holdStartPost", "holdIdleGet", "idleGetHeld", "installPhase",
                 "installPreview", "installResult", "installError", "installCloseRequested",
-                "installRefuseNext", "installStarts", "installElapsed", "installPlanData"):
+                "installRefuseNext", "installStarts", "installElapsed", "installPlanData",
+                "createPhase", "createPreview", "createProgress", "createFinished",
+                "createError", "createCloseRequested", "createCancelRequested",
+                "createUnsettled", "createResumable", "createJournalError",
+                "createFreshPreviewRequired", "createRefuseNext", "createPreviewData",
+                "createPreviews", "createStarts", "createCancelBodies", "createCancels",
+                "createPlanCounter", "createNeverCalled", "failCreateGets",
+                "distroNames"):
         if key in kw:
             S[key] = kw[key]
+    if "holdCreateGet" in kw:
+        S["holdCreateGet"] = kw["holdCreateGet"]
+        S["holdCreateGetHeld"] = False
+        if kw["holdCreateGet"]:
+            CREATE_GET_RELEASE.clear()
+        else:
+            CREATE_GET_RELEASE.set()
+    if "holdInventoryGet" in kw:
+        S["holdInventoryGet"] = kw["holdInventoryGet"]
+        S["inventoryGetHeld"] = False
+        if kw["holdInventoryGet"]:
+            INVENTORY_GET_RELEASE.clear()
+        else:
+            INVENTORY_GET_RELEASE.set()
     if "holdStartPost" in kw:
         if kw["holdStartPost"]:
             START_POST_RELEASE.clear()
@@ -248,6 +360,12 @@ def apply_control(**kw):
         S["result"] = default_result(kw.get("resultState", "done"))
     if phase == "error" and not S["error"]:
         S["error"] = {"code": S.get("errorCode", "busy"), "detail": "fake"}
+    if S["createPhase"] == "ready" and not S["createPreview"]:
+        auto = default_create_preview("Ubuntu-26.04")
+        auto["planId"] = new_create_plan_id()
+        S["createPreview"] = auto
+    if S["createPhase"] == "finished" and not S["createFinished"]:
+        S["createFinished"] = {"run": "run-example", "state": "done", "code": None}
     return {"ok": True}
 
 
@@ -284,7 +402,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             return self.reply(200, "image/x-icon", b"")
         if path == "/api/inventory":
-            return self.reply(200, "application/json; charset=utf-8", json.dumps(inventory()).encode())
+            S["inventoryFetches"] = S.get("inventoryFetches", 0) + 1
+            snapshot = json.dumps(inventory()).encode()
+            if S["holdInventoryGet"] and not S["inventoryGetHeld"]:
+                S["holdInventoryGet"] = False
+                S["inventoryGetHeld"] = True
+                INVENTORY_GET_RELEASE.wait(15)
+            return self.reply(200, "application/json; charset=utf-8", snapshot)
         if path == "/api/backup/state":
             if S["failBackupGets"]:
                 S["failBackupGets"] -= 1
@@ -306,6 +430,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "application/json; charset=utf-8", environments_json())
         if path == "/api/install/state":
             return self.reply(200, "application/json; charset=utf-8", install_state_json())
+        if path == "/api/create/state":
+            if S["failCreateGets"]:
+                S["failCreateGets"] -= 1
+                return self.reply(500, "application/json; charset=utf-8", b"{}")
+            if S["holdCreateGet"] and S["createPhase"] == "idle" and not S["holdCreateGetHeld"]:
+                S["holdCreateGet"] = False
+                S["holdCreateGetHeld"] = True
+                snapshot = create_state_json()
+                CREATE_GET_RELEASE.wait(15)
+                return self.reply(200, "application/json; charset=utf-8", snapshot)
+            return self.reply(200, "application/json; charset=utf-8", create_state_json())
         self.reply(404, "text/plain; charset=utf-8", b"")
 
     def do_POST(self):
@@ -314,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8", "replace")
         if path == "/__control":
             return self.reply(200, "application/json; charset=utf-8", json.dumps(apply_control(**json.loads(body))).encode())
-        if not path.startswith("/api/backup/") and not path.startswith("/api/analysis/") and not path.startswith("/api/install/"):
+        if not path.startswith("/api/backup/") and not path.startswith("/api/analysis/") and not path.startswith("/api/install/") and not path.startswith("/api/create/"):
             return self.reply(404, "text/plain; charset=utf-8", b"")
         if S["failPosts"]:
             S["failPosts"] -= 1
@@ -326,6 +461,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "application/json; charset=utf-8", self.analysis_post(path[len("/api/analysis/"):], body))
         if path.startswith("/api/install/"):
             return self.reply(200, "application/json; charset=utf-8", self.install_post(path[len("/api/install/"):], body))
+        if path.startswith("/api/create/"):
+            return self.reply(200, "application/json; charset=utf-8", self.create_post(path[len("/api/create/"):], body))
         if S["refuseNext"]:
             code, S["refuseNext"] = S["refuseNext"], None
             return self.reply(200, "application/json; charset=utf-8", refused(code))
@@ -375,7 +512,9 @@ class Handler(BaseHTTPRequestHandler):
             return refused(code)
         if action == "preview":
             # The install shares one busy place with the backup and the analysis (X8).
-            if S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking" or S["installPhase"] == "running":
+            if (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
+                    or S["installPhase"] in ("planning", "running")
+                    or S["createPhase"] in ("planning", "running")):
                 return refused("busy")
             asked = json.loads(body or "{}")
             if not (asked.get("guid") or "").strip():
@@ -420,10 +559,88 @@ class Handler(BaseHTTPRequestHandler):
             return json.dumps({"ok": True}).encode()
         return refused("refused")
 
+    def create_post(self, action, body):
+        if S["createRefuseNext"]:
+            code, S["createRefuseNext"] = S["createRefuseNext"], None
+            return refused(code)
+        if action == "preview":
+            try:
+                asked = json.loads(body or "{}")
+            except ValueError:
+                return refused("invalid-request")
+            if not isinstance(asked, dict) or set(asked.keys()) != {"name"} or not isinstance(asked.get("name"), str):
+                return refused("invalid-request")
+            S["createPreviews"].append(asked)
+            if (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
+                    or S["installPhase"] in ("planning", "running")
+                    or S["createPhase"] in ("planning", "running")):
+                return refused("busy")
+            name = asked["name"]
+            if not valid_create_name(name):
+                return refused("invalid-distro-name")
+            S["createPhase"] = "planning"
+            S["createFinished"] = None
+            S["createError"] = None
+            S["createPreview"] = None
+            S["createProgress"] = None
+            S["createCancelRequested"] = False
+            S["createCloseRequested"] = False
+            data = S["createPreviewData"]
+            timer = threading.Timer(0.15, lambda: finish_create_preview(name, data))
+            timer.daemon = True
+            timer.start()
+            return json.dumps({"ok": True}).encode()
+        if action == "start":
+            try:
+                asked = json.loads(body or "{}")
+            except ValueError:
+                return refused("invalid-request")
+            if not isinstance(asked, dict) or set(asked.keys()) != {"planId"} or not isinstance(asked.get("planId"), str):
+                return refused("invalid-request")
+            if (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
+                    or S["installPhase"] in ("planning", "running")
+                    or S["createPhase"] in ("planning", "running")):
+                return refused("busy")
+            if S["createPhase"] != "ready" or not S["createPreview"]:
+                return refused("no-preview")
+            if S["createPreview"].get("blocked") or S["createPreview"].get("problems"):
+                return refused("preview-blocked")
+            if asked.get("planId") != S["createPreview"].get("planId"):
+                return refused("preview-stale")
+            if S["createJournalError"]:
+                return refused(S["createJournalError"]["code"])
+            if S["createUnsettled"]:
+                return refused("unfinished-run")
+            S["createStarts"].append(asked)
+            steps = S["createPreview"].get("steps") or []
+            S["createProgress"] = [{"id": step["id"], "state": "pending", "code": None} for step in steps]
+            S["createPreview"] = None
+            S["createPhase"] = "running"
+            S["createCancelRequested"] = False
+            S["createCloseRequested"] = False
+            S["createFinished"] = None
+            return json.dumps({"ok": True}).encode()
+        if action == "cancel":
+            S["createCancels"] = S.get("createCancels", 0) + 1
+            try:
+                S["createCancelBodies"].append(json.loads(body) if body else None)
+            except ValueError:
+                S["createCancelBodies"].append(body)
+            requested = S["createPhase"] == "running"
+            if requested:
+                S["createCancelRequested"] = True
+            return json.dumps({"ok": True, "requested": requested}).encode()
+        if action in ("resume", "settle"):
+            S["createNeverCalled"].append(action)
+            return refused("refused")
+        return refused("refused")
+
     def backup_post(self, action, body):
         if action == "preview":
-            # The backup and the analysis share one busy place (W6).
-            if S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking":
+            # The backup, analysis, install and creation share one busy place (W6, X8).
+            if (S["phase"] in ("planning", "running") or S["analysisPhase"] == "checking"
+                    or S["installPhase"] in ("planning", "running")
+                    or S["createPhase"] in ("planning", "running")):
                 return refused("busy")
             drive = json.loads(body or "{}").get("drive", "")
             letter = drive.strip().rstrip(":").upper()
@@ -667,6 +884,19 @@ def wait_analysis_idle(browser):
 def set_language(browser, lang):
     clicked(browser, f'[data-lang="{lang}"]')
     check(browser.evaluate("document.documentElement.lang") == lang, "the language did not change")
+
+
+def reload_page(browser, lang):
+    """Loads the page fresh, so a check starts without local page state from the last one."""
+    browser.navigate(SERVER + "/")
+    set_language(browser, lang)
+
+
+def reload_create_idle(browser, lang):
+    """Loads the page fresh with the creation part idle and its token already read."""
+    reload_page(browser, lang)
+    check(browser.wait("typeof create !== 'undefined' && create && create.phase === 'idle' && Boolean(create.token)"),
+          "the creation state did not load")
 
 
 def c_chosen_drive_kept_across_refreshes(browser, lang):
@@ -970,34 +1200,30 @@ def analysis_result():
 
 
 def c_analysis_offered_by_the_real_state(browser, lang):
-    """W1: offered only with distros, next to the backup, with what is not built yet as text."""
+    """W1: the analysis is offered only with distros, next to the backup and the creation
+    section; the old "creating is not available" text is gone and creating is reachable in
+    every ready state (no WSL, no environments, with environments)."""
     control(browser, reset=True)
     check(browser.wait("!document.getElementById('analysis').hidden"), "the analysis did not show with distros")
     check(browser.evaluate("!document.getElementById('backup').hidden"), "the backup disappeared when the analysis appeared")
     check(browser.evaluate("document.getElementById('analysisTitle').textContent === TEXTS[document.documentElement.lang].analysisTitle"),
           "the review heading did not show")
-    not_yet = browser.evaluate("document.getElementById('analysisNotYet').textContent")
-    check(not_yet.strip() == TEXTS(browser, "createNotYet"),
-          f"the not-available text is not only creating the environment: {not_yet}")
-    check("instalar" not in not_yet.lower() and "install" not in not_yet.lower(),
-          f"installing is offered now and must not be called not available: {not_yet}")
-    check(not browser.evaluate("!!document.querySelector('#analysisNotYet button')"), "a not-available choice became a button")
-    # Without distros, or with WSL absent or unreadable, nothing is offered: the page learns
-    # the new state when the user asks it to check again (W1). The not-available text stays,
-    # as text, in every ready state (W1).
-    control(browser, reset=True, noDistros=True)
-    clicked(browser, "#again")
-    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered without distros")
-    check(browser.wait("!document.getElementById('analysisNotYet').hidden && document.getElementById('analysisNotYet').getClientRects().length > 0 && document.getElementById('analysisNotYet').textContent.indexOf(TEXTS[document.documentElement.lang].createNotYet) === 0"),
-          "the not-available text did not show without environments")
-    control(browser, reset=True, wslAbsent=True)
-    clicked(browser, "#again")
-    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered without WSL")
-    check(browser.wait("!document.getElementById('analysisNotYet').hidden && document.getElementById('analysisNotYet').getClientRects().length > 0"), "the not-available text did not show without WSL")
-    control(browser, reset=True, wslUnknown=True)
-    clicked(browser, "#again")
-    check(browser.wait("document.getElementById('analysis').hidden"), "the analysis was offered with an unreadable WSL")
-    check(browser.wait("!document.getElementById('analysisNotYet').hidden && document.getElementById('analysisNotYet').getClientRects().length > 0"), "the not-available text did not show with an unreadable WSL")
+    check(browser.wait("!document.getElementById('create').hidden && !document.getElementById('createForm').hidden"),
+          "the creation section did not show with distros")
+    check(browser.evaluate("document.getElementById('analysisNotYet') === null"), "the old not-available text stayed")
+    check("no est\u00e1 disponible" not in body(browser).lower() if lang == "es" else "not available" not in body(browser).lower(),
+          "the old not-available text is still visible")
+    # Without distros, WSL absent or unreadable, the analysis is not offered, and creating an
+    # environment is reachable as the main action. The page learns the new state when the
+    # user asks it to check again (W1).
+    for flags in ({"noDistros": True}, {"wslAbsent": True}, {"wslUnknown": True}):
+        control(browser, reset=True, **flags)
+        clicked(browser, "#again")
+        check(browser.wait("document.getElementById('analysis').hidden"), f"the analysis was offered in {flags}")
+        check(browser.wait("!document.getElementById('create').hidden && !document.getElementById('createForm').hidden "
+                           "&& document.getElementById('createName').getClientRects().length > 0"),
+              f"creating an environment was not reachable in {flags}")
+        check(browser.evaluate("document.getElementById('backup').hidden"), f"the backup was offered in {flags}")
     # And the page goes back to its own real state for the checks that follow.
     control(browser, reset=True)
     clicked(browser, "#again")
@@ -1672,27 +1898,28 @@ def install_analysis_on(browser, missing=True):
 
 
 def c_install_offered_by_the_missing_tools(browser, lang):
-    """X1: the step appears only after a finished analysis with missing tools; creating
-    stays as text, and the old misleading "installing is not available" is gone everywhere."""
+    """X1: the step appears only after a finished analysis with missing tools; creating an
+    environment has its own real section, and the old misleading not-available text is gone."""
     install_analysis_on(browser, missing=True)
     check(browser.wait("!document.getElementById('install').hidden && !document.getElementById('installChoose').hidden"),
           "the install step did not appear with missing tools")
-    check(browser.wait("document.getElementById('analysisNotYet').textContent.trim() === "
-                       "TEXTS[document.documentElement.lang].createNotYet"),
-          "creating was not said as the only not-available text")
+    check(browser.wait("!document.getElementById('create').hidden && !document.getElementById('createForm').hidden"),
+          "the creation section did not show next to the install step")
+    check(browser.evaluate("document.getElementById('analysisNotYet') === null"), "the old not-available text stayed")
     ticks = browser.evaluate("Array.from(document.querySelectorAll('#installTools input')).map(i => i.dataset.id)")
     check(ticks == ["jq"], f"the missing tools are not the chooser: {ticks}")
     check(browser.evaluate("Array.from(document.querySelectorAll('#installTools input:checked')).length") == 1,
           "the missing tools were not ticked by default")
-    # Without missing tools there is no install step; installing is not called unavailable.
+    # Without missing tools there is no install step; creating an environment stays reachable
+    # and nothing is called not available.
     install_analysis_on(browser, missing=False)
     check(browser.wait("document.getElementById('install').hidden"),
           "the install step was offered without missing tools")
-    not_yet = browser.evaluate("document.getElementById('analysisNotYet').textContent")
-    check(not_yet.strip() == TEXTS(browser, "createNotYet"), f"old not-available install text stayed: {not_yet}")
-    check("no est\u00e1 disponible" not in not_yet.lower() or "crear" in not_yet.lower()
-          if lang == "es" else "not available" not in not_yet.lower() or "create" in not_yet.lower(),
-          f"misleading not-available text remained: {not_yet}")
+    check(browser.evaluate("document.getElementById('analysisNotYet') === null"), "the old not-available text came back")
+    check(browser.evaluate("!document.getElementById('create').hidden && !document.getElementById('createForm').hidden"),
+          "creating an environment disappeared without missing tools")
+    check("no est\u00e1 disponible" not in body(browser).lower() if lang == "es" else "not available" not in body(browser).lower(),
+          "misleading not-available text remained")
     check(not browser.evaluate("!!document.querySelector('#installChoose button')") or
           browser.evaluate("document.getElementById('install').hidden"), "a dead install button was offered")
 
@@ -2264,6 +2491,1110 @@ def c_install_wording_is_natural(browser, lang):
           f"the result sentence is not the simple one: {done}")
 
 
+
+# --- The creation of one environment (T5c) -------------------------------------
+
+def create_code_words(browser, code):
+    """The page's own words for a creation code, read from the real page script."""
+    return browser.evaluate(f"createWords({code!r})")
+
+
+def create_problem_words(browser, code):
+    return browser.evaluate(f"createProblemWords({code!r})")
+
+
+def create_reason_words(browser, code):
+    return browser.evaluate(f"createReasonWords({code!r})")
+
+
+def c_create_reachable_name_and_no_auto_preview(browser, lang):
+    """T5c 1: creating is reachable with distros, without distros and without WSL; the name
+    has a sensible suggestion that is not listed, explains allowed characters in plain words
+    without "distro", and no preview is asked for until the button is clicked."""
+    control(browser, reset=True)
+    reload_page(browser, lang)
+    check(browser.wait("!document.getElementById('create').hidden && !document.getElementById('createForm').hidden"),
+          "the creation section did not show with distros")
+    check(browser.evaluate("document.getElementById('createTitle').textContent === TEXTS[document.documentElement.lang].createTitle"),
+          "the creation heading did not show")
+    check(browser.evaluate("document.getElementById('analysisNotYet') === null"), "the old not-available text is still there")
+    # No preview is requested by loading the page, changing a field or polling.
+    time.sleep(1.3)
+    check(len(control_state(browser)["createPreviews"]) == 0,
+          f"a preview was requested without a click: {control_state(browser)['createPreviews']}")
+    listed = ["Example-1", HOSTILE]
+    suggested = browser.evaluate("document.getElementById('createName').value")
+    check(bool(suggested) and suggested.lower() not in [name.lower() for name in listed],
+          f"the suggested name is empty or already listed: {suggested!r}")
+    check(browser.evaluate("document.getElementById('createNameHelp').textContent === TEXTS[document.documentElement.lang].createNameHelp"),
+          "the allowed-character explanation did not show")
+    help_text = browser.evaluate("document.getElementById('createNameHelp').textContent")
+    for piece in (["letras", "números", "puntos", "guiones", "64"] if lang == "es" else ["letters", "numbers", "dots", "hyphens", "64"]):
+        check(piece in help_text, f"the allowed characters do not explain {piece}: {help_text}")
+    check("distro" not in browser.evaluate("document.getElementById('create').textContent.toLowerCase()"),
+          "the creation section says distro instead of the page's own word")
+    next_text = browser.evaluate("document.getElementById('next').textContent")
+    check(next_text == TEXTS(browser, "nextSome") and
+          ("aquí abajo" if lang == "es" else "below") in next_text,
+          f"nextSome does not point to the creation section below: {next_text}")
+    # A suggested name that avoids the names already listed, also when the base name is taken.
+    control(browser, reset=True, distroNames=["Ubuntu-26.04", "Ubuntu-26.04-2"])
+    clicked(browser, "#again")
+    check(browser.wait("document.getElementById('createName').value === 'Ubuntu-26.04-3'"),
+          f"the suggestion collides with a listed environment: {browser.evaluate('document.getElementById(\'createName\').value')}")
+    # Without environments, without WSL or with an unreadable WSL, creating is reachable as
+    # the main action and the preview button is a real button.
+    for flags, next_key in (({"noDistros": True}, "nextEmpty"), ({"wslAbsent": True}, "nextNoWsl"),
+                            ({"wslUnknown": True}, "nextUnknown")):
+        control(browser, reset=True, **flags)
+        clicked(browser, "#again")
+        check(browser.wait("!document.getElementById('create').hidden && !document.getElementById('createForm').hidden "
+                           "&& document.getElementById('createName').getClientRects().length > 0 "
+                           "&& document.getElementById('createPreview').getClientRects().length > 0"),
+              f"creating was not reachable in {flags}")
+        check(browser.evaluate("document.getElementById('analysis').hidden && document.getElementById('backup').hidden"),
+              f"another action was offered in {flags}")
+        next_text = browser.evaluate("document.getElementById('next').textContent")
+        check(next_text == TEXTS(browser, next_key), f"{next_key} did not show in {flags}: {next_text}")
+        if next_key in ("nextEmpty", "nextNoWsl"):
+            check(("aquí abajo" if lang == "es" else "below") in next_text,
+                  f"{next_key} does not point to the creation section below: {next_text}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle' && !document.getElementById('createForm').hidden"),
+          "the page did not go back to the creation form")
+
+
+def c_create_name_validation_and_preview_request(browser, lang):
+    """T5c 1: an invalid name is refused with plain words and no preview; a valid name sends
+    exactly {"name": ...} and shows its preview."""
+    control(browser, reset=True, distroNames=["Ubuntu-26.04", "Ubuntu-26.04-2"])
+    reload_create_idle(browser, lang)
+    check(browser.wait("document.getElementById('createName').value === 'Ubuntu-26.04-3'"),
+          "the suggestion did not avoid the listed names")
+    browser.evaluate("var n = document.getElementById('createName'); n.value = '- bad name'; n.dispatchEvent(new Event('input', {bubbles: true}))")
+    clicked(browser, "#createPreview")
+    check(browser.wait("document.getElementById('createError').textContent === " + repr(create_code_words(browser, "invalid-distro-name"))),
+          "the invalid name was not refused with plain words")
+    check("invalid-distro-name" not in body(browser), "the raw invalid-name code reached the reader")
+    previews = control_state(browser)["createPreviews"]
+    check(len(previews) == 1 and previews[0] == {"name": "- bad name"},
+          f"the preview request is not exactly the name: {previews}")
+    check(browser.evaluate("document.getElementById('createPlan').hidden && !document.getElementById('createForm').hidden"),
+          "an invalid name still showed a preview or hid the form")
+    # A valid name is sent as typed, and the preview shows it as text.
+    browser.evaluate("var n = document.getElementById('createName'); n.value = 'My-Linux_1'; n.dispatchEvent(new Event('input', {bubbles: true}))")
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the preview never appeared")
+    previews = control_state(browser)["createPreviews"]
+    check(len(previews) == 2 and previews[1] == {"name": "My-Linux_1"},
+          f"the valid preview request is wrong: {previews}")
+    check(set(previews[1].keys()) == {"name"}, f"the preview sent more than the name: {previews[1]}")
+    check(browser.evaluate("document.getElementById('createName').value") == "My-Linux_1",
+          "the typed name was lost")
+    expected = browser.evaluate("TEXTS[document.documentElement.lang].createPlanName('My-Linux_1')")
+    check(expected in browser.evaluate("document.getElementById('createPlan').textContent"),
+          "the preview does not show the name that will be created")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_preview_steps_warnings_explanations_and_blocked(browser, lang):
+    """T5c 2-3: the preview lists the steps in order from their ids, the warnings in plain
+    words, that existing environments are untouched, the explanations before starting; a
+    blocked preview gives plain reasons, a visible Back and no start button."""
+    control(browser, reset=True, createPreviewData={"steps": create_steps(),
+                                                    "warnings": ["wsl2-unproven"]})
+    reload_create_idle(browser, lang)
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"),
+          "the preview never appeared")
+    steps = browser.evaluate("Array.from(document.querySelectorAll('#createSteps li')).map(li => li.textContent)")
+    expected_steps = [browser.evaluate(f"TEXTS[document.documentElement.lang].createStepDetails[{one!r}]")
+                      for one in ["wsl2", "distro", "linux-user", "wsl-conf", "distro-restart"]]
+    check(steps == expected_steps, f"the steps are not in order or not from their ids: {steps} vs {expected_steps}")
+    joined = " ".join(steps)
+    pieces = (["administrador", "reiniciar", "Ubuntu 26.04 LTS", "varios minutos", "contraseña", "ventana", "Configuración final"]
+              if lang == "es" else
+              ["administrator", "restart", "Ubuntu 26.04 LTS", "several minutes", "password", "window", "Final setup"])
+    for piece in pieces:
+        check(piece in joined, f"the plain step words lack {piece}: {joined}")
+    warnings = browser.evaluate("document.getElementById('createWarnings').textContent")
+    check(create_problem_words(browser, "wsl2-unproven") in warnings,
+          "the wsl2-unproven warning is not in plain words")
+    check("wsl2-unproven" not in body(browser), "the raw warning code reached the reader")
+    untouched = browser.evaluate("document.getElementById('createUntouched').textContent")
+    check(untouched == TEXTS(browser, "createUntouched"), "the existing environments note did not show")
+    check(browser.evaluate("document.getElementById('createPlatformOnly').hidden"),
+          "a full plan was described as platform-only")
+    # The explanations before starting come before the consent tick.
+    for ident, key in [("createPassword", "createPassword"), ("createExit", "createExit"),
+                       ("createCancelNotePreview", "createCancelNote"), ("createCloseNotePreview", "createCloseNote")]:
+        check(browser.wait(f"document.getElementById({ident!r}).textContent === TEXTS[document.documentElement.lang].{key}"),
+              f"{key} explanation did not show")
+        following = browser.evaluate("!!(document.getElementById(" + repr(ident) + ").compareDocumentPosition("
+                                     "document.getElementById('createConsent')) & Node.DOCUMENT_POSITION_FOLLOWING)")
+        check(following, f"{key} must come before the consent tick")
+    check(TEXTS(browser, "createConsent") in body(browser), "the consent words did not show")
+    check(browser.evaluate("document.getElementById('createStart').disabled"), "Start was enabled without the tick")
+    check(browser.evaluate("document.getElementById('createBack').getClientRects().length > 0 "
+                           "&& !document.getElementById('createBack').disabled"), "no visible Back in the preview")
+    # Blocked preview: plain reason, visible Back, no start button.
+    control(browser, createPhase="ready", createPreview=create_plan(name="Blocked-Name", blocked=True,
+                                                                    problems=["distro-exists"]))
+    check(browser.wait("!document.getElementById('createPlan').hidden && "
+                       "document.getElementById('createPlanRefusal').textContent === " + repr(create_problem_words(browser, "distro-exists"))),
+          "the blocked reason did not show in plain words")
+    check("distro-exists" not in body(browser), "the raw problem code reached the reader")
+    check(browser.evaluate("document.getElementById('createGo').hidden && "
+                           "document.getElementById('createStart').getClientRects().length === 0"),
+          "a start button was offered for a blocked preview")
+    check(browser.evaluate("!document.getElementById('createBack').hidden && "
+                           "document.getElementById('createBack').getClientRects().length > 0"),
+          "no visible Back in a blocked preview")
+    clicked(browser, "#createBack")
+    check(browser.wait("!document.getElementById('createForm').hidden && document.getElementById('createPlan').hidden"),
+          "Back from a blocked preview did not return to the form")
+    # An unknown problem code gets plain words, never the raw code.
+    control(browser, createPreviewData={"blocked": True, "problems": ["future-problem-xyz"]})
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden && "
+                       "document.getElementById('createPlanRefusal').textContent === " + repr(create_problem_words(browser, "future-problem-xyz"))),
+          "an unknown problem did not get plain fallback words")
+    check("future-problem-xyz" not in body(browser), "an unknown problem code reached the reader")
+    check(browser.evaluate("document.getElementById('createBack').getClientRects().length > 0"),
+          "the unknown-problem preview lost its Back")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_platform_only_preview_and_done(browser, lang):
+    """T5c 2 and 5: a platform-only plan says the environment is created afterwards with a
+    new preview after restarting; finishing done still says the environment is NOT created
+    and offers the new preview."""
+    control(browser, reset=True, wslAbsent=True)
+    reload_create_idle(browser, lang)
+    check(browser.wait("!document.getElementById('createForm').hidden"),
+          "creating was not reachable without WSL")
+    control(browser, createPreviewData={"steps": create_steps(["wsl2"]), "warnings": []})
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the platform preview never appeared")
+    check(browser.wait("!document.getElementById('createPlatformOnly').hidden && "
+                       "document.getElementById('createPlatformOnly').textContent === TEXTS[document.documentElement.lang].createPlatformOnly"),
+          "the platform-only explanation did not show")
+    platform = browser.evaluate("document.getElementById('createPlatformOnly').textContent")
+    for piece in (["vista previa", "reinici"] if lang == "es" else ["preview", "restart"]):
+        check(piece in platform, f"the platform-only note lacks {piece}: {platform}")
+    steps = browser.evaluate("Array.from(document.querySelectorAll('#createSteps li')).map(li => li.textContent)")
+    check(steps == [browser.evaluate("TEXTS[document.documentElement.lang].createStepDetails['wsl2']")],
+          f"the platform-only preview has the wrong steps: {steps}")
+    check(browser.evaluate("document.getElementById('createPassword').hidden && document.getElementById('createExit').hidden"),
+          "a platform-only plan still shows the password and exit notes")
+    note = browser.evaluate("document.getElementById('createCancelNotePreview').textContent")
+    check(note == TEXTS(browser, "createCancelNoteWslOnly"),
+          f"the platform-only cancel note is not the WSL-only one: {note}")
+    for word in (["Linux", "descarga"] if lang == "es" else ["Linux", "download"]):
+        check(word.lower() not in note.lower(), f"the platform-only cancel note still mentions {word}: {note}")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"), "the tick did not enable Start")
+    clicked(browser, "#createStart")
+    check(browser.wait("create && create.phase === 'running'"), "the platform-only run did not start")
+    check(browser.evaluate("document.getElementById('createCancelHint').textContent === TEXTS[document.documentElement.lang].createCancelNoteWslOnly"),
+          "the platform-only running cancel note mentions the Linux window or a download")
+    control(browser, createPhase="finished", createFinished={"run": "run-platform", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None}],
+            createFreshPreviewRequired=True)
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "document.getElementById('createResultState').textContent === TEXTS[document.documentElement.lang].createResultFresh"),
+          "the fresh-preview-required result did not show")
+    fresh = browser.evaluate("document.getElementById('createResultState').textContent")
+    check(fresh != TEXTS(browser, "createResultDone"), "a platform-only done read as a created environment")
+    check(("NO" in fresh if lang == "es" else "NOT" in fresh), f"the fresh message does not say not created: {fresh}")
+    check(browser.evaluate("!document.getElementById('createFreshRow').hidden && "
+                           "document.getElementById('createFreshPreview').getClientRects().length > 0"),
+          "no new preview was offered")
+    before = len(control_state(browser)["createPreviews"])
+    clicked(browser, "#createFreshPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden && "
+                       "document.getElementById('createResult').hidden"),
+          "the new preview did not appear")
+    previews = control_state(browser)["createPreviews"]
+    check(len(previews) == before + 1, f"the fresh preview was not requested: {len(previews)} vs {before}")
+    check(set(previews[-1].keys()) == {"name"}, f"the fresh preview sent more than the name: {previews[-1]}")
+    check(not control_state(browser)["createFreshPreviewRequired"], "the new preview kept freshPreviewRequired")
+    # Back from a finished fresh preview still says WSL is ready and the environment is not
+    # created yet.
+    control(browser, createPhase="finished", createFinished={"run": "run-platform", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None}],
+            createFreshPreviewRequired=True)
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "!document.getElementById('createFreshRow').hidden"), "the fresh result did not come back")
+    clicked(browser, "#createResultBack")
+    check(browser.wait("!document.getElementById('createForm').hidden && !document.getElementById('createFormNote').hidden"),
+          "Back from a fresh result did not show the form note")
+    note = browser.evaluate("document.getElementById('createFormNote').textContent")
+    check(TEXTS(browser, "createResultFresh") in note,
+          f"the form after Back does not say the environment is not created yet: {note}")
+    check(("NO" in note if lang == "es" else "NOT" in note), f"the fresh form note is not emphatic: {note}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_consent_bound_and_start_sends_only_plan(browser, lang):
+    """T5c 3: the tick is bound to the shown planId; changes of name or a new preview clear
+    it; language and polling keep input, tick and focus; Start sends only {"planId": ...}."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    browser.evaluate("var n = document.getElementById('createName'); n.value = 'My-Env_1'; n.dispatchEvent(new Event('input', {bubbles: true}))")
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the preview never appeared")
+    plan1 = control_state(browser)["createPreview"]["planId"]
+    check(browser.evaluate("document.getElementById('createStart').disabled"), "Start was enabled without the tick")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"), "the tick did not enable Start")
+    # Polling does not lose the tick or the focus.
+    check(browser.wait("document.activeElement && document.activeElement.id === 'createConsent'"),
+          "the focus left the consent tick")
+    time.sleep(1.3)
+    check(browser.evaluate("document.getElementById('createConsent').checked && "
+                           "!document.getElementById('createStart').disabled && "
+                           "document.activeElement && document.activeElement.id === 'createConsent'"),
+          "a poll redraw lost the tick or the focus")
+    # Changing the language keeps the input, the tick and the plan.
+    other = "en" if lang == "es" else "es"
+    try:
+        clicked(browser, f'[data-lang="{other}"]')
+        check(browser.wait("document.getElementById('createConsent').checked && "
+                           "!document.getElementById('createStart').disabled && "
+                           "!document.getElementById('createPlan').hidden && "
+                           "document.getElementById('createName').value === 'My-Env_1'"),
+              "the language change lost the input, the plan or the tick")
+        check(browser.evaluate("createConsentFor === create.preview.planId"),
+              "the consent was detached from the shown plan by the language change")
+    finally:
+        set_language(browser, lang)
+    check(browser.wait("document.getElementById('createConsent').checked && !document.getElementById('createStart').disabled"),
+          "going back to the first language lost the tick")
+    previews = control_state(browser)["createPreviews"]
+    check(len(previews) == 1 and previews[0] == {"name": "My-Env_1"},
+          f"the preview request is not exactly the name: {previews}")
+    # Changing the name clears the tick and leaves the plan, so an old plan cannot start.
+    browser.evaluate("var n = document.getElementById('createName'); n.value = 'Changed-Name'; n.dispatchEvent(new Event('input', {bubbles: true}))")
+    check(browser.wait("document.getElementById('createPlan').hidden && !document.getElementById('createForm').hidden && "
+                       "!document.getElementById('createConsent').checked && "
+                       "document.getElementById('createStart').disabled && createConsentFor === null"),
+          "changing the name did not clear the consent and leave the plan")
+    # A new preview has a new planId and no tick carries over.
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the second preview never appeared")
+    plan2 = control_state(browser)["createPreview"]["planId"]
+    check(plan2 != plan1, "a new preview reused the old plan id")
+    check(browser.evaluate("!document.getElementById('createConsent').checked && "
+                           "document.getElementById('createStart').disabled"),
+          "the consent of the old preview survived a new preview")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"), "the second tick did not enable Start")
+    # A new preview arriving by poll also clears the tick.
+    control(browser, createPreview=create_plan(name="Changed-Name", plan_id="create-plan-new-0002"))
+    check(browser.wait("!document.getElementById('createConsent').checked && "
+                       "document.getElementById('createStart').disabled && createConsentFor === null"),
+          "a new preview from polling kept the old tick")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"), "the fresh tick did not enable Start")
+    current = control_state(browser)["createPreview"]["planId"]
+    clicked(browser, "#createStart")
+    check(browser.wait("create && create.phase === 'running'"), "the run did not start")
+    starts = control_state(browser)["createStarts"]
+    check(len(starts) == 1 and starts[0] == {"planId": current},
+          f"Start did not send only the shown planId: {starts}")
+    check(set(starts[0].keys()) == {"planId"}, f"Start sent more than planId: {starts[0]}")
+    check("Changed-Name" not in json.dumps(starts), "the name travelled with Start")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_progress_states_waiting_elapsed_and_close(browser, lang):
+    """T5c 4: each step has a word and a sign, the current action tells what to do, the
+    elapsed time shows without being repeated, and a refused close is explained."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    browser.evaluate("window.__realNow = Date.now; window.__fakeNow = 1000000; Date.now = () => window.__fakeNow;")
+    try:
+        progress = [
+            {"id": "wsl2", "state": "checked", "code": None},
+            {"id": "distro", "state": "skipped", "code": None},
+            {"id": "linux-user", "state": "started", "code": None},
+            {"id": "wsl-conf", "state": "failed", "code": "command-failed"},
+            {"id": "distro-restart", "state": "waiting", "code": "pending-restart"},
+            {"id": "future-step-xyz", "state": "pending", "code": None},
+        ]
+        control(browser, createPhase="running", createProgress=progress,
+                createCancelRequested=False, createCloseRequested=False)
+        check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
+              "the running view did not show")
+        words = TEXTS(browser, "createProgressStates")
+        signs = TEXTS(browser, "createProgressSigns")
+        rows = browser.evaluate("Array.from(document.querySelectorAll('#createProgress li')).map(li => "
+                                "({step: li.dataset.step, state: li.dataset.state, text: li.textContent}))")
+        check(len(rows) == len(progress), f"not one row per step: {rows}")
+        for entry in progress:
+            row = next((one for one in rows if one["step"] == entry["id"] and one["state"] == entry["state"]), None)
+            check(row is not None, f"the step {entry['id']} in {entry['state']} was not drawn: {rows}")
+            check(words[entry["state"]] in row["text"] and signs[entry["state"]] in row["text"],
+                  f"the step {entry['id']} lacks its word or sign: {row}")
+        for state in ["pending", "started", "checked", "skipped", "waiting", "failed"]:
+            check(isinstance(words[state], str) and len(words[state]) > 2 and bool(signs[state]),
+                  f"the state {state} lacks a word or a sign")
+        check("future-step-xyz" not in body(browser), "an unknown step id reached the reader")
+        check("command-failed" not in body(browser) and "pending-restart" not in body(browser),
+              "a raw step code reached the reader")
+        # Progress uses the short step names, without final periods or the long preview
+        # explanation: a checked wsl2 step must not talk about the permission prompt.
+        short_names = browser.evaluate("TEXTS[document.documentElement.lang].createStepNames")
+        check(isinstance(short_names, dict), "the short step names are missing")
+        for entry in progress:
+            row = next(one for one in rows if one["step"] == entry["id"])
+            if entry["id"] in short_names:
+                check(short_names[entry["id"]] in row["text"], f"short step name missing in {row}")
+            check(not short_names.get(entry["id"], "x").endswith("."), f"a short step name ends with a period: {short_names}")
+        wsl2_row = next(one for one in rows if one["step"] == "wsl2")
+        for word in (["administrador", "permiso", "Windows pedirá"] if lang == "es"
+                     else ["administrator", "permission", "Windows asks"]):
+            check(word.lower() not in wsl2_row["text"].lower(),
+                  f"a checked step still explains the prompt: {wsl2_row['text']}")
+        # What the user has to do now: the Linux window, the download note, then the Windows
+        # prompt.
+        check(browser.evaluate("document.getElementById('createNow').textContent === TEXTS[document.documentElement.lang].createNowLinuxUser"),
+              "the running view does not say to use the Linux window")
+        control(browser, createProgress=[{"id": "distro", "state": "started", "code": None}])
+        check(browser.wait("document.getElementById('createNow').textContent === "
+                           "TEXTS[document.documentElement.lang].createNowDownloading"),
+              "the running view does not say the download can take several minutes")
+        check(("varios minutos" if lang == "es" else "several minutes") in
+              browser.evaluate("document.getElementById('createNow').textContent"),
+              "the download note does not say it can take several minutes")
+        control(browser, createProgress=[{"id": "wsl2", "state": "started", "code": None},
+                                         {"id": "distro", "state": "pending", "code": None}])
+        check(browser.wait("document.getElementById('createNow').textContent === "
+                           "TEXTS[document.documentElement.lang].createNowWsl2"),
+              "the running view does not say to accept the Windows prompt")
+        # command-failed at wsl2 in progress is explained without claiming certainty and
+        # without doubled punctuation.
+        control(browser, createProgress=[{"id": "wsl2", "state": "failed", "code": "command-failed"}])
+        special = browser.evaluate("TEXTS[document.documentElement.lang].createReasonWsl2CommandFailed")
+        check(browser.wait("document.getElementById('createProgress').textContent.indexOf(" + repr(special.rstrip('.')) + ") !== -1"),
+              "the wsl2 command-failed progress reason is not the special plain one")
+        check(".." not in browser.evaluate("document.getElementById('createRun').textContent"),
+              "the progress reason shows doubled punctuation")
+        control(browser, createProgress=[{"id": "wsl2", "state": "waiting", "code": "pending-restart"}])
+        check(browser.wait("document.getElementById('createNow').textContent === "
+                           "TEXTS[document.documentElement.lang].createNowWaitingRestart"),
+              "a waiting restart does not ask the user to restart Windows themselves")
+        # Elapsed time: plain text, formatted, not repeated by a screen reader.
+        browser.evaluate("window.__fakeNow += 95000")
+        check(browser.wait("document.getElementById('createRunElapsed').textContent === "
+                           "TEXTS[document.documentElement.lang].elapsed(95)", timeout=5),
+              f"the elapsed time did not show: {browser.evaluate('document.getElementById(\'createRunElapsed\').textContent')}")
+        check("12" not in browser.evaluate("document.getElementById('createRunElapsed').textContent"),
+              "the elapsed time is not the formatted one")
+        check(not browser.evaluate("document.getElementById('createRunElapsed').hasAttribute('aria-live')"),
+              "the elapsed line would be repeated by a screen reader every second")
+        # A refused close is explained.
+        control(browser, createCloseRequested=True)
+        check(browser.wait(f"!document.getElementById('createCloseWarning').hidden && "
+                           f"document.getElementById('createCloseWarning').textContent === "
+                           f"TEXTS[document.documentElement.lang].createCloseWarning"),
+              "the close warning did not show")
+        control(browser, createCloseRequested=False)
+        check(browser.wait("document.getElementById('createCloseWarning').hidden"), "the close warning did not clear")
+    finally:
+        browser.evaluate("Date.now = window.__realNow")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_cancel_and_cancelled_end(browser, lang):
+    """T5c 4-5: cancel is sent during the run, shows that it stops after this step, and a
+    cancelled ending is not a success and says nothing was deleted."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the preview never appeared")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"), "the tick did not enable Start")
+    clicked(browser, "#createStart")
+    check(browser.wait("create && create.phase === 'running'"), "the run did not start")
+    control(browser, createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                                     {"id": "distro", "state": "started", "code": None}])
+    check(browser.wait("!document.getElementById('createRun').hidden && !document.getElementById('createCancel').hidden"),
+          "the cancel button did not show while running")
+    check(browser.evaluate("document.getElementById('createCancel').textContent === TEXTS[document.documentElement.lang].createCancel"),
+          "the cancel button words are wrong")
+    check(browser.evaluate("document.getElementById('createCancelHint').textContent === TEXTS[document.documentElement.lang].createCancelNote"),
+          "the running view does not explain that cancelling acts between steps")
+    clicked(browser, "#createCancel")
+    check(browser.wait("document.getElementById('createCancelAccepted').textContent === "
+                       "TEXTS[document.documentElement.lang].createCancelAccepted && "
+                       "!document.getElementById('createCancelAccepted').hidden"),
+          "the run did not say it will stop after this step")
+    check(control_state(browser)["createCancels"] == 1, "the cancel request did not arrive")
+    check(control_state(browser)["createCancelBodies"] == [{}],
+          f"the cancel request body is not empty: {control_state(browser)['createCancelBodies']}")
+    check(browser.evaluate("!document.getElementById('createCancel').hidden"),
+          "the cancel button disappeared before the run stopped")
+    control(browser, createPhase="finished", createFinished={"run": "run-cancel", "state": "cancelled", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                            {"id": "distro", "state": "started", "code": None}],
+            createCancelRequested=False)
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultStates.cancelled"),
+          "the cancelled ending did not show its plain words")
+    check(browser.evaluate("document.getElementById('createResultNoDelete').textContent === "
+                           "TEXTS[document.documentElement.lang].createNoDelete"),
+          "the cancelled ending does not say nothing was deleted")
+    check(browser.evaluate("document.getElementById('createFreshRow').hidden"),
+          "a cancelled ending offered a new preview")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_done_pending_restart_failed_and_unknown_codes(browser, lang):
+    """T5c 5: success only when done; pending-restart asks the user to restart Windows
+    themselves; any other ending says what happened in plain words, that nothing was
+    deleted and where it stopped; unknown states and codes never show raw."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    # Done: success.
+    control(browser, createPhase="finished", createFinished={"run": "run-done", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                            {"id": "distro", "state": "checked", "code": None},
+                            {"id": "linux-user", "state": "checked", "code": None},
+                            {"id": "wsl-conf", "state": "checked", "code": None},
+                            {"id": "distro-restart", "state": "skipped", "code": None}],
+            createFreshPreviewRequired=False)
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultDone"),
+          "a done run did not show its success words")
+    check(browser.evaluate("document.getElementById('createFreshRow').hidden"), "a done run offered a new preview")
+    check(browser.evaluate("document.getElementById('createResultNoDelete').hidden || "
+                           "document.getElementById('createResultNoDelete').textContent === ''"),
+          "a done run showed the not-deleted note")
+    # Pending restart: the user restarts Windows, never the application.
+    control(browser, createFinished={"run": "run-restart", "state": "pending-restart", "code": "pending-restart"},
+            createProgress=[{"id": "wsl2", "state": "waiting", "code": "pending-restart"}])
+    check(browser.wait("document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultPendingRestart"),
+          "the pending-restart ending did not show its words")
+    restart = browser.evaluate("document.getElementById('createResultState').textContent")
+    for piece in (["Reinicia Windows", "vuelve a abrir", "nunca reinicia"] if lang == "es"
+                  else ["Restart Windows", "open the application again", "never restarts"]):
+        check(piece in restart, f"the pending-restart words lack {piece}: {restart}")
+    check("pending-restart" not in body(browser), "the raw pending-restart state reached the reader")
+    check(browser.evaluate("document.getElementById('createResultNoDelete').textContent === "
+                           "TEXTS[document.documentElement.lang].createNoDelete"),
+          "the pending-restart ending does not say nothing was deleted")
+    stopped = browser.evaluate("document.getElementById('createResultStep').textContent")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createStepNames.wsl2") in stopped and
+          TEXTS(browser, "createProgressStates")["waiting"] in stopped,
+          f"the step where it stopped is missing: {stopped}")
+    # A failed ending: plain state and code, nothing deleted, the step where it stopped.
+    control(browser, createFinished={"run": "run-fail", "state": "partial", "code": "command-failed"},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                            {"id": "distro", "state": "failed", "code": "command-failed"},
+                            {"id": "linux-user", "state": "pending", "code": None}])
+    check(browser.wait("document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultStates.partial"),
+          "the failed ending did not show its state words")
+    check(browser.wait("document.getElementById('createResultReason').textContent === " +
+                       repr(create_reason_words(browser, "command-failed"))),
+          "the failed ending did not explain its code in plain words")
+    check("command-failed" not in body(browser), "the raw failure code reached the reader")
+    check(browser.evaluate("document.getElementById('createResultNoDelete').textContent === "
+                           "TEXTS[document.documentElement.lang].createNoDelete"),
+          "the failed ending does not say nothing was deleted")
+    stopped = browser.evaluate("document.getElementById('createResultStep').textContent")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createStepNames.distro") in stopped and
+          TEXTS(browser, "createProgressStates")["failed"] in stopped,
+          f"the failed step where it stopped is missing: {stopped}")
+    # Unknown code: plain fallback, never the raw code.
+    control(browser, createFinished={"run": "run-unknown", "state": "partial", "code": "future-outcome-xyz"},
+            createProgress=[{"id": "distro", "state": "failed", "code": "future-outcome-xyz"}])
+    fallback = create_reason_words(browser, "future-outcome-xyz")
+    check(isinstance(fallback, str) and len(fallback) > 10 and "future-outcome-xyz" not in fallback,
+          f"an unknown outcome code has no plain fallback: {fallback!r}")
+    check(browser.wait("document.getElementById('createResultReason').textContent === " + repr(fallback)),
+          "the unknown outcome code did not use plain words")
+    check("future-outcome-xyz" not in body(browser), "an unknown outcome code reached the reader")
+    # Unknown state: generic plain words, never the raw state.
+    control(browser, createFinished={"run": "run-unknown", "state": "future-state-xyz", "code": None},
+            createProgress=[])
+    check(browser.wait("document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultUnknownState"),
+          "an unknown state did not get plain words")
+    check("future-state-xyz" not in body(browser), "an unknown state reached the reader")
+    # Error phase with an unknown code: plain fallback and a visible Back.
+    control(browser, createPhase="error", createError={"code": "future-error-xyz"},
+            createPreview=None, createProgress=None, createFinished=None)
+    check(browser.wait("!document.getElementById('createErrorRow').hidden && "
+                       "document.getElementById('createError').textContent === " + repr(create_code_words(browser, "future-error-xyz"))),
+          "an unknown error code did not get plain words")
+    check("future-error-xyz" not in body(browser), "an unknown error code reached the reader")
+    check(browser.evaluate("!document.getElementById('createErrorBack').hidden && "
+                           "document.getElementById('createErrorBack').getClientRects().length > 0"),
+          "no visible Back in the creation error phase")
+    clicked(browser, "#createErrorBack")
+    check(browser.wait("!document.getElementById('createForm').hidden"), "Back from the creation error did not return")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_unsettled_resumable_and_journal_notices(browser, lang):
+    """T5c 6-7: when the journal blocks a start the notice stands alone (no form or preview);
+    journal errors are one correct plain sentence; resumable runs alone do not block."""
+    plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-notice-1")
+    control(browser, reset=True, createPhase="ready", createPreview=plan,
+            createUnsettled={"run": "run-abc", "distro": "Ubuntu-Test", "state": "pending-restart",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": False},
+            createResumable=[], createJournalError=None)
+    reload_page(browser, lang)
+    check(browser.wait("document.getElementById('createRuns').children.length === 1 && "
+                       "document.getElementById('createForm').hidden && "
+                       "document.getElementById('createPlan').hidden"),
+          "the unsettled notice did not stand alone")
+    notice = browser.evaluate("document.getElementById('createRuns').textContent")
+    expected = browser.evaluate("TEXTS[document.documentElement.lang].createUnsettled('Ubuntu-Test') + ' ' + "
+                                "TEXTS[document.documentElement.lang].createResultStates['pending-restart'] + ' ' + "
+                                "TEXTS[document.documentElement.lang].createUnsettledBlock")
+    check(notice == expected, f"the unsettled notice is not the honest plain one: {notice!r} vs {expected!r}")
+    check(".." not in notice and "pending-restart" not in notice and "run-abc" not in notice,
+          "the unsettled notice has doubled punctuation, a raw code or an id")
+    check(("ejecución" not in notice.lower() if lang == "es" else "unsettled run" not in notice.lower()),
+          f"the unsettled notice uses the forbidden wording: {notice}")
+    check(browser.evaluate("document.getElementById('createGo').hidden && "
+                           "document.getElementById('createStart').getClientRects().length === 0"),
+          "a start button was offered while an unsettled creation exists")
+    check(not browser.evaluate("!!document.querySelector('#createRuns button')"),
+          "dead continue or settle buttons were built for the unsettled creation")
+    # With the creation idle the blocked start still offers neither the form nor a preview.
+    control(browser, createPhase="idle", createPreview=None)
+    check(browser.wait("create && create.phase === 'idle' && document.getElementById('createRuns').children.length === 1 && "
+                       "document.getElementById('createForm').hidden && document.getElementById('createPlan').hidden"),
+          "the journal notice did not stand alone on an idle creation")
+    # Journal errors: one correct sentence each, no raw code, no double period, notice alone.
+    for code in ["journal-corrupt", "journal-version", "state-not-private", "no-state-folder", "future-journal-xyz"]:
+        control(browser, createPhase="ready", createPreview=plan, createUnsettled=None,
+                createJournalError={"code": code})
+        expected = browser.evaluate(f"createJournalSentence({code!r})")
+        check(isinstance(expected, str) and expected.endswith(".") and ".." not in expected,
+              f"the journal sentence for {code} is malformed: {expected!r}")
+        check(code not in expected, f"the raw journal code reached its sentence: {expected}")
+        check(("ejecución" not in expected.lower() and "registro de ejecuciones" not in expected.lower()
+                if lang == "es" else
+                "run log" not in expected.lower() and "unsettled run" not in expected.lower()),
+              f"the journal sentence uses forbidden wording: {expected}")
+        check(browser.wait("document.getElementById('createRuns').textContent === " + repr(expected) +
+                           " && document.getElementById('createForm').hidden && document.getElementById('createPlan').hidden && "
+                           "document.getElementById('createGo').hidden"),
+              f"the journal-error notice for {code} did not stand alone in plain words")
+        check(not browser.evaluate("!!document.querySelector('#createRuns button')"),
+              f"dead buttons were built for the journal error {code}")
+    check(browser.evaluate("TEXTS[document.documentElement.lang].createJournalError === undefined"),
+          "the old journal wrapper that could break sentences is still there")
+    # Resumable runs alone do not block: the notice is plain, no dead buttons, and the plan
+    # and Start stay offered.
+    control(browser, createJournalError=None, createPhase="ready", createPreview=plan,
+            createResumable=[{"run": "run-res", "distro": "Ubuntu-Test", "state": "partial",
+                              "step": "distro", "code": "command-failed"}])
+    check(browser.wait("document.getElementById('createRuns').textContent.indexOf('Ubuntu-Test') !== -1"),
+          "the resumable notice did not show")
+    notice = browser.evaluate("document.getElementById('createRuns').textContent")
+    expected_res = browser.evaluate("TEXTS[document.documentElement.lang].createResumablePartial("
+                                    "'Ubuntu-Test', TEXTS[document.documentElement.lang].createStepNames.distro) + ' ' + "
+                                    "createReasonWords('command-failed')")
+    check(notice == expected_res, f"the resumable notice is not the plain sentence one: {notice!r} vs {expected_res!r}")
+    check(".." not in notice and "command-failed" not in notice and "run-res" not in notice,
+          "the resumable notice has doubled punctuation, a raw code or an id")
+    check(("ejecución" not in notice.lower() if lang == "es" else "unsettled run" not in notice.lower()),
+          f"the resumable notice uses the forbidden wording: {notice}")
+    check(not browser.evaluate("!!document.querySelector('#createRuns button')"),
+          "dead continue or settle buttons were built for the resumable creation")
+    check(not browser.evaluate("document.getElementById('createPlan').hidden && "
+                               "document.getElementById('createGo').hidden"),
+          "the plan or Start was hidden although a resumable creation does not block it")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled"),
+          "Start was not offered for a resumable creation")
+    control(browser, createResumable=[{"run": "run-res", "distro": "Ubuntu-Test", "state": "partial",
+                                       "step": "wsl2", "code": "command-failed"}])
+    check(browser.wait("document.getElementById('createRuns').textContent.indexOf("
+                       "TEXTS[document.documentElement.lang].createReasonWsl2CommandFailed) !== -1"),
+          "a WSL2 install that did not start is not explained with the administrator permission")
+    check(control_state(browser)["createNeverCalled"] == [],
+          f"the page called resume or settle: {control_state(browser)['createNeverCalled']}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle' && document.getElementById('createRuns').children.length === 0"),
+          "the notices did not clear on reset")
+
+
+def c_create_language_and_redraws_keep_input_tick_focus(browser, lang):
+    """T5c 7: polling redraws and a language change keep the typed name, the tick and the
+    focus; labels follow the language."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    check(browser.wait("!document.getElementById('createForm').hidden"), "the form did not show")
+    browser.evaluate("var n = document.getElementById('createName'); n.value = 'Keep-This-1'; "
+                     "n.dispatchEvent(new Event('input', {bubbles: true})); n.focus()")
+    time.sleep(1.3)
+    check(browser.evaluate("document.getElementById('createName').value === 'Keep-This-1'"),
+          "a poll redraw cleared the typed name")
+    check(browser.evaluate("document.activeElement && document.activeElement.id === 'createName'"),
+          "a poll redraw lost the focus of the name field")
+    other = "en" if lang == "es" else "es"
+    try:
+        clicked(browser, f'[data-lang="{other}"]')
+        check(browser.wait("document.getElementById('createName').value === 'Keep-This-1' && "
+                           "document.getElementById('createTitle').textContent === TEXTS[document.documentElement.lang].createTitle"),
+              "the language change lost the typed name or kept the old language")
+        clicked(browser, f'[data-lang="{lang}"]')
+        check(browser.wait("document.getElementById('createName').value === 'Keep-This-1'"),
+              "going back lost the typed name")
+    finally:
+        set_language(browser, lang)
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the preview never appeared")
+    clicked(browser, "#createConsent")
+    check(browser.wait("!document.getElementById('createStart').disabled && "
+                       "document.activeElement && document.activeElement.id === 'createConsent'"),
+          "the consent tick did not take the focus")
+    time.sleep(1.3)
+    check(browser.evaluate("document.getElementById('createConsent').checked && "
+                           "document.activeElement && document.activeElement.id === 'createConsent'"),
+          "a poll redraw lost the tick or its focus")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_busy_is_explained_one_job_at_a_time(browser, lang):
+    """T5c 7: one job at a time with backup, analysis and install; busy says so in both
+    languages, and a busy refusal clears when the other work ends."""
+    busy = create_code_words(browser, "busy")
+    if lang == "es":
+        for piece in ["copia", "análisis", "instalación", "crear"]:
+            check(piece in busy or (piece == "crear" and "creación" in busy),
+                  f"the busy words do not mention {piece}: {busy}")
+    else:
+        low = busy.lower()
+        for piece in ["backup", "analysis", "install"]:
+            check(piece in low, f"the busy words do not mention {piece}: {busy}")
+        check("creat" in low, f"the busy words do not mention creating: {busy}")
+    control(browser, reset=True, phase="planning")
+    reload_create_idle(browser, lang)
+    clicked(browser, "#createPreview")
+    check(browser.wait("document.getElementById('createError').textContent === " + repr(busy)),
+          "the busy refusal did not show with its words")
+    check(browser.evaluate("document.getElementById('createPlan').hidden && !document.getElementById('createForm').hidden"),
+          "a busy refusal left the form or showed a preview")
+    control(browser, phase="idle")
+    check(browser.wait("document.getElementById('createError').textContent === ''"),
+          "the busy refusal did not clear when the backup ended")
+    clicked(browser, "#createPreview")
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the preview did not work after the busy refusal")
+    # The other direction: a creation in progress refuses a backup with the same busy words.
+    control(browser, reset=True, createPhase="planning")
+    reload_page(browser, lang)
+    check(browser.wait("create && create.phase === 'planning'"), "the creation did not show as planning")
+    clicked(browser, "#backupOpen")
+    check(browser.wait("document.getElementById('backupError').textContent === " + repr(words(browser, lang, "busy"))),
+          "the backup did not refuse with busy while a creation was planning")
+    control(browser, reset=True)
+
+
+def c_create_poll_ordering_ignores_old_responses(browser, lang):
+    """T5c 7: an old state response that arrives after a newer action or state never
+    overwrites it or clears a newer message."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    control(browser, holdCreateGet=True)
+    limit = time.time() + 10
+    while not control_state(browser)["holdCreateGetHeld"]:
+        check(time.time() < limit, "no idle creation state poll was held")
+        time.sleep(0.05)
+    browser.evaluate("var n = document.getElementById('createName'); n.value = '- bad'; n.dispatchEvent(new Event('input', {bubbles: true}))")
+    control(browser, createRefuseNext="invalid-distro-name")
+    clicked(browser, "#createPreview")
+    check(browser.wait("document.getElementById('createError').textContent === " +
+                       repr(create_code_words(browser, "invalid-distro-name"))),
+          "the refusal did not show while the old poll was held")
+    control(browser, createPhase="ready", createPreview=create_plan(name="After-Hold", plan_id="create-plan-held-0001"))
+    browser.evaluate("pollCreate()")
+    check(browser.wait("!document.getElementById('createPlan').hidden && "
+                       "create.preview && create.preview.planId === 'create-plan-held-0001'"),
+          "the newer state did not show")
+    control(browser, holdCreateGet=False)
+    time.sleep(0.7)
+    check(browser.evaluate("create && create.phase === 'ready' && create.preview && create.preview.planId === 'create-plan-held-0001'"),
+          "a late old poll overwrote the newer creation state")
+    check(browser.evaluate("!document.getElementById('createPlan').hidden"), "a late old poll hid the shown preview")
+    check(browser.evaluate("document.getElementById('createError').textContent === ''"),
+          "a late old poll brought back an old message")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_accessible_labels_live_regions_and_focus(browser, lang):
+    """T5c 8: labels, aria-live used like the install section, native keyboard controls and
+    a visible focus."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    check(browser.wait("!document.getElementById('createForm').hidden"), "the form did not show")
+    check(browser.evaluate("document.getElementById('create').getAttribute('aria-labelledby') === 'createTitle'"),
+          "the creation section has no labelled heading")
+    label = browser.evaluate("document.querySelector('label[for=\"createName\"]')?.textContent")
+    check(label == TEXTS(browser, "createNameLabel"), f"the name field has no label: {label!r}")
+    check(browser.evaluate("document.getElementById('createName').getAttribute('aria-describedby') === 'createNameHelp'"),
+          "the name field is not described by its allowed-character help")
+    check(browser.evaluate("document.getElementById('createRunStatus').getAttribute('role') === 'status' && "
+                           "document.getElementById('createRunStatus').getAttribute('aria-live') === 'polite' && "
+                           "document.getElementById('createNow').getAttribute('aria-live') === 'polite' && "
+                           "document.getElementById('createError').getAttribute('role') === 'alert' && "
+                           "document.getElementById('createCloseWarning').getAttribute('role') === 'alert' && "
+                           "document.getElementById('createPlanRefusal').getAttribute('role') === 'alert' && "
+                           "document.getElementById('createCancelAccepted').getAttribute('aria-live') === 'polite'"),
+          "the creation aria-live and alert roles do not match the install section")
+    check(browser.evaluate("!document.getElementById('createRunElapsed').hasAttribute('aria-live')"),
+          "the elapsed line is an aria-live region")
+    check(browser.evaluate("['createPreview','createStart','createBack','createCancel'].every(id => "
+                           "document.getElementById(id).tagName === 'BUTTON')"),
+          "a creation control is not a native button")
+    # Keyboard use and visible focus: Tab moves from the name field to the preview button,
+    # which shows a visible outline.
+    browser.evaluate("document.getElementById('createName').focus()")
+    browser.call("Input.dispatchKeyEvent", type="keyDown", key="Tab", code="Tab", windowsVirtualKeyCode=9, nativeVirtualKeyCode=9)
+    browser.call("Input.dispatchKeyEvent", type="keyUp", key="Tab", code="Tab", windowsVirtualKeyCode=9, nativeVirtualKeyCode=9)
+    check(browser.wait("document.activeElement && document.activeElement.id === 'createPreview'"),
+          f"Tab did not reach the preview button: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+    outline = browser.evaluate("(() => { const cs = getComputedStyle(document.getElementById('createPreview')); "
+                               "return [cs.outlineStyle, parseFloat(cs.outlineWidth)]; })()")
+    check(outline[0] != "none" and outline[1] > 0, f"the preview button has no visible focus: {outline}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_narrow_dark_and_reduced_motion(browser, lang):
+    """T5c 8: the creation section works at 420 px and 1000 px, light and dark, without
+    horizontal scroll, and with reduced motion."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    check(browser.wait("!document.getElementById('createForm').hidden"), "the form did not show")
+    long_name = "Ubuntu-26.04-Long-Name-For-Layout-Check-1234567890"
+    control(browser, createPhase="ready", createPreview=create_plan(name=long_name, warnings=["wsl2-unproven"]))
+    check(browser.wait("!document.getElementById('createPlan').hidden"), "the preview did not show")
+    colours = {}
+    try:
+        for scheme in ("light", "dark"):
+            browser.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": scheme}])
+            time.sleep(0.15)
+            colours[scheme] = browser.evaluate("(() => { const cs = getComputedStyle(document.body); "
+                                               "return [cs.color, cs.backgroundColor]; })()")
+            for width in (1000, 420):
+                browser.call("Emulation.setDeviceMetricsOverride", width=width, height=800, deviceScaleFactor=1, mobile=False)
+                time.sleep(0.15)
+                check(browser.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"),
+                      f"horizontal scroll at {width} px in {scheme} (preview): "
+                      f"{browser.evaluate('document.documentElement.scrollWidth')}")
+        check(colours["light"] != colours["dark"], f"light and dark look the same: {colours}")
+        # Running and result also fit in the narrow dark layout.
+        browser.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
+        browser.call("Emulation.setDeviceMetricsOverride", width=420, height=800, deviceScaleFactor=1, mobile=False)
+        control(browser, createPhase="running",
+                createProgress=[{"id": "wsl2", "state": "started", "code": None},
+                                {"id": "linux-user", "state": "waiting", "code": "pending-restart"}],
+                createCancelRequested=True, createCloseRequested=True)
+        check(browser.wait("!document.getElementById('createRun').hidden"), "the running view did not show")
+        time.sleep(0.3)
+        check(browser.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"),
+              f"horizontal scroll at 420 px in dark (running): {browser.evaluate('document.documentElement.scrollWidth')}")
+        control(browser, createPhase="finished", createFinished={"run": "run-long", "state": "partial",
+                                                                 "code": "command-failed"},
+                createProgress=[{"id": "distro", "state": "failed", "code": "command-failed"}],
+                createCancelRequested=False, createCloseRequested=False)
+        check(browser.wait("!document.getElementById('createResult').hidden"), "the result did not show")
+        time.sleep(0.3)
+        check(browser.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"),
+              f"horizontal scroll at 420 px in dark (result): {browser.evaluate('document.documentElement.scrollWidth')}")
+        # Reduced motion: nothing in the creation section animates.
+        browser.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"},
+                                                            {"name": "prefers-color-scheme", "value": "dark"}])
+        time.sleep(0.15)
+        animated = browser.evaluate("Array.from(document.querySelectorAll('#create, #create *')).filter(el => { "
+                                    "const cs = getComputedStyle(el); "
+                                    "return cs.animationName !== 'none' && cs.animationName !== ''; }).map(el => el.id)")
+        check(animated == [], f"creation elements still animate with reduced motion: {animated}")
+    finally:
+        browser.call("Emulation.clearDeviceMetricsOverride")
+        browser.call("Emulation.setEmulatedMedia", features=[])
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_truthful_uncertain_and_elevation_words(browser, lang):
+    """Parent review 1-4: elevation ambiguity is not claimed as installed, uncertain only
+    says an environment appeared for distro-unowned, and the unsettled elevation notice says
+    the same truth."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    # pending-restart with elevation-ambiguous: not known whether the install finished.
+    control(browser, createPhase="finished",
+            createFinished={"run": "run-elev", "state": "pending-restart", "code": "elevation-ambiguous"},
+            createProgress=[{"id": "wsl2", "state": "waiting", "code": "elevation-ambiguous"}])
+    check(browser.wait("!document.getElementById('createResult').hidden"), "the elevation result did not show")
+    headline = browser.evaluate("document.getElementById('createResultState').textContent")
+    elevation_words = TEXTS(browser, "createResultElevationAmbiguous")
+    check(isinstance(elevation_words, str), "the elevation-ambiguous words are missing")
+    check(headline.strip() == elevation_words.strip(),
+          f"the elevation-ambiguous ending is not the honest one: {headline}")
+    for piece in (["No se sabe si la instalación de WSL2 terminó", "instalador de Windows puede seguir abierto",
+                   "deja que termine", "reinicia Windows", "nunca reinicia"] if lang == "es" else
+                  ["It is not known whether the WSL2 installation finished", "installer may still be open",
+                   "let it finish", "restart Windows", "never restarts"]):
+        check(piece in headline, f"the elevation-ambiguous words lack {piece}: {headline}")
+    check(("WSL2 está instalado" not in headline if lang == "es" else "WSL2 is installed" not in headline),
+          f"the elevation-ambiguous words claim WSL2 was installed: {headline}")
+    check("elevation-ambiguous" not in body(browser), "the raw elevation code reached the reader")
+    stopped = browser.evaluate("document.getElementById('createResultStep').textContent")
+    short = browser.evaluate("TEXTS[document.documentElement.lang].createStepNames.wsl2")
+    check(short in stopped and (short + ".") not in stopped,
+          f"the stopped step is not the short name: {stopped}")
+    # Unsettled with elevationUncertain true: same truth in the notice.
+    plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-elev-1")
+    control(browser, createPhase="ready", createPreview=plan, createFinished=None, createProgress=None,
+            createUnsettled={"run": "run-elev", "distro": "Ubuntu-Test", "state": "pending-restart",
+                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "elevationUncertain": True}, createResumable=[], createJournalError=None)
+    check(browser.wait("document.getElementById('createRuns').children.length === 1"), "the unsettled elevation notice did not show")
+    notice = browser.evaluate("document.getElementById('createRuns').textContent")
+    expected = browser.evaluate("TEXTS[document.documentElement.lang].createUnsettled('Ubuntu-Test') + ' ' + "
+                                "TEXTS[document.documentElement.lang].createResultElevationAmbiguous + ' ' + "
+                                "TEXTS[document.documentElement.lang].createUnsettledBlock")
+    check(notice == expected, f"the unsettled elevation notice is not the honest one: {notice!r} vs {expected!r}")
+    check(("WSL2 está instalado" not in notice if lang == "es" else "WSL2 is installed" not in notice),
+          f"the unsettled elevation notice claims WSL2 was installed: {notice}")
+    check(".." not in notice, f"the unsettled elevation notice has doubled punctuation: {notice}")
+    # command-failed at wsl2: usual cause is declining the permission, never certain.
+    control(browser, createPhase="finished", createUnsettled=None,
+            createFinished={"run": "run-elev", "state": "partial", "code": "command-failed"},
+            createProgress=[{"id": "wsl2", "state": "failed", "code": "command-failed"}])
+    check(browser.wait("document.getElementById('createResult').hidden === false"), "the wsl2 failure result did not show")
+    reason = browser.evaluate("document.getElementById('createResultReason').textContent")
+    wsl2_words = TEXTS(browser, "createReasonWsl2CommandFailed")
+    check(isinstance(wsl2_words, str), "the wsl2 command-failed words are missing")
+    check(reason.strip() == wsl2_words.strip(),
+          f"the wsl2 command-failed reason is not the special plain one: {reason}")
+    for piece in (["no inició o no terminó", "Suele pasar cuando no se acepta el permiso"] if lang == "es" else
+                  ["did not start or did not finish", "usually happens when the administrator permission is not accepted"]):
+        check(piece in reason, f"the wsl2 command-failed reason lacks {piece}: {reason}")
+    check(".." not in browser.evaluate("document.getElementById('createResult').textContent"),
+          "the wsl2 failure result has doubled punctuation")
+    # uncertain: only distro-unowned says an environment appeared.
+    control(browser, createFinished={"run": "run-u", "state": "uncertain", "code": "distro-unowned"},
+            createProgress=[{"id": "distro", "state": "failed", "code": "distro-unowned"}])
+    unowned = TEXTS(browser, "createResultUncertainUnowned")
+    check(isinstance(unowned, str), "the distro-unowned uncertain words are missing")
+    check(browser.wait("document.getElementById('createResultState').textContent === " + repr(unowned)),
+          "the distro-unowned uncertain ending did not say an environment appeared")
+    check(("Apareció un entorno" if lang == "es" else "An environment with the requested name appeared") in unowned,
+          "the distro-unowned uncertain wording is not the appeared one")
+    states_words = TEXTS(browser, "createResultStates")
+    check(isinstance(states_words, dict) and isinstance(states_words.get("uncertain"), str),
+          "the uncertain state words are missing")
+    generic = states_words["uncertain"]
+    check(("Apareció" not in generic if lang == "es" else "appeared" not in generic.lower()),
+          f"the generic uncertain wording claims an environment appeared: {generic}")
+    control(browser, createFinished={"run": "run-u", "state": "uncertain", "code": "registry-unreadable"},
+            createProgress=[{"id": "distro", "state": "failed", "code": "registry-unreadable"}])
+    check(browser.wait("document.getElementById('createResultState').textContent === " + repr(generic)),
+          "a non-unowned uncertain ending still claims an environment appeared")
+    for piece in (["No se sabe si el entorno llegó a crearse", "no se ha tocado"] if lang == "es" else
+                  ["It is not known whether the environment was created", "not been touched"]):
+        check(piece in generic, f"the generic uncertain wording lacks {piece}: {generic}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_codes_exist_and_words_are_clean(browser, lang):
+    """Parent review 4, 6-8: no map entry for a code that does not exist, no forbidden
+    wording, short step names without periods, plain sentence reasons with one period and
+    every state/notice/punctuation clean."""
+    problems = browser.evaluate("Object.keys(CREATE_PROBLEMS).sort()")
+    expected_problems = sorted([
+        "wsl2-unproven", "windows-unknown", "windows-too-old", "wsl-options-unknown", "wsl-too-old",
+        "release-not-offered", "release-unknown", "internal", "wsl-unknown", "distro-exists",
+        "distro-list-unknown", "registry-unreadable",
+    ])
+    check(problems == expected_problems, f"CREATE_PROBLEMS has codes that are not preview problems or misses some: {problems}")
+    reasons = browser.evaluate("Object.keys(CREATE_REASONS).sort()")
+    expected_reasons = sorted([
+        "command-failed", "check-failed", "guest-delivery", "guest-answer", "review",
+        "elevation-ambiguous", "pending-restart", "distro-changed", "distro-unowned", "not-owned",
+        "plan-changed", "plan-blocked", "authorization-stale", "still-root", "pre-existing",
+        "running-distro", "not-resumable", "locked", "removal-incomplete", "registry-unreadable",
+        "distro-missing", "distro-mismatch", "read-conf", "apply",
+    ])
+    check(reasons == expected_reasons, f"CREATE_REASONS has codes that do not exist or misses some: {reasons}")
+    for dead in ["stdin", "platform-failed", "remove-exit"]:
+        check(browser.evaluate(f"CREATE_REASONS[{dead!r}] === undefined && CREATE_ERRORS[{dead!r}] === undefined"),
+              f"the nonexistent code {dead} is still in the maps")
+    check(browser.evaluate("CREATE_REASONS['guest-missing'] === undefined && CREATE_ERRORS['guest-missing'] !== undefined"),
+          "guest-missing is not in the phase-error words")
+    # Spanish never says ejecución in the creation texts/maps; English never says unsettled
+    # run or run log.
+    if lang == "es":
+        banned = browser.evaluate("JSON.stringify([TEXTS.es, CREATE_ERRORS, CREATE_PROBLEMS, CREATE_REASONS, CREATE_JOURNAL_ERRORS])")
+        check("ejecución" not in banned.lower() and "ejecucion" not in banned.lower(),
+              "the Spanish creation words still say ejecución")
+    else:
+        banned = browser.evaluate("JSON.stringify([TEXTS.en, CREATE_ERRORS, CREATE_PROBLEMS, CREATE_REASONS, CREATE_JOURNAL_ERRORS])")
+        low = banned.lower()
+        check("unsettled run" not in low and "run log" not in low,
+              "the English creation words still say unsettled run or run log")
+    # Short step names have no final period, and the long ones only live in the preview map.
+    names = browser.evaluate("TEXTS[document.documentElement.lang].createStepNames")
+    details = browser.evaluate("TEXTS[document.documentElement.lang].createStepDetails")
+    check(isinstance(names, dict) and isinstance(details, dict), "the short or long step names are missing")
+    expected_ids = ["wsl2", "distro", "linux-user", "wsl-conf", "distro-restart"]
+    check(sorted(names.keys()) == sorted(expected_ids) and sorted(details.keys()) == sorted(expected_ids),
+          f"step names/details do not match the engine steps: {names} {details}")
+    for step in expected_ids:
+        check(not names[step].endswith(".") and len(names[step]) < 45, f"short step name is wrong: {names[step]}")
+        check(len(details[step]) > len(names[step]), f"step detail is not the long explanation: {details[step]}")
+    if lang == "es":
+        expected_short = {"wsl2": "Instalar WSL2", "distro": "Descargar Ubuntu 26.04 LTS",
+                          "linux-user": "Crear tu usuario de Linux", "wsl-conf": "Configurar el entorno",
+                          "distro-restart": "Reiniciar el entorno nuevo"}
+    else:
+        expected_short = {"wsl2": "Install WSL2", "distro": "Download Ubuntu 26.04 LTS",
+                          "linux-user": "Create your Linux user", "wsl-conf": "Configure the environment",
+                          "distro-restart": "Restart the new environment"}
+    check(names == expected_short, f"the short step names are not the requested ones: {names}")
+    # Every reason and problem sentence ends with exactly one period (no doubled or missing).
+    reasons_text = browser.evaluate("Object.values(CREATE_REASONS).map(v => v[" + ("0" if lang == "es" else "1") + "])")
+    problems_text = browser.evaluate("Object.values(CREATE_PROBLEMS).map(v => v[" + ("0" if lang == "es" else "1") + "])")
+    for text in reasons_text + problems_text:
+        check(text.endswith(".") and ".." not in text, f"a sentence has bad punctuation: {text!r}")
+    # running-distro means the application runs inside that environment.
+    running = create_reason_words(browser, "running-distro")
+    if lang == "es":
+        check("dentro de ese entorno" in running and "aplicación" in running, f"running-distro is wrong: {running}")
+    else:
+        check("inside that environment" in running and "application" in running, f"running-distro is wrong: {running}")
+    # removed / removal-incomplete / closed are plain and never say ejecución.
+    for state in ["removed", "removal-incomplete", "closed", "partial", "cancelled", "interrupted", "uncertain"]:
+        word = browser.evaluate(f"TEXTS[document.documentElement.lang].createResultStates[{state!r}]")
+        check(bool(word) and word.endswith(".") and ".." not in word, f"state {state} has bad words: {word}")
+    if lang == "es":
+        check("ejecución" not in browser.evaluate("TEXTS.es.createResultStates.closed").lower(),
+              "closed still says ejecución")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_finished_refreshes_environments_once(browser, lang):
+    """Parent review 11: running -> finished refreshes the inventory once, keeps the result,
+    scroll and focus, shows the new environment and changes the suggested name; never loops."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    # The page first sees the run running.
+    control(browser, createPhase="running",
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                            {"id": "distro", "state": "started", "code": None},
+                            {"id": "linux-user", "state": "pending", "code": None}])
+    check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
+          "the running view did not show")
+    browser.evaluate("document.getElementById('createCancel').focus()")
+    base_inventory = control_state(browser)["inventoryFetches"]
+    base_envs = control_state(browser)["envFetches"]
+    # The new environment arrives in the inventory during the finished transition, and the
+    # inventory answer is held so the result can be checked while the refresh is in flight.
+    control(browser, distroNames=["Example-1", HOSTILE, "Ubuntu-26.04"], holdInventoryGet=True,
+            createPhase="finished", createFinished={"run": "run-refresh", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None},
+                            {"id": "distro", "state": "checked", "code": None},
+                            {"id": "linux-user", "state": "checked", "code": None},
+                            {"id": "wsl-conf", "state": "checked", "code": None},
+                            {"id": "distro-restart", "state": "skipped", "code": None}],
+            createFreshPreviewRequired=False)
+    limit = time.time() + 10
+    while not control_state(browser)["inventoryGetHeld"]:
+        check(time.time() < limit, "the inventory refresh was not requested and held")
+        time.sleep(0.05)
+    check(browser.wait("!document.getElementById('createResult').hidden && "
+                       "document.getElementById('createResultState').textContent === "
+                       "TEXTS[document.documentElement.lang].createResultDone"),
+          "the creation result was lost while the inventory was being read again")
+    check(browser.evaluate("document.activeElement && document.activeElement.id === 'createResultState'"),
+          f"the creation result lost the focus during the refresh: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+    # A slow inventory must not stop the polls: a backup in progress depends on them.
+    control(browser, createResumable=[{"run": "run-live", "distro": "Ubuntu-Live", "state": "partial",
+                                       "step": "distro", "code": None}])
+    check(browser.wait("document.getElementById('createRuns').textContent.indexOf('Ubuntu-Live') !== -1", 5),
+          "the page stopped polling while the inventory was being read again")
+    control(browser, createResumable=[])
+    check(browser.wait("document.getElementById('createRuns').childElementCount === 0"), "the live notice stayed")
+    browser.evaluate("window.scrollTo(0, 140)")
+    scroll_before = browser.evaluate("window.scrollY")
+    control(browser, holdInventoryGet=False)
+    check(browser.wait("document.getElementById('list').textContent.indexOf('Ubuntu-26.04') !== -1 && "
+                       "document.getElementById('createName').value === 'Ubuntu-26.04-2'"),
+          "the refreshed inventory list or the suggested name did not update")
+    check(control_state(browser)["inventoryFetches"] == base_inventory + 1,
+          f"the refresh did not read the inventory exactly once: {control_state(browser)['inventoryFetches']} vs {base_inventory + 1}")
+    check(control_state(browser)["envFetches"] == base_envs + 1,
+          f"the refresh did not read the environments list exactly once: {control_state(browser)['envFetches']} vs {base_envs + 1}")
+    check(browser.evaluate("!document.getElementById('createResult').hidden && "
+                           "document.getElementById('createResultState').textContent === "
+                           "TEXTS[document.documentElement.lang].createResultDone"),
+          "the result disappeared after the refresh")
+    check(browser.evaluate("document.activeElement && document.activeElement.id === 'createResultState'"),
+          f"the refresh lost the focus: {browser.evaluate('document.activeElement && document.activeElement.id')}")
+    check(browser.evaluate("window.scrollY") == scroll_before,
+          f"the refresh lost the scroll: {browser.evaluate('window.scrollY')} vs {scroll_before}")
+    time.sleep(2.4)
+    check(control_state(browser)["inventoryFetches"] == base_inventory + 1,
+          "the inventory refresh kept looping after the transition")
+    check(control_state(browser)["envFetches"] == base_envs + 1,
+          "the environments refresh kept looping after the transition")
+    # A state that is finished from the first look did not transition, so it does not refresh.
+    control(browser, reset=True, createPhase="finished",
+            createFinished={"run": "run-first", "state": "done", "code": None},
+            createProgress=[{"id": "wsl2", "state": "checked", "code": None}])
+    reload_page(browser, lang)
+    check(browser.wait("!document.getElementById('createResult').hidden"), "the first-look finished result did not show")
+    base_inventory = control_state(browser)["inventoryFetches"]
+    time.sleep(2.4)
+    check(control_state(browser)["inventoryFetches"] == base_inventory,
+          "a run already finished on load refreshed the inventory in a loop")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
 CHECKS = [
     (c_chosen_drive_kept_across_refreshes, "chosen drive kept across refreshes"),
     (c_tick_required_for_each_preview, "tick required for each preview"),
@@ -2311,6 +3642,23 @@ CHECKS = [
     (c_install_wording_is_natural, "install wording is natural"),
     (c_install_counts_fixture_and_mixed_null, "install counts fixture and mixed null"),
     (c_install_no_tools_ticked_disables_preview, "install no tools ticked disables preview"),
+    (c_create_reachable_name_and_no_auto_preview, "create reachable, name suggestion and no auto preview"),
+    (c_create_name_validation_and_preview_request, "create invalid name and preview request body"),
+    (c_create_preview_steps_warnings_explanations_and_blocked, "create preview steps, warnings, explanations and blocked"),
+    (c_create_platform_only_preview_and_done, "create platform-only preview and done"),
+    (c_create_consent_bound_and_start_sends_only_plan, "create consent bound to planId and Start sends only planId"),
+    (c_create_progress_states_waiting_elapsed_and_close, "create progress states, waiting, elapsed and close"),
+    (c_create_cancel_and_cancelled_end, "create cancel and cancelled end"),
+    (c_create_done_pending_restart_failed_and_unknown_codes, "create done, pending-restart, failed and unknown codes"),
+    (c_create_unsettled_resumable_and_journal_notices, "create unsettled, resumable and journal notices"),
+    (c_create_language_and_redraws_keep_input_tick_focus, "create language and redraws keep input, tick and focus"),
+    (c_create_busy_is_explained_one_job_at_a_time, "create busy explained one job at a time"),
+    (c_create_poll_ordering_ignores_old_responses, "create poll ordering ignores old responses"),
+    (c_create_accessible_labels_live_regions_and_focus, "create accessible labels, live regions and focus"),
+    (c_create_narrow_dark_and_reduced_motion, "create narrow, dark and reduced motion layout"),
+    (c_create_truthful_uncertain_and_elevation_words, "create truthful uncertain and elevation words"),
+    (c_create_codes_exist_and_words_are_clean, "create codes exist and words are clean"),
+    (c_create_finished_refreshes_environments_once, "create finished refreshes environments once"),
 ]
 
 
