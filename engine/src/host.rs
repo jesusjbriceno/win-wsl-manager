@@ -1820,6 +1820,13 @@ impl Executor {
                 }
                 ["elevated", index, state, code] => {
                     let index = number(index)?;
+                    // Fail closed on malformed order: an elevated record needs its matching
+                    // started record already replayed for the exact elevated step.
+                    if !data.started.contains(&index)
+                        || !data.steps.get(index).is_some_and(is_elevated_step)
+                    {
+                        return Err(corrupt());
+                    }
                     let state = ElevatedState::parse(state).ok_or_else(corrupt)?;
                     let code = if *code == "-" {
                         None

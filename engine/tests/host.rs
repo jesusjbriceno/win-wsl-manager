@@ -2174,6 +2174,50 @@ fn old_attached_platform_journal_still_resumes_without_elevation() {
 }
 
 #[test]
+fn malformed_elevated_records_without_prior_started_are_refused_on_load() {
+    let wsl = r"C:\Windows\System32\wsl.exe".to_string();
+    let commands = [(
+        "elevated",
+        vec![wsl, "--install".into(), "--no-distribution".into()],
+    )];
+    let cases: [(&str, Vec<Vec<&str>>); 2] = [
+        ("absent", vec![vec!["elevated", "0", "ambiguous", "-"] ]),
+        (
+            "out-of-order",
+            vec![
+                vec!["elevated", "0", "ambiguous", "-"],
+                vec!["started", "0", "0"],
+            ],
+        ),
+    ];
+    for (case, records_to_add) in cases {
+        let (_temp, fake) = windows_platform_fake(&format!("elevated-without-start-{case}"));
+        let state = _temp.0.join("state");
+        let run = craft_single_step_journal(&state, "wsl2", &commands);
+        {
+            let mut journal = Journal::reopen(&journal_path(&state, &run)).unwrap();
+            for record in &records_to_add {
+                journal.append(record).unwrap();
+            }
+        }
+        let before = fs::read(journal_path(&state, &run)).unwrap();
+        let executor = Executor::open(&state).unwrap();
+        for native in [false, true] {
+            let result = if native {
+                executor.resume_windows(&fake, &run, GUEST, &Cancel::default(), &mut |_| {})
+            } else {
+                executor.resume(&fake, &run, GUEST, &Cancel::default(), &mut |_| {})
+            };
+            let error = result.unwrap_err();
+            assert_eq!(error.code, "journal-corrupt", "{case} native={native}: {error}");
+            assert_eq!(fs::read(journal_path(&state, &run)).unwrap(), before, "{case}");
+            assert!(fake.wsl_commands().is_empty(), "{case}: no commands: {:?}", fake.wsl_commands());
+            assert_eq!(fake.0.elevation_calls.get(), 0, "{case}");
+        }
+    }
+}
+
+#[test]
 fn malformed_elevated_journals_are_refused_before_dispatch() {
     let wsl = r"C:\Windows\System32\wsl.exe".to_string();
     let cases: Vec<(&str, &str, Vec<(&str, Vec<String>)>)> = vec![
