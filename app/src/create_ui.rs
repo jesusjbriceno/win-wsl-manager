@@ -5,9 +5,11 @@
 //!
 //! `GET /api/create/state` is read-only and needs no guard. `POST /api/create/preview` is
 //! guarded like the install part: the page's own origin (or none, since WebView2 may omit it),
-//! the per-process token and a bounded body. The page sends only a distro name; the profile is
-//! always `wsl-base` and the release is always `Ubuntu 26.04` (`provision::RELEASE`). Names
-//! are validated before anything probes the host. The preview runs on its own thread through
+//! the per-process token and a bounded body. The body must be exactly one JSON object with
+//! one `name` string: any extra or duplicate key, nested value, malformed JSON or trailing
+//! data is refused before the busy place or a probe is touched. The profile is always
+//! `wsl-base` and the release is always `Ubuntu 26.04` (`provision::RELEASE`). Names are
+//! validated before anything probes the host. The preview runs on its own thread through
 //! `host::preview_windows`, never through the executor, so it can neither start, apply nor
 //! remove anything and never asks for credentials.
 //!
@@ -27,7 +29,7 @@ use win_wsl_manager_engine::host::{preview_windows, Host};
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{self, Preparation};
 
-use crate::backup_ui::{json_code, json_reply, json_string, ok_json, write_json_string, Request};
+use crate::backup_ui::{json_code, json_reply, ok_json, write_json_string, Request};
 use crate::Busy;
 
 /// The owner name of this part inside the shared busy place.
@@ -164,6 +166,119 @@ fn spawn_thread(
         .map_err(|_| ())
 }
 
+/// Parses the only accepted body: exactly one JSON object with one `name` string, with
+/// optional JSON whitespace. Any other key, duplicate key, non-string, nested value,
+/// malformed escape, control character or trailing data returns `None`.
+fn parse_name_only(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    skip_ws(bytes, &mut at);
+    if bytes.get(at).copied() != Some(b'{') {
+        return None;
+    }
+    at += 1;
+    skip_ws(bytes, &mut at);
+    if parse_string(text, &mut at)? != "name" {
+        return None;
+    }
+    skip_ws(bytes, &mut at);
+    if bytes.get(at).copied() != Some(b':') {
+        return None;
+    }
+    at += 1;
+    skip_ws(bytes, &mut at);
+    let name = parse_string(text, &mut at)?;
+    skip_ws(bytes, &mut at);
+    if bytes.get(at).copied() != Some(b'}') {
+        return None;
+    }
+    at += 1;
+    skip_ws(bytes, &mut at);
+    (at == bytes.len()).then_some(name)
+}
+
+fn skip_ws(bytes: &[u8], at: &mut usize) {
+    while matches!(bytes.get(*at).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *at += 1;
+    }
+}
+
+fn parse_string(text: &str, at: &mut usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.get(*at).copied() != Some(b'"') {
+        return None;
+    }
+    *at += 1;
+    let mut out = String::new();
+    loop {
+        let byte = *bytes.get(*at)?;
+        match byte {
+            b'"' => {
+                *at += 1;
+                return Some(out);
+            }
+            b'\\' => {
+                *at += 1;
+                match *bytes.get(*at)? {
+                    b'"' => { out.push('"'); *at += 1; }
+                    b'\\' => { out.push('\\'); *at += 1; }
+                    b'/' => { out.push('/'); *at += 1; }
+                    b'b' => { out.push('\u{8}'); *at += 1; }
+                    b'f' => { out.push('\u{c}'); *at += 1; }
+                    b'n' => { out.push('\n'); *at += 1; }
+                    b'r' => { out.push('\r'); *at += 1; }
+                    b't' => { out.push('\t'); *at += 1; }
+                    b'u' => {
+                        *at += 1;
+                        let first = hex4(bytes, at)?;
+                        let code = if (0xD800..=0xDBFF).contains(&first) {
+                            if bytes.get(*at).copied() != Some(b'\\')
+                                || bytes.get(*at + 1).copied() != Some(b'u')
+                            {
+                                return None;
+                            }
+                            *at += 2;
+                            let second = hex4(bytes, at)?;
+                            if !(0xDC00..=0xDFFF).contains(&second) {
+                                return None;
+                            }
+                            0x1_0000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+                        } else if (0xDC00..=0xDFFF).contains(&first) {
+                            return None;
+                        } else {
+                            first
+                        };
+                        out.push(char::from_u32(code)?);
+                    }
+                    _ => return None,
+                }
+            }
+            control if control < 0x20 => return None,
+            _ => {
+                let character = text[*at..].chars().next()?;
+                out.push(character);
+                *at += character.len_utf8();
+            }
+        }
+    }
+}
+
+fn hex4(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let byte = *bytes.get(*at)?;
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        *at += 1;
+        value = value * 16 + u32::from(digit);
+    }
+    Some(value)
+}
+
 /// The creation preview part of the application.
 pub struct App {
     host: Arc<dyn Host + Send + Sync>,
@@ -224,8 +339,13 @@ impl App {
         if let Some(refused) = self.guarded(request) {
             return refused;
         }
-        let body = String::from_utf8_lossy(request.body);
-        let name = json_string(&body, "name").unwrap_or_default();
+        let Some(body) = std::str::from_utf8(request.body).ok() else {
+            return json_code("invalid-request");
+        };
+        // The name-only body is checked strictly before Busy, probes or state change.
+        let Some(name) = parse_name_only(body) else {
+            return json_code("invalid-request");
+        };
         // Reject an invalid name before any probe or thread starts.
         if !provision::valid_distro_name(&name) {
             return json_code("invalid-distro-name");

@@ -388,10 +388,86 @@ fn invalid_names_are_refused_before_probing() {
 }
 
 #[test]
+fn only_one_name_field_is_accepted_and_every_other_body_is_refused_before_any_work() {
+    let f = fixture("body-contract");
+    let t = token(&f.app);
+    let reject = |body: &str| {
+        let (status, answer) = post(&f.app, "/api/create/preview", body, Some(&t), Some("http://wwm.localhost"));
+        assert_eq!(status, 200, "{body}: {answer}");
+        assert_eq!(answer, "{\"ok\":false,\"code\":\"invalid-request\"}", "{body}");
+    };
+    // The old override body from the first version is now an explicit rejection.
+    reject("{\"name\":\"wwm-lab\",\"profile\":\"devtop\",\"release\":\"Ubuntu-24.04\",\"user\":\"me\",\"password\":\"secret\"}");
+    for body in [
+        "{\"name\":\"wwm-lab\",\"profile\":\"devtop\"}",
+        "{\"name\":\"wwm-lab\",\"release\":\"Ubuntu-24.04\"}",
+        "{\"name\":\"wwm-lab\",\"apply\":true}",
+        "{\"name\":\"wwm-lab\",\"unknown\":1}",
+        "{\"name\":\"first\",\"name\":\"second\"}",
+        "{\"name\":\"same\",\"name\":\"same\"}",
+        "{\"profile\":\"wsl-base\",\"name\":\"wwm-lab\"}",
+        "{\"distro\":\"wwm-lab\"}",
+        "{}",
+        "[]",
+        "",
+        "   ",
+        "not json",
+        "{",
+        "{\"name\":}",
+        "{\"name\":\"wwm-lab\"",
+        "{\"name\":123}",
+        "{\"name\":null}",
+        "{\"name\":true}",
+        "{\"name\":[\"wwm-lab\"]}",
+        "{\"name\":{\"value\":\"wwm-lab\"}}",
+        "{\"name\":\"wwm\nlab\"}",
+        "{\"name\":\"wwm-lab\"} trailing",
+        "{\"name\":\"wwm-lab\"}{}",
+        "{\"name\":\"wwm-lab\"},",
+    ] {
+        reject(body);
+    }
+    let (status, bytes) = post(&f.app, "/api/create/preview", "", Some(&t), None);
+    assert_eq!((status, bytes.as_str()), (200, "{\"ok\":false,\"code\":\"invalid-request\"}"));
+    let invalid_utf8 = f.app.reply(Request {
+        method: "POST",
+        path: "/api/create/preview",
+        origin: Some("http://wwm.localhost"),
+        token: Some(&t),
+        body: b"{\"name\":\"\xff\"}",
+    });
+    assert_eq!(invalid_utf8.status, 200);
+    assert_eq!(String::from_utf8(invalid_utf8.body).unwrap(), "{\"ok\":false,\"code\":\"invalid-request\"}");
+    // None of them touched the state, the host or the shared busy place.
+    let (_, json) = get(&f.app);
+    assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
+    assert!(json.contains("\"preview\":null") && json.contains("\"error\":null"), "{json}");
+    assert!(f.fake.probes().is_empty(), "a refused body probed: {:?}", f.fake.probes());
+    assert!(f.fake.mutations().is_empty());
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+    // A single valid name with legal JSON whitespace still works.
+    let spaced = " \n\t{ \"name\" : \"wwm-lab\" } \r\n";
+    assert_eq!(post(&f.app, "/api/create/preview", spaced, Some(&t), Some("http://wwm.localhost")).1, "{\"ok\":true}");
+    let ready_json = poll(&f.app, &["ready", "error"], 5);
+    let plan_id = field(&ready_json, "planId").expect("planId");
+    assert!(ready_json.contains("\"name\":\"wwm-lab\""), "{ready_json}");
+    // A refused body does not replace an already shown preview.
+    let probes = f.fake.probes().len();
+    reject("{\"name\":\"other\",\"profile\":\"devtop\"}");
+    let (_, after) = get(&f.app);
+    assert_eq!(field(&after, "phase").as_deref(), Some("ready"), "{after}");
+    assert!(after.contains(&plan_id), "the shown preview changed: {after}");
+    assert_eq!(f.fake.probes().len(), probes, "a refused body probed");
+    assert!(f.busy.claim("backup"));
+    f.busy.release("backup");
+}
+
+#[test]
 fn first_distro_preview_is_ready_with_a_warning_and_safe_step_facts() {
     let f = fixture("first");
-    // Only the user's name matters: other body fields cannot select a profile or credentials.
-    let body = "{\"name\":\"wwm-lab\",\"profile\":\"devtop\",\"release\":\"Ubuntu-24.04\",\"user\":\"me\",\"password\":\"secret\"}";
+    // The first success body carries only the user's name.
+    let body = "{\"name\":\"wwm-lab\"}";
     let t = token(&f.app);
     assert_eq!(
         post(&f.app, "/api/create/preview", body, Some(&t), Some("http://wwm.localhost".into())).1,
@@ -421,7 +497,6 @@ fn first_distro_preview_is_ready_with_a_warning_and_safe_step_facts() {
     assert!(!preview.contains("command"), "{preview}");
     assert!(!preview.contains("wsl.exe"), "{preview}");
     assert!(!preview.contains("C:\\Windows") && !preview.contains("Windows 11"), "{preview}");
-    assert!(!preview.contains("secret"), "{preview}");
     assert!(!preview.contains("detail"), "{preview}");
     assert!(f.fake.mutations().is_empty(), "preview ran a mutation: {:?}", f.fake.mutations());
     // A different name changes the identifier, and a new preview replaces the old one.
