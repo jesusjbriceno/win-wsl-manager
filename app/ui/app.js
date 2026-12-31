@@ -248,7 +248,23 @@ const TEXTS = {
     createNoDelete: 'No se borró nada que ya tuvieras.',
     createReasonWsl2CommandFailed: 'Windows no inició o no terminó la instalación de WSL2. Suele pasar cuando no se acepta el permiso de administrador.',
     createUnsettled: (distro) => `La creación de ${distro} quedó sin terminar.`,
-    createUnsettledBlock: 'Por ahora esta página no puede continuarla ni darla por cerrada; empezar otra no está disponible.',
+    createContinue: 'Continuar',
+    createContinueChecksOnly: 'Continuar solo vuelve a comprobar si ya está listo y nunca abre un segundo instalador.',
+    createContinueGoesOn: 'Continuar sigue desde el paso donde se detuvo y puede abrir la ventana de Linux o pedirte el permiso de administrador.',
+    createCloseIt: 'Dar por cerrada',
+    createCloseConfirmTitle: 'Dar por cerrada esta creación',
+    createCloseConfirmNoDelete: 'No se borra nada.',
+    createCloseConfirmStays: 'Si el entorno llegó a crearse en parte, se queda en Windows.',
+    createCloseConfirmNoResume: 'Después no se podrá continuar esta creación.',
+    createCloseConfirmTick: 'Entiendo que esta creación no se podrá continuar después',
+    createCloseConfirmGo: 'Sí, darla por cerrada',
+    createCloseConfirmBack: 'Volver',
+    createCloseElevationWarning: 'Es posible que el primer instalador de Windows siga abierto. Espera a que termine o reinicia Windows antes de darla por cerrada: al cerrarla se permite que empiece otra instalación.',
+    createNeedsRemoval: 'Está esperando a que se quite, y esta versión no puede quitarlo desde esta ventana.',
+    createResumableIntro: 'Un entorno sin terminar se puede continuar; su nombre solo sigue en uso si llegó a crearse.',
+    createShowMore: 'Ver más',
+    createShowLess: 'Ver menos',
+    createClosedNotice: 'La creación se dio por cerrada. No se borró nada.',
     createResumablePartial: (distro, step) => `La creación de ${distro} quedó sin terminar en el paso «${step}».`,
     createResumableCancelled: (distro, step) => `La creación de ${distro} se canceló en el paso «${step}».`,
     createFallbackError: 'Algo falló al preparar o crear el entorno. Vuelve a intentarlo.',
@@ -500,7 +516,23 @@ const TEXTS = {
     createNoDelete: 'Nothing you already had was deleted.',
     createReasonWsl2CommandFailed: 'Windows did not start or did not finish the WSL2 installation. This usually happens when the administrator permission is not accepted.',
     createUnsettled: (distro) => `The creation of ${distro} was left unfinished.`,
-    createUnsettledBlock: 'For now this page cannot continue it or close it; starting another is not available.',
+    createContinue: 'Continue',
+    createContinueChecksOnly: 'Continuing only checks again whether it is ready and never opens a second installer.',
+    createContinueGoesOn: 'Continuing goes on from the step where it stopped and may open the Linux window or ask for the administrator permission.',
+    createCloseIt: 'Close it',
+    createCloseConfirmTitle: 'Close this creation',
+    createCloseConfirmNoDelete: 'Nothing is deleted.',
+    createCloseConfirmStays: 'If an environment was partly created, it stays in Windows.',
+    createCloseConfirmNoResume: 'Afterwards this creation cannot be continued.',
+    createCloseConfirmTick: 'I understand this creation cannot be continued afterwards',
+    createCloseConfirmGo: 'Yes, close it',
+    createCloseConfirmBack: 'Go back',
+    createCloseElevationWarning: 'The first Windows installer may still be open. Wait for it to finish or restart Windows before closing it: closing it allows another installation to start.',
+    createNeedsRemoval: 'It is waiting to be removed, and this version cannot remove it from this window.',
+    createResumableIntro: 'An unfinished environment can be continued; its name stays in use only if it was created.',
+    createShowMore: 'Show more',
+    createShowLess: 'Show less',
+    createClosedNotice: 'The creation was closed. Nothing was deleted.',
     createResumablePartial: (distro, step) => `The creation of ${distro} was left unfinished at step "${step}".`,
     createResumableCancelled: (distro, step) => `The creation of ${distro} was cancelled at step "${step}".`,
     createFallbackError: 'Something failed while preparing or creating the environment. Try again.',
@@ -641,14 +673,14 @@ const CREATE_ERRORS = {
 
 /** One correct plain sentence for every journal error code (T5c 6). */
 const CREATE_JOURNAL_ERRORS = {
-  'journal-corrupt': ['El registro de la creación está dañado; no se puede empezar hasta que se arregle.', 'The creation log is damaged; nothing can start until it is fixed.'],
-  'journal-version': ['El registro de la creación lo escribió otra versión de la aplicación; no se puede empezar.', 'The creation log was written by another version of the application; nothing can start.'],
-  'state-not-private': ['La carpeta de datos de la aplicación puede leerla más gente; no se puede empezar hasta que sea privada.', 'Other people can read the application data folder; nothing can start until it is private.'],
-  'no-state-folder': ['Windows no indica la carpeta de datos de la aplicación, así que no se puede empezar.', 'Windows does not name the application data folder, so nothing can start.'],
-  'journal-unwritable': ['No se pudo escribir el registro de la creación; no se puede empezar.', 'The creation log could not be written; nothing can start.'],
-  'invalid-path': ['La carpeta de datos de la aplicación no es una ruta válida; no se puede empezar.', 'The application data folder is not a valid path; nothing can start.'],
-  io: ['No se pudo leer la carpeta de datos de la aplicación; no se puede empezar.', 'The application data folder could not be read; nothing can start.'],
-  locked: ['Otra copia de la aplicación está usando la carpeta de datos; vuelve a intentarlo en un momento.', 'Another copy of the application is using the data folder; try again in a moment.'],
+  'journal-corrupt': ['El registro de la creación está dañado; no se puede empezar. Pide ayuda para revisar la carpeta de datos de la aplicación.', 'The creation log is damaged; nothing can start. Ask for help to review the application data folder.'],
+  'journal-version': ['El registro de la creación lo escribió otra versión de la aplicación; no se puede empezar. Usa la versión de la aplicación que lo creó.', 'The creation log was written by another version of the application; nothing can start. Use the version of the application that wrote it.'],
+  'state-not-private': ['La carpeta de datos de la aplicación puede leerla más gente; no se puede empezar hasta que sea privada. Haz que solo tu usuario pueda leerla.', 'Other people can read the application data folder; nothing can start until it is private. Make it readable only by your user.'],
+  'no-state-folder': ['Windows no indica la carpeta de datos de la aplicación, así que no se puede empezar. Comprueba la carpeta de datos de tu usuario en Windows.', 'Windows does not name the application data folder, so nothing can start. Check your user data folder in Windows.'],
+  'journal-unwritable': ['No se pudo escribir el registro de la creación; no se puede empezar. Comprueba que la carpeta de datos se puede escribir y vuelve a intentarlo.', 'The creation log could not be written; nothing can start. Check that the data folder can be written and try again.'],
+  'invalid-path': ['La carpeta de datos de la aplicación no es una ruta válida; no se puede empezar. Revisa la carpeta de datos de la aplicación.', 'The application data folder is not a valid path; nothing can start. Review the application data folder.'],
+  io: ['No se pudo leer la carpeta de datos de la aplicación; no se puede empezar. Vuelve a intentarlo en un momento.', 'The application data folder could not be read; nothing can start. Try again in a moment.'],
+  locked: ['Otra copia de la aplicación está usando la carpeta de datos; ciérrala o espera un momento y vuelve a intentarlo.', 'Another copy of the application is using the data folder; close it or wait a moment and try again.'],
 };
 
 /** Plain words for the problems and warnings a creation preview can carry (T5c). */
@@ -1978,12 +2010,21 @@ let createNameTouched = false;
 let createPlanKey = '';
 let createProgressKey = '';
 let createRunsKey = '';
-/** Set once when this page sees running -> finished, so the inventory is read again once. */
-/** True from an accepted Start, or a run seen running, until its end is seen. */
+/** True from an accepted Start or Continue, or a run seen running, until its end is seen. */
 let createAwaitingEnd = false;
+/** Set once when this page sees running -> finished, so the inventory is read again once. */
 let createRefreshPending = false;
 /** Page-side elapsed time while running (the state carries no start time). */
 let createStartedAt = null;
+/** Inline close confirmation open for this unsettled run id, and the tick given for it. */
+let createSettleOpenFor = null;
+let createSettleTickFor = null;
+/** The run, state and installer doubt last seen unsettled: a change clears the tick, a language change keeps it. */
+let createUnsettledKeySeen = '';
+/** True when the rest of the resumable list is shown (more than three entries). */
+let createResumableExpanded = false;
+/** True right after a creation was closed, until the next creation action. */
+let createClosedNoticeOn = false;
 
 /** A sensible new name that is not one of the environments already listed. */
 function suggestedCreateName() {
@@ -2081,17 +2122,22 @@ async function pollCreate() {
 /** Sends one creation action and shows why it was refused, if it was. */
 async function actCreate(path, body) {
   createRefusal = null;
+  createClosedNoticeOn = false;
   const epoch = ++createEpoch;
   let answer = null;
   try {
     answer = await postCreate(path, body);
-    if (answer.ok && path === '/api/create/start') createAwaitingEnd = true;
+    if (answer.ok && (path === '/api/create/start' || path === '/api/create/resume')) createAwaitingEnd = true;
     if (epoch === createEpoch && !answer.ok) {
       createRefusal = answer.code;
+      createSettleTickFor = null;
       if (answer.code === 'busy') busyRefusedAt = ++pollSeq;
     }
   } catch {
-    if (epoch === createEpoch) createRefusal = 'no-connection';
+    if (epoch === createEpoch) {
+      createRefusal = 'no-connection';
+      createSettleTickFor = null;
+    }
     answer = null;
   }
   await pollCreate();
@@ -2111,10 +2157,29 @@ function createElapsedSeconds() {
  * next to each notice, keyed by the id in `data-run`); while the journal blocks a start the
  * notice stands alone. */
 function renderCreateRuns(t) {
-  const key = JSON.stringify([lang, create && create.unsettled, create && create.journalError, create && create.resumable]);
+  const unsettled = (create && create.unsettled) || null;
+  const resumable = (create && create.resumable) || [];
+  // The tick belongs to one run, state and installer warning: a change of any clears it, while a
+  // language change keeps it because the run and its state are the same.
+  const unsettledKey = unsettled ? `${unsettled.run}|${unsettled.state}|${unsettled.elevationUncertain}` : '';
+  if (unsettledKey !== createUnsettledKeySeen) {
+    createUnsettledKeySeen = unsettledKey;
+    createSettleTickFor = null;
+    if (!unsettled || (createSettleOpenFor && createSettleOpenFor !== unsettled.run)) createSettleOpenFor = null;
+  }
+  if (unsettled && !unsettled.canSettle && createSettleOpenFor === unsettled.run) {
+    createSettleOpenFor = null;
+    createSettleTickFor = null;
+  }
+  if (createSettleTickFor && (!unsettled || createSettleTickFor !== unsettled.run)) createSettleTickFor = null;
+  if (resumable.length <= 3) createResumableExpanded = false;
+  const key = JSON.stringify([lang, create && create.unsettled, create && create.journalError, resumable,
+    createSettleOpenFor, createSettleTickFor, createResumableExpanded]);
   if (key === createRunsKey && $('createRuns').childElementCount) return;
   createRunsKey = key;
   const box = $('createRuns');
+  const oldActive = box.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = oldActive ? oldActive.dataset.focusKey || oldActive.id : null;
   box.replaceChildren();
   if (!create) return;
   if (create.journalError) {
@@ -2124,31 +2189,162 @@ function renderCreateRuns(t) {
     notice.textContent = createJournalSentence(create.journalError.code);
     box.append(notice);
   }
-  if (create.unsettled) {
-    const run = create.unsettled;
-    const notice = document.createElement('p');
-    notice.className = 'notice warn';
-    notice.setAttribute('role', 'alert');
-    notice.dataset.run = run.run;
-    const stateSentence = run.elevationUncertain
+  if (unsettled) {
+    const card = document.createElement('div');
+    card.className = 'createCard createUnsettled';
+    card.dataset.run = unsettled.run;
+    card.setAttribute('role', 'group');
+    card.setAttribute('aria-label', t.createUnsettled(unsettled.distro));
+    const text = document.createElement('p');
+    text.className = 'createCardText';
+    const elevationSentence = unsettled.elevationUncertain &&
+      (unsettled.state === 'interrupted' || unsettled.state === 'pending-restart');
+    const stateSentence = elevationSentence
       ? t.createResultElevationAmbiguous
-      : (t.createResultStates[run.state] || t.createResultUnknownState);
-    notice.textContent = [t.createUnsettled(run.distro), stateSentence, t.createUnsettledBlock].join(' ');
-    box.append(notice);
+      : (t.createResultStates[unsettled.state] || t.createResultUnknownState);
+    const parts = [t.createUnsettled(unsettled.distro), stateSentence];
+    if (unsettled.needsRemoval) parts.push(t.createNeedsRemoval);
+    text.textContent = parts.join(' ');
+    card.append(text);
+    const canContinue = Boolean(unsettled.canResume && !unsettled.needsRemoval);
+    if (canContinue) {
+      const hint = document.createElement('p');
+      hint.className = 'createContinueHint';
+      const checksOnly = Boolean(unsettled.elevationUncertain || unsettled.state === 'pending-restart');
+      hint.textContent = checksOnly ? t.createContinueChecksOnly : t.createContinueGoesOn;
+      card.append(hint);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'row createCardActions';
+    if (canContinue) {
+      const cont = document.createElement('button');
+      cont.type = 'button';
+      cont.textContent = t.createContinue;
+      cont.dataset.createAction = 'continue-unsettled';
+      cont.dataset.run = unsettled.run;
+      cont.dataset.focusKey = `continue-unsettled:${unsettled.run}`;
+      actions.append(cont);
+    }
+    if (unsettled.canSettle) {
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.textContent = t.createCloseIt;
+      close.dataset.createAction = 'open-close';
+      close.dataset.run = unsettled.run;
+      close.dataset.focusKey = `close:${unsettled.run}`;
+      actions.append(close);
+    }
+    if (actions.childElementCount) card.append(actions);
+    if (unsettled.canSettle && createSettleOpenFor === unsettled.run) {
+      const confirm = document.createElement('div');
+      confirm.className = 'createSettleBox';
+      confirm.dataset.run = unsettled.run;
+      confirm.setAttribute('role', 'group');
+      confirm.setAttribute('aria-label', t.createCloseConfirmTitle);
+      const title = document.createElement('p');
+      title.className = 'createSettleTitle';
+      title.textContent = t.createCloseConfirmTitle;
+      confirm.append(title);
+      for (const sentence of [t.createCloseConfirmNoDelete, t.createCloseConfirmStays, t.createCloseConfirmNoResume]) {
+        const line = document.createElement('p');
+        line.textContent = sentence;
+        confirm.append(line);
+      }
+      if (unsettled.elevationUncertain) {
+        const warning = document.createElement('p');
+        warning.className = 'createSettleWarning';
+        warning.setAttribute('role', 'alert');
+        warning.textContent = t.createCloseElevationWarning;
+        confirm.append(warning);
+      }
+      const label = document.createElement('label');
+      label.className = 'confirm';
+      const tick = document.createElement('input');
+      tick.type = 'checkbox';
+      tick.dataset.createTick = unsettled.run;
+      tick.dataset.focusKey = `settle-tick:${unsettled.run}`;
+      tick.checked = createSettleTickFor === unsettled.run;
+      const tickText = document.createElement('span');
+      tickText.textContent = t.createCloseConfirmTick;
+      label.append(tick, tickText);
+      confirm.append(label);
+      const buttons = document.createElement('div');
+      buttons.className = 'row';
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.textContent = t.createCloseConfirmGo;
+      go.dataset.createAction = 'confirm-close';
+      go.dataset.run = unsettled.run;
+      go.dataset.focusKey = `settle-confirm:${unsettled.run}`;
+      go.disabled = createSettleTickFor !== unsettled.run;
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.textContent = t.createCloseConfirmBack;
+      back.dataset.createAction = 'cancel-close';
+      back.dataset.run = unsettled.run;
+      back.dataset.focusKey = `settle-cancel:${unsettled.run}`;
+      buttons.append(go, back);
+      confirm.append(buttons);
+      card.append(confirm);
+    }
+    box.append(card);
   }
-  for (const run of create.resumable || []) {
-    const notice = document.createElement('p');
-    notice.className = 'notice';
-    notice.setAttribute('role', 'note');
-    notice.dataset.run = run.run;
-    const step = t.createStepNames[run.step] || t.createUnknownStep;
-    const first = run.state === 'cancelled'
-      ? t.createResumableCancelled(run.distro, step)
-      : t.createResumablePartial(run.distro, step);
-    const parts = [first];
-    if (run.code) parts.push(createStepReasonWords(t, run.step, run.code));
-    notice.textContent = parts.join(' ');
-    box.append(notice);
+  if (resumable.length) {
+    const intro = document.createElement('p');
+    intro.className = 'createResumableIntro';
+    intro.textContent = t.createResumableIntro;
+    box.append(intro);
+    if (!unsettled) {
+      const hint = document.createElement('p');
+      hint.className = 'createContinueHint';
+      hint.textContent = t.createContinueGoesOn;
+      box.append(hint);
+    }
+    const ordered = resumable.slice().reverse();
+    const shown = createResumableExpanded ? ordered : ordered.slice(0, 3);
+    const list = document.createElement('ul');
+    list.className = 'createResumableList';
+    for (const run of shown) {
+      const item = document.createElement('li');
+      item.className = 'createResumableItem';
+      item.dataset.run = run.run;
+      const text = document.createElement('p');
+      text.className = 'createResumableText';
+      const step = t.createStepNames[run.step] || t.createUnknownStep;
+      const first = run.state === 'cancelled'
+        ? t.createResumableCancelled(run.distro, step)
+        : t.createResumablePartial(run.distro, step);
+      const parts = [first];
+      if (run.code) parts.push(createStepReasonWords(t, run.step, run.code));
+      text.textContent = parts.join(' ');
+      item.append(text);
+      if (!unsettled) {
+        const cont = document.createElement('button');
+        cont.type = 'button';
+        cont.textContent = t.createContinue;
+        cont.setAttribute('aria-label', `${t.createContinue}: ${run.distro}`);
+        cont.dataset.createAction = 'continue-resumable';
+        cont.dataset.run = run.run;
+        cont.dataset.focusKey = `continue-resumable:${run.run}`;
+        item.append(cont);
+      }
+      list.append(item);
+    }
+    box.append(list);
+    if (ordered.length > 3) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'createShowMore';
+      more.textContent = createResumableExpanded ? t.createShowLess : t.createShowMore;
+      more.dataset.createAction = 'toggle-resumable';
+      more.dataset.focusKey = 'resumable-toggle';
+      box.append(more);
+    }
+  }
+  if (focusKey) {
+    const target = Array.from(box.querySelectorAll('[data-focus-key]'))
+      .find((node) => node.dataset.focusKey === focusKey || node.id === focusKey);
+    if (target) target.focus();
   }
 }
 
@@ -2256,7 +2452,7 @@ function renderCreateResult(t) {
     stopped = touched.length ? touched[touched.length - 1] : null;
   }
   // The first uncertain attempt ends interrupted and a resumed one pending-restart.
-  const elevationAmbiguous = state !== 'done' &&
+  const elevationAmbiguous = (state === 'interrupted' || state === 'pending-restart') &&
     (finished.code === 'elevation-ambiguous' || Boolean(stopped && stopped.code === 'elevation-ambiguous'));
   let headline;
   let reason = '';
@@ -2297,6 +2493,7 @@ function renderCreateResult(t) {
 function renderCreate() {
   const t = TEXTS[lang];
   const readyPage = state.kind === 'ready';
+  const focused = $('create').contains(document.activeElement) ? document.activeElement : null;
   $('create').hidden = !readyPage;
   if (!readyPage) return;
   syncCreateNameSuggestion();
@@ -2324,7 +2521,7 @@ function renderCreate() {
   $('createResultBack').hidden = blockedByJournal;
   const freshFormNote = formView && create && create.freshPreviewRequired && create.phase === 'finished';
   say($('createFormNote'), freshFormNote ? `${t.createResultFresh} ${t.createResultFreshNote}` : '');
-  const focused = $('create').contains(document.activeElement) ? document.activeElement : null;
+  say($('createClosedNotice'), createClosedNoticeOn && formView && !blockedByJournal ? t.createClosedNotice : '');
   if (phase !== 'ready' || blockedByJournal) clearCreateConsent();
   if (planView) renderCreatePlan(t, create.preview, blockedByJournal);
   if (runView) renderCreateRun(t);
@@ -2341,7 +2538,8 @@ function renderCreate() {
     } else if (resultView) {
       $('createResultState').focus();
     } else if (errorPhase) {
-      $('createErrorBack').focus();
+      if (!blockedByJournal && !$('createErrorRow').hidden) $('createErrorBack').focus();
+      else $('createError').focus();
     } else if (planView) {
       ($('createGo').hidden ? $('createBack') : $('createPlanTitle')).focus();
     } else if (planningView) {
@@ -2355,6 +2553,7 @@ function renderCreate() {
 $('createName').addEventListener('input', () => {
   createNameTouched = true;
   createRefusal = null;
+  createClosedNoticeOn = false;
   clearCreateConsent();
   if (create && ['ready', 'finished', 'error'].includes(create.phase)) {
     createShowForm = true;
@@ -2437,6 +2636,116 @@ $('createResultBack').addEventListener('click', () => {
   createRefusal = null;
   createShowForm = true;
   renderCreate();
+});
+
+$('createRuns').addEventListener('change', (event) => {
+  const tick = event.target.closest('input[data-create-tick]');
+  if (!tick) return;
+  const runId = tick.dataset.createTick;
+  if (!create || !create.unsettled || create.unsettled.run !== runId) {
+    tick.checked = false;
+    return;
+  }
+  createSettleTickFor = tick.checked ? runId : null;
+  renderCreate();
+});
+
+$('createRuns').addEventListener('click', async (event) => {
+  const button = event.target.closest('button[data-create-action]');
+  if (!button || button.disabled || !create) return;
+  const action = button.dataset.createAction;
+  const runId = button.dataset.run;
+  if (action === 'open-close') {
+    if (!create.unsettled || create.unsettled.run !== runId || !create.unsettled.canSettle) return;
+    createSettleOpenFor = runId;
+    createSettleTickFor = null;
+    createRefusal = null;
+    renderCreate();
+    const tick = Array.from($('createRuns').querySelectorAll('input[data-create-tick]'))
+      .find((node) => node.dataset.createTick === runId);
+    if (tick) tick.focus();
+    return;
+  }
+  if (action === 'cancel-close') {
+    createSettleOpenFor = null;
+    createSettleTickFor = null;
+    renderCreate();
+    const close = Array.from($('createRuns').querySelectorAll('[data-focus-key]'))
+      .find((node) => node.dataset.focusKey === `close:${runId}`);
+    if (close) close.focus();
+    return;
+  }
+  if (action === 'toggle-resumable') {
+    createResumableExpanded = !createResumableExpanded;
+    renderCreate();
+    return;
+  }
+  if (action === 'continue-unsettled') {
+    const unsettled = create.unsettled;
+    if (!unsettled || unsettled.run !== runId || !unsettled.canResume || unsettled.needsRemoval) return;
+    if (createStarting) return;
+    createStarting = true;
+    createSettleOpenFor = null;
+    createSettleTickFor = null;
+    let answer = null;
+    try {
+      answer = await actCreate('/api/create/resume', { run: runId });
+    } finally {
+      createStarting = false;
+    }
+    // Only an accepted Continue leaves the form: a refused one must not show an old result.
+    if (answer && answer.ok) {
+      createShowForm = false;
+      createPlanKey = '';
+    }
+    renderCreate();
+    if (answer && answer.ok && create && create.phase === 'running') $('createRunStatus').focus();
+    return;
+  }
+  if (action === 'continue-resumable') {
+    if (create.unsettled) return;
+    if (!(create.resumable || []).some((run) => run.run === runId)) return;
+    if (createStarting) return;
+    createStarting = true;
+    let answer = null;
+    try {
+      answer = await actCreate('/api/create/resume', { run: runId });
+    } finally {
+      createStarting = false;
+    }
+    // Only an accepted Continue leaves the form: a refused one must not show an old result.
+    if (answer && answer.ok) {
+      createShowForm = false;
+      createPlanKey = '';
+    }
+    renderCreate();
+    if (answer && answer.ok && create && create.phase === 'running') $('createRunStatus').focus();
+    return;
+  }
+  if (action === 'confirm-close') {
+    const unsettled = create.unsettled;
+    if (!unsettled || unsettled.run !== runId || !unsettled.canSettle || createSettleTickFor !== runId) return;
+    if (createStarting) return;
+    createStarting = true;
+    let answer = null;
+    try {
+      answer = await actCreate('/api/create/settle', { run: runId, acknowledged: true });
+    } finally {
+      createStarting = false;
+    }
+    if (answer && answer.ok) {
+      createSettleOpenFor = null;
+      createSettleTickFor = null;
+      createClosedNoticeOn = true;
+      createShowForm = true;
+      createPlanKey = '';
+      createProgressKey = '';
+      renderCreate();
+      $('createName').focus();
+    } else {
+      renderCreate();
+    }
+  }
 });
 
 $('createFreshPreview').addEventListener('click', async () => {

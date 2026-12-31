@@ -34,6 +34,7 @@
   <section id="create" aria-labelledby="createTitle" hidden>
     <h2 id="createTitle" data-text="createTitle"></h2>
     <div id="createRuns"></div>
+    <p id="createClosedNotice" role="status" aria-live="polite" hidden></p>
     <div id="createForm" hidden>
       <label for="createName" data-text="createNameLabel"></label>
       <input type="text" id="createName" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="createNameHelp">
@@ -93,7 +94,7 @@
         <button type="button" id="createResultBack" data-text="createBack"></button>
       </div>
     </div>
-    <p id="createError" role="alert"></p>
+    <p id="createError" role="alert" tabindex="-1"></p>
     <div class="row" id="createErrorRow" hidden>
       <button type="button" id="createErrorBack" data-text="createBack"></button>
     </div>

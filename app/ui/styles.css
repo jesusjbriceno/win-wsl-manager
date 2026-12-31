@@ -111,14 +111,37 @@ label.confirm input { width: 18px; height: 18px; accent-color: var(--accent); }
 #createPlatformOnly { font-weight: 600; }
 #createProgress li { overflow-wrap: anywhere; }
 #createProgress li.failed, #createProgress li.waiting { border-color: var(--accent); }
-#createRuns .notice {
+#createRuns .notice, #createRuns .createCard, #createRuns .createResumableItem {
   margin: 8px 0; padding: 12px 16px; background: var(--surface);
   border: 1px solid var(--border); border-radius: 12px; overflow-wrap: anywhere;
 }
-#createRuns .notice.warn { border-color: var(--accent); font-weight: 600; }
+#createRuns .notice.warn, #createRuns .createCard.warn { border-color: var(--accent); font-weight: 600; }
+#createRuns .createCardText { margin: 0; }
+#createRuns .createContinueHint, #createRuns .createResumableIntro, #createRuns .createResumableText {
+  margin: 8px 0 0; color: var(--muted); overflow-wrap: anywhere;
+}
+#createRuns .createCardActions { margin-top: 10px; }
+#createRuns .createSettleBox {
+  margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--bg-2); overflow-wrap: anywhere;
+}
+#createRuns .createSettleBox p { margin: 0 0 6px; }
+#createRuns .createSettleTitle { font-weight: 600; }
+#createRuns .createSettleWarning {
+  margin: 8px 0; padding: 8px 10px; border: 1px solid var(--accent);
+  border-radius: 8px; color: var(--accent); font-weight: 600;
+}
+#createRuns .createResumableList { margin: 8px 0 0; }
+#createRuns .createResumableItem { display: block; }
+#createRuns .createResumableItem button { margin-top: 10px; }
+#createRuns .createShowMore { margin-top: 8px; }
+#createClosedNotice {
+  margin: 12px 0; padding: 10px 14px; border: 1px solid var(--ok);
+  border-radius: 10px; font-weight: 600; overflow-wrap: anywhere;
+}
 #createPlanRefusal, #createError { color: var(--accent); font-weight: 600; }
 #createPlanRefusal:empty, #createError:empty { display: none; }
-#createStart:disabled, #createPreview:disabled { opacity: 0.45; cursor: not-allowed; }
+#createStart:disabled, #createPreview:disabled, #createRuns button:disabled { opacity: 0.45; cursor: not-allowed; }
 #createCancelAccepted { font-weight: 600; }
 #createCloseWarning { font-weight: 600; }
 #createErrorRow { margin-top: 8px; }

@@ -1368,12 +1368,11 @@ fn finish_run(
                     item.code = Some(problem.code.clone());
                 }
             }
-            // Stopped between steps, without a problem: the next step never ran, so it is pending
-            // again. Engine errors never reach this arm; the one below marks their step.
-            if outcome.problems.is_empty() {
-                for item in progress.iter_mut().filter(|item| item.state == "started") {
-                    item.state = "pending";
-                }
+            // Problem steps are already failed or waiting above; any other leftover started step
+            // never ran to its end in this process, so it is pending again. Engine errors never
+            // reach this arm; the one below marks their step.
+            for item in progress.iter_mut().filter(|item| item.state == "started") {
+                item.state = "pending";
             }
             // A platform-only run leaves WSL ready and no distro: creating it needs a new
             // preview and consent (L147), whatever state the run came from.

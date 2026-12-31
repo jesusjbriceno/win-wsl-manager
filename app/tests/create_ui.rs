@@ -2374,6 +2374,41 @@ fn a_damaged_unrelated_journal_does_not_block_a_readable_unsettled_run() {
 }
 
 #[test]
+fn another_process_advancing_a_resumed_run_leaves_no_step_started() {
+    let f = fixture("resume-two-process-display");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let run = finished_run(&done);
+    assert!(done.contains("\"id\":\"linux-user\",\"state\":\"failed\",\"code\":\"command-failed\""), "{done}");
+    // Pause our resume before the engine opens the journal.
+    f.fake.fail_delivery();
+    let g = gate();
+    f.app.set_apply_gate(Some(g.clone()));
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    wait_started(&g);
+    // Another process advances the same run meanwhile: linux-user passes and wsl-conf fails.
+    let cancel = win_wsl_manager_engine::apply::Cancel::default();
+    let outcome = Executor::open(&f.journal)
+        .unwrap()
+        .resume_windows(&*f.fake, &run, GUEST_BYTES, &cancel, &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Partial, "{outcome:?}");
+    assert_eq!(outcome.problems.first().map(|problem| problem.step.as_str()), Some("wsl-conf"));
+    g.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished", "error"], 10);
+    f.app.set_apply_gate(None);
+    assert!(done.contains("\"state\":\"partial\""), "{done}");
+    assert!(done.contains("\"id\":\"wsl-conf\",\"state\":\"failed\",\"code\":\"guest-delivery\""), "{done}");
+    assert!(
+        done.contains("\"id\":\"linux-user\",\"state\":\"pending\",\"code\":null"),
+        "the step another process already checked stayed started: {done}"
+    );
+    assert!(!done.contains("\"id\":\"linux-user\",\"state\":\"started\""), "{done}");
+}
+
+#[test]
 fn a_running_resumed_step_shows_as_started() {
     let f = fixture("resume-shows-started");
     let shown = ready(&f.app, "wwm-lab");
