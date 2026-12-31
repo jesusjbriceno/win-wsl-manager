@@ -4330,6 +4330,15 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
           "the unsettled card was not redrawn")
     where = browser.evaluate("document.activeElement.className + '|' + document.activeElement.dataset.run")
     check(where == "createResumableItem|run-focus-b", f"a redraw dropped the focus of the card itself: {where}")
+    # The same for the card of the creation that blocks.
+    browser.evaluate("document.querySelector('#createRuns .createUnsettled').focus(); true")
+    control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "interrupted",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False})
+    check(browser.wait("create.unsettled.state === 'interrupted' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueGoesOn"),
+          "the unsettled card was not redrawn again")
+    where = browser.evaluate("document.activeElement.className + '|' + document.activeElement.dataset.run")
+    check(where == "createCard createUnsettled|run-focus-u", f"a redraw dropped the focus of the unsettled card: {where}")
     # A focused confirm button that turns disabled moves to the tick of its own card.
     control(browser, createResumable=[], createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U",
                                                           "state": "interrupted", "canResume": True,
