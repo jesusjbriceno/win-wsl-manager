@@ -1686,6 +1686,10 @@ impl Executor {
         let index_text = index.to_string();
         let code_text = os_code.map(|code| code.to_string()).unwrap_or_else(|| "-".to_string());
         journal.append(&["elevated", &index_text, state.label(), &code_text])?;
+        if state == ElevatedState::Dispatched {
+            // A previous attempt's exit code says nothing about this dispatch.
+            data.exits.remove(&(index, 0));
+        }
         data.elevated.insert(index, (state, os_code));
         Ok(())
     }
@@ -1822,6 +1826,10 @@ impl Executor {
                     } else {
                         Some(code.parse::<u32>().map_err(|_| corrupt())?)
                     };
+                    if state == ElevatedState::Dispatched {
+                        // Replay invalidates a stale exit from an earlier attempt.
+                        data.exits.remove(&(index, 0));
+                    }
                     data.elevated.insert(index, (state, code));
                 }
                 ["answer", index, kind, rest @ ..] => {

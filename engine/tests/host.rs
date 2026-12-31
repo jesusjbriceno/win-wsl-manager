@@ -1989,6 +1989,45 @@ fn ambiguous_elevated_failures_are_persisted_and_never_relaunch_after_reload() {
 }
 
 #[test]
+fn stale_nonzero_exit_never_allows_a_third_elevated_install() {
+    for (case, interruption) in [("timeout", false), ("interruption", true)] {
+        let (_temp, fake) = windows_platform_fake(&format!("stale-exit-{case}"));
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        fake.fail_next("platform");
+        let first = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(first.state, RunState::Partial, "{case}: first nonzero exit");
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{case}");
+        let run = first.run.unwrap();
+        *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(
+            Some(258),
+            "waiting for the elevated process timed out (error 258)",
+        ));
+        let error = executor
+            .resume_windows(&fake, &run, GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap_err();
+        assert_eq!(error.code, "elevation-ambiguous", "{case}");
+        assert_eq!(fake.0.elevation_calls.get(), 2, "{case}");
+        if interruption {
+            truncate_after(&state, &run, "elevated\t0\tdispatched", 2);
+        }
+        let reloaded = Executor::open(&state).unwrap();
+        for attempt in 0..2 {
+            let resumed = resume_native(&fake, &reloaded, &run);
+            assert_eq!(resumed.state, RunState::PendingRestart, "{case} attempt {attempt}");
+            assert_eq!(codes(&resumed), vec!["elevation-ambiguous"], "{case} attempt {attempt}");
+            assert_eq!(fake.0.elevation_calls.get(), 2, "{case} attempt {attempt}: no third installer");
+        }
+        fake.0.version_ok.set(true);
+        assert_eq!(resume_native(&fake, &reloaded, &run).state, RunState::Done, "{case}");
+        assert_eq!(fake.0.elevation_calls.get(), 2, "{case}: still no third installer");
+    }
+}
+
+#[test]
 fn interrupted_elevated_dispatch_is_persisted_ambiguous_and_only_rechecks() {
     let (_temp, fake) = windows_platform_fake("interrupted-elevated-dispatch");
     *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(
