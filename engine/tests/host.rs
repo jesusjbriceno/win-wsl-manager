@@ -2815,3 +2815,111 @@ fn removal_never_unregisters_when_the_registry_turns_bad_after_started() {
         assert!(!fake.wsl_commands().iter().any(|l| l.contains("--unregister")), "{kind}");
     }
 }
+
+#[test]
+fn unsettled_reports_the_exact_run_and_whether_elevation_may_still_be_running() {
+    let (_temp, fake) = windows_platform_fake("unsettled-ambiguous");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(Some(258), "timeout"));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let run = executor.runs().unwrap()[0].id.clone();
+    let unsettled = executor.unsettled().unwrap().expect("an unsettled run");
+    assert_eq!((unsettled.id.as_str(), unsettled.distro.as_str()), (run.as_str(), LAB));
+    assert_eq!(unsettled.state, RunState::Interrupted);
+    assert_eq!(unsettled.steps, ["wsl2"]);
+    assert!(unsettled.elevation_uncertain, "an ambiguous elevated install may still be running");
+
+    let (_temp, fake) = windows_platform_fake("unsettled-pending");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    let pending = executor.unsettled().unwrap().unwrap();
+    assert_eq!(pending.id, outcome.run.unwrap());
+    assert_eq!(pending.state, RunState::PendingRestart);
+    assert!(!pending.elevation_uncertain, "the installer exited");
+    executor.close(&pending.id).unwrap();
+    assert_eq!(executor.unsettled().unwrap(), None);
+
+    let (_temp, fake) = windows_platform_fake("unsettled-declined");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::not_launched(Some(1223), "declined"));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let declined = executor.unsettled().unwrap().unwrap();
+    assert_eq!(declined.state, RunState::Interrupted);
+    assert!(!declined.elevation_uncertain, "a declined elevation was definitely not launched");
+}
+
+#[test]
+fn apply_windows_created_reports_the_exact_new_run_even_on_failure() {
+    let (_temp, fake) = windows_fake("created-ok");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let mut seen = Vec::new();
+    let outcome = executor
+        .apply_windows_created(
+            &fake,
+            &Catalog::builtin(),
+            "wsl-base",
+            LAB,
+            &plan.plan_id(),
+            GUEST,
+            &Cancel::default(),
+            &mut |_| {},
+            &mut |id| seen.push(id.to_string()),
+        )
+        .unwrap();
+    assert_eq!(seen, vec![outcome.run.clone().unwrap()]);
+
+    let (_temp, fake) = windows_fake("created-refused");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let mut seen = Vec::new();
+    let error = executor
+        .apply_windows_created(
+            &fake,
+            &Catalog::builtin(),
+            "wsl-base",
+            LAB,
+            "wrong",
+            GUEST,
+            &Cancel::default(),
+            &mut |_| {},
+            &mut |id| seen.push(id.to_string()),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "authorization-stale");
+    assert!(seen.is_empty(), "no run was created");
+    assert!(executor.runs().unwrap().is_empty());
+
+    let (_temp, fake) = windows_platform_fake("created-error");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(Some(258), "timeout"));
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let mut seen = Vec::new();
+    let error = executor
+        .apply_windows_created(
+            &fake,
+            &Catalog::builtin(),
+            "wsl-base",
+            LAB,
+            &plan.plan_id(),
+            GUEST,
+            &Cancel::default(),
+            &mut |_| {},
+            &mut |id| seen.push(id.to_string()),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "elevation-ambiguous");
+    assert_eq!(seen, vec![executor.runs().unwrap()[0].id.clone()]);
+}

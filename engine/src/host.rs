@@ -746,6 +746,17 @@ pub struct RunInfo {
     pub distro: String,
 }
 
+/// An unsettled run from the host journal (D12): the exact run that blocks a new apply,
+/// with its recorded step ids and whether an elevated platform install may still be running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsettledRun {
+    pub id: String,
+    pub state: RunState,
+    pub distro: String,
+    pub steps: Vec<String>,
+    pub elevation_uncertain: bool,
+}
+
 /// Progress of the run, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -868,6 +879,26 @@ impl Executor {
         Ok(out)
     }
 
+    /// The first unsettled run (D12), if any, with its exact identity, step ids and whether
+    /// an elevated platform install may still be running.
+    pub fn unsettled(&self) -> Result<Option<UnsettledRun>> {
+        for id in self.store.run_ids()? {
+            if let Some(data) = self.load(&id).map_err(|error| named(&id, error))? {
+                if data.state.unsettled() {
+                    let elevation_uncertain = elevation_uncertain(&data);
+                    return Ok(Some(UnsettledRun {
+                        id,
+                        state: data.state,
+                        distro: data.distro,
+                        steps: data.steps.iter().map(|step| step.id.clone()).collect(),
+                        elevation_uncertain,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Runs a consented plan. Plans again with fresh detection first; refuses unless the plan id
     /// still matches and nothing stands in the way (D3). Everything is durable before the first
     /// command.
@@ -939,6 +970,24 @@ impl Executor {
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
     ) -> Result<Outcome> {
+        self.apply_windows_created(host, catalog, profile, name, plan_id, guest, cancel, observe, &mut |_| {})
+    }
+
+    /// Same as [`Executor::apply_windows`], and reports the exact run id it created to
+    /// `created` before executing any step (so a caller can name its own run even if the run
+    /// fails or panics). `created` is never called when no run was created.
+    pub fn apply_windows_created(
+        &self,
+        host: &dyn Host,
+        catalog: &Catalog,
+        profile: &str,
+        name: &str,
+        plan_id: &str,
+        guest: &[u8],
+        cancel: &Cancel,
+        observe: &mut dyn FnMut(&Event),
+        created: &mut dyn FnMut(&str),
+    ) -> Result<Outcome> {
         let _lock = self.store.lock()?;
         check_guest(guest)?;
         if let Some(run) = self.unsettled_run()? {
@@ -965,6 +1014,7 @@ impl Executor {
         self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)
             .map_err(|error| named(&id, error))?;
         let data = self.load(&id)?.ok_or_else(corrupt)?;
+        created(&id);
         self.execute(host, &id, data, journal, guest, cancel, observe).map_err(|error| named(&id, error))
     }
 
@@ -1882,6 +1932,17 @@ impl Executor {
 }
 
 const REGISTRY_UNREADABLE: &str = "registry-unreadable";
+
+/// True when an elevated platform install was dispatched, or its result is ambiguous, and no
+/// exit code has been recorded since: it may still be running.
+fn elevation_uncertain(data: &RunData) -> bool {
+    data.steps.iter().enumerate().any(|(index, step)| {
+        is_elevated_step(step)
+            && data.started.contains(&index)
+            && !data.exits.contains_key(&(index, 0))
+            && !matches!(data.elevated.get(&index).map(|(state, _)| *state), Some(ElevatedState::NotLaunched))
+    })
+}
 
 /// Says which execution an error belongs to, so the user can find it.
 fn named(run: &str, mut error: StoreError) -> StoreError {
