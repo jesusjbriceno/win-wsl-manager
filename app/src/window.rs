@@ -2,9 +2,9 @@
 //! file is only the Windows glue: the thread that draws the window, its close handling (V5,
 //! X9), the keep-awake switch (V4), the end-of-run notification with its tray icon and the
 //! taskbar flash (V9b, V9c, X11), the fixed drive list (V2) and the local time (V2). The
-//! backup's, the analysis' and the install's state machines and routes live in
-//! `backup_ui.rs`, `analysis_ui.rs` and `install_ui.rs`, tested on any system; they share
-//! one busy place, built here (W6, X8).
+//! backup's, the analysis', the install's and the creation preview's state machines and routes
+//! live in `backup_ui.rs`, `analysis_ui.rs`, `install_ui.rs` and `create_ui.rs`, tested on any
+//! system; they share one busy place, built here (W6, X8).
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -17,6 +17,7 @@ use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, WindowBuilder};
 use win_wsl_manager::analysis_ui::App as AnalysisApp;
 use win_wsl_manager::backup_ui::{App, Drive, Glue, Request, RunEnd};
+use win_wsl_manager::create_ui::App as CreateApp;
 use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
 use win_wsl_manager::{balloon_text, may_close, Busy, Notice};
 use win_wsl_manager_engine::host::{Host, RealHost};
@@ -309,9 +310,9 @@ pub fn open() -> Result<(), String> {
     // The folder of the executable may be read-only.
     let data = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("WinWslManager").join("window"));
     let mut context = WebContext::new(data);
-    // One host for both changing parts, and one busy place they share (W6): preparing,
-    // running and analysing are decided under one lock, so two requests at the same moment
-    // cannot both start.
+    // One host for every part, and one busy place they share (W6): preparing, running,
+    // analysing and previewing are decided under one lock, so two requests at the same
+    // moment cannot both start.
     let host: Arc<dyn Host + Send + Sync> = Arc::new(RealHost::default());
     let busy = Busy::shared();
     let app = Arc::new(App::with_busy(
@@ -331,14 +332,18 @@ pub fn open() -> Result<(), String> {
             notify: notify_closure(window_handle.clone(), tray_shown.clone(), Notice::Install),
         },
     ));
+    // The creation preview shares the same read-only host and busy place; it never executes.
+    let create_app = Arc::new(CreateApp::new(host.clone(), busy.clone()));
     let app_for_requests = app.clone();
     let analysis_for_requests = analysis_app.clone();
     let install_for_requests = install_app.clone();
+    let create_for_requests = create_app.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_asynchronous_custom_protocol("wwm".into(), move |_, request, responder| {
             let app = app_for_requests.clone();
             let analysis_app = analysis_for_requests.clone();
             let install_app = install_for_requests.clone();
+            let create_app = create_for_requests.clone();
             std::thread::spawn(move || {
                 let (parts, body) = request.into_parts();
                 let header = |name: &str| parts.headers.get(name).and_then(|value| value.to_str().ok());
@@ -349,12 +354,14 @@ pub fn open() -> Result<(), String> {
                     token: header("x-wwm-token"),
                     body: &body,
                 };
-                // The analysis and the install parts answer their own routes; everything else
-                // is the backup's and the read-only detection.
+                // The analysis, the install and the creation preview answer their own routes;
+                // everything else is the backup's and the read-only detection.
                 let answer = if parts.uri.path().starts_with("/api/analysis/") {
                     analysis_app.reply(request)
                 } else if parts.uri.path().starts_with("/api/install/") {
                     install_app.reply(request)
+                } else if parts.uri.path().starts_with("/api/create/") {
+                    create_app.reply(request)
                 } else {
                     app.reply(request)
                 };

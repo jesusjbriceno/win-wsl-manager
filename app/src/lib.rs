@@ -1,7 +1,8 @@
 //! What the window can ask for. Everything is embedded in the executable. The answers here are
-//! read-only; the three changing parts live in [`backup_ui`] (the copy of every distro),
-//! [`analysis_ui`] (the read-only analysis of one distro) and [`install_ui`] (installing
-//! what is missing, in the user's own terminal), and share one busy place.
+//! read-only; the other parts live in [`backup_ui`] (the copy of every distro),
+//! [`analysis_ui`] (the read-only analysis of one distro), [`install_ui`] (installing what is
+//! missing, in the user's own terminal) and [`create_ui`] (the read-only preview of a new
+//! distro), and share one busy place.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -11,14 +12,15 @@ use crate::backup_ui::RunEnd;
 
 pub mod analysis_ui;
 pub mod backup_ui;
+pub mod create_ui;
 #[cfg(windows)]
 pub mod embedded_guest;
 pub mod install_ui;
 
-/// The one busy place shared by the three changing parts — the backup, the analysis and the
-/// install (W6, X8): a request claims it under one lock, so two requests that arrive at the
-/// same moment cannot both start. Each changing part also keeps its own phase, but the claim
-/// is the final arbiter across all three.
+/// The one busy place shared by the four parts — the backup, the analysis, the install and
+/// the creation preview (W6, X8): a request claims it under one lock, so two requests that
+/// arrive at the same moment cannot both start. Each part also keeps its own phase, but the
+/// claim is the final arbiter across all four.
 pub struct Busy {
     owner: Mutex<Option<&'static str>>,
 }
@@ -29,8 +31,8 @@ impl Busy {
         Self { owner: Mutex::new(None) }
     }
 
-    /// One busy place shared by the three parts of the window: backup, analysis, install
-    /// (W6, X8).
+    /// One busy place shared by the four parts of the window: backup, analysis, install and
+    /// creation preview (W6, X8).
     pub fn shared() -> Arc<Self> {
         Arc::new(Self::new())
     }
