@@ -2923,3 +2923,155 @@ fn apply_windows_created_reports_the_exact_new_run_even_on_failure() {
     assert_eq!(error.code, "elevation-ambiguous");
     assert_eq!(seen, vec![executor.runs().unwrap()[0].id.clone()]);
 }
+
+#[test]
+fn cancelling_a_dispatched_platform_step_never_settles_the_run() {
+    // A clean elevated install left pending-restart: cancelling resume keeps it pending-restart.
+    let (_temp, fake) = windows_platform_fake("cancel-pending-restart");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    let run = outcome.run.unwrap();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let resumed = executor.resume_windows(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(codes(&resumed), vec!["pending-restart"]);
+    assert_eq!(fake.0.elevation_calls.get(), 1, "cancel never launches a second installer");
+    assert_eq!(executor.runs().unwrap()[0].state, RunState::PendingRestart);
+    assert_eq!(executor.unsettled().unwrap().unwrap().state, RunState::PendingRestart);
+
+    // An ambiguous elevated dispatch: cancelling resume keeps it pending-restart and uncertain.
+    let (_temp, fake) = windows_platform_fake("cancel-ambiguous");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::ambiguous(Some(258), "timeout"));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let run = executor.runs().unwrap()[0].id.clone();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let resumed = executor.resume_windows(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(codes(&resumed), vec!["elevation-ambiguous"]);
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+    assert_eq!(executor.runs().unwrap()[0].state, RunState::PendingRestart);
+    let unsettled = executor.unsettled().unwrap().unwrap();
+    assert_eq!(unsettled.state, RunState::PendingRestart);
+    assert!(unsettled.elevation_uncertain);
+
+    // A declined elevation was definitely not launched and may still end cancelled.
+    let (_temp, fake) = windows_platform_fake("cancel-declined");
+    *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::not_launched(Some(1223), "declined"));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap_err();
+    let run = executor.runs().unwrap()[0].id.clone();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let resumed = executor.resume_windows(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(resumed.state, RunState::Cancelled);
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+
+    // A platform command that exited nonzero may still end cancelled, never relaunched here.
+    let (_temp, fake) = windows_platform_fake("cancel-nonzero");
+    fake.fail_next("platform");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Partial);
+    let run = outcome.run.unwrap();
+    let calls = fake.0.elevation_calls.get();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let resumed = executor.resume_windows(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(resumed.state, RunState::Cancelled);
+    assert_eq!(fake.0.elevation_calls.get(), calls);
+}
+
+#[test]
+fn resumable_lists_partial_and_cancelled_runs_that_started_a_step() {
+    let (_temp, fake) = windows_fake("resumable-partial");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    fake.fail_next("delivery");
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Partial);
+    let run = outcome.run.unwrap();
+    let list = executor.resumable().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].id.as_str(), list[0].state, list[0].distro.as_str()), (run.as_str(), RunState::Partial, LAB));
+    assert_eq!(list[0].step.as_deref(), Some("wsl-conf"));
+    assert_eq!(list[0].code.as_deref(), Some("guest-delivery"));
+    assert!(list[0].checked.iter().any(|step| step == "linux-user"), "{:?}", list[0].checked);
+    assert!(list[0].steps.iter().any(|step| step == "wsl-conf"));
+    // close does not accept a partial run: the engine close contract is unchanged.
+    assert_eq!(executor.close(&run).unwrap_err().code, "not-closable");
+    // An unsettled query does not include partial runs.
+    assert_eq!(executor.unsettled().unwrap(), None);
+
+    // Cancelled before any step started: not resumable.
+    let (_temp, fake) = windows_fake("resumable-cancel-before");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Cancelled);
+    assert!(executor.resumable().unwrap().is_empty());
+
+    // A removed run is never resumable.
+    let (_temp, fake) = windows_fake("resumable-removed");
+    let executor = Executor::open(&_temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Done);
+    let run = outcome.run.unwrap();
+    let removal = executor.removal(&fake, &run).unwrap();
+    assert_eq!(apply_remove(&executor, &fake, &removal).state, RunState::Removed);
+    assert!(executor.resumable().unwrap().is_empty());
+}
+
+#[test]
+fn resumable_never_blames_a_step_that_passed_later() {
+    let (temp, fake) = windows_fake("resumable-stale-failure");
+    let executor = Executor::open(&temp.0.join("state")).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    fake.fail_next("delivery");
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    let run = outcome.run.unwrap();
+    let cancel = Cancel::default();
+    let resumed = executor
+        .resume_windows(&fake, &run, GUEST, &cancel, &mut |event| {
+            if *event == Event::Checked("wsl-conf".to_string()) {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert_eq!(resumed.state, RunState::Cancelled);
+    let list = executor.resumable().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].step.as_deref(), Some("distro-restart"));
+    assert_eq!(list[0].code, None);
+}

@@ -754,7 +754,26 @@ pub struct UnsettledRun {
     pub state: RunState,
     pub distro: String,
     pub steps: Vec<String>,
+    /// Step ids already checked when the journal was read.
+    pub checked: Vec<String>,
+    /// Step ids already skipped when the journal was read.
+    pub skipped: Vec<String>,
     pub elevation_uncertain: bool,
+}
+
+/// A partial or cancelled run that started at least one step and the engine can resume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumableRun {
+    pub id: String,
+    pub state: RunState,
+    pub distro: String,
+    /// The step where it stopped, when the journal shows it.
+    pub step: Option<String>,
+    /// The failure code where it stopped, when the journal has one.
+    pub code: Option<String>,
+    pub steps: Vec<String>,
+    pub checked: Vec<String>,
+    pub skipped: Vec<String>,
 }
 
 /// Progress of the run, in order.
@@ -779,6 +798,7 @@ struct RunData {
     started: BTreeSet<usize>,
     checked: BTreeSet<usize>,
     skipped: BTreeSet<usize>,
+    failed: Option<(usize, String)>,
     exits: BTreeMap<(usize, usize), i32>,
     answers: BTreeMap<usize, Answer>,
     elevated: BTreeMap<usize, (ElevatedState, Option<u32>)>,
@@ -886,17 +906,44 @@ impl Executor {
             if let Some(data) = self.load(&id).map_err(|error| named(&id, error))? {
                 if data.state.unsettled() {
                     let elevation_uncertain = elevation_uncertain(&data);
+                    let (steps, checked, skipped) = step_lists(&data);
                     return Ok(Some(UnsettledRun {
                         id,
                         state: data.state,
                         distro: data.distro,
-                        steps: data.steps.iter().map(|step| step.id.clone()).collect(),
+                        steps,
+                        checked,
+                        skipped,
                         elevation_uncertain,
                     }));
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Partial and cancelled runs that started a step and can still be resumed (D6, D8).
+    /// Runs that never started a step and removed runs are left out; `close` does not accept them.
+    pub fn resumable(&self) -> Result<Vec<ResumableRun>> {
+        let mut out = Vec::new();
+        for id in self.store.run_ids()? {
+            let Some(data) = self.load(&id).map_err(|error| named(&id, error))? else { continue };
+            if !matches!(data.state, RunState::Partial | RunState::Cancelled) || data.started.is_empty() {
+                continue;
+            }
+            if fingerprint(&data.steps) != data.steps_hash {
+                continue;
+            }
+            let (steps, checked, skipped) = step_lists(&data);
+            // A failure whose step passed in a later attempt no longer says where it stopped.
+            let failed = data.failed.as_ref().filter(|(index, _)| !data.checked.contains(index));
+            let (step, code) = match failed {
+                Some((index, code)) => (data.steps.get(*index).map(|step| step.id.clone()), Some(code.clone())),
+                None => (first_unfinished(&data), None),
+            };
+            out.push(ResumableRun { id, state: data.state, distro: data.distro, step, code, steps, checked, skipped });
+        }
+        Ok(out)
     }
 
     /// Runs a consented plan. Plans again with fresh detection first; refuses unless the plan id
@@ -1305,6 +1352,23 @@ impl Executor {
         let installing = data.steps.iter().position(|step| step.id == "distro");
         if unseen && data.owned.is_none() && installing.is_some_and(|index| data.started.contains(&index)) {
             state = RunState::Uncertain;
+        }
+        // One rule for every exit path: a platform step that was dispatched and whose check has
+        // not passed (exit 0 waiting for restart, or uncertain elevation) keeps the run
+        // pending-restart; cancel, errors or early stops never settle it.
+        if let Some(waiting) = waiting_platform(&data) {
+            if waiting.ambiguous
+                && !matches!(data.elevated.get(&waiting.index).map(|(state, _)| *state), Some(ElevatedState::Ambiguous))
+            {
+                self.record_elevated(waiting.index, &mut data, &mut journal, ElevatedState::Ambiguous, None)?;
+            }
+            state = RunState::PendingRestart;
+            let step_id = data.steps[waiting.index].id.clone();
+            if !problems.iter().any(|problem| problem.step == step_id) {
+                journal.append(&["failed", &waiting.index.to_string(), waiting.code, &now_ms().to_string()])?;
+                observe(&Event::Failed(step_id.clone(), waiting.code.to_string()));
+                problems.push(Problem { step: step_id, code: waiting.code.to_string() });
+            }
         }
         journal.append(&["end", state.label(), &now_ms().to_string()])?;
         Ok(Outcome { state, run: Some(id.to_string()), problems })
@@ -1908,8 +1972,8 @@ impl Executor {
                 ["skipped", index, _] => {
                     data.skipped.insert(number(index)?);
                 }
-                ["failed", index, _, _] => {
-                    number(index)?;
+                ["failed", index, code, _] => {
+                    data.failed = Some((number(index)?, code.to_string()));
                 }
                 // The state holds until the matching `end`, so a crash in between is visible.
                 ["resume", _] => data.state = RunState::Interrupted,
@@ -1932,6 +1996,54 @@ impl Executor {
 }
 
 const REGISTRY_UNREADABLE: &str = "registry-unreadable";
+
+/// Step ids of a run, with those already checked and skipped.
+fn step_lists(data: &RunData) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let id_at = |index: &usize| data.steps.get(*index).map(|step| step.id.clone());
+    let steps = data.steps.iter().map(|step| step.id.clone()).collect();
+    let checked = data.checked.iter().filter_map(id_at).collect();
+    let skipped = data.skipped.iter().filter_map(id_at).collect();
+    (steps, checked, skipped)
+}
+
+/// First step the journal does not record as finished; used when no failure code was recorded.
+fn first_unfinished(data: &RunData) -> Option<String> {
+    (0..data.steps.len())
+        .find(|index| !data.checked.contains(index) && !data.skipped.contains(index))
+        .map(|index| data.steps[index].id.clone())
+}
+
+struct PlatformWait {
+    index: usize,
+    code: &'static str,
+    ambiguous: bool,
+}
+
+/// A platform step (the exact platform install) that was started and not checked, with an exit
+/// code 0 waiting for restart or an uncertain elevation. A declined/not-launched or nonzero
+/// exit may still end cancelled.
+fn waiting_platform(data: &RunData) -> Option<PlatformWait> {
+    for (index, step) in data.steps.iter().enumerate() {
+        if !(step.id == "wsl2" || is_elevated_step(step))
+            || data.checked.contains(&index)
+            || !data.started.contains(&index)
+        {
+            continue;
+        }
+        match data.exits.get(&(index, 0)) {
+            Some(0) => return Some(PlatformWait { index, code: "pending-restart", ambiguous: false }),
+            Some(_) => continue,
+            None if is_elevated_step(step) => {
+                if matches!(data.elevated.get(&index).map(|(state, _)| *state), Some(ElevatedState::NotLaunched)) {
+                    continue;
+                }
+                return Some(PlatformWait { index, code: "elevation-ambiguous", ambiguous: true });
+            }
+            None => return Some(PlatformWait { index, code: "pending-restart", ambiguous: false }),
+        }
+    }
+    None
+}
 
 /// True when an elevated platform install was dispatched, or its result is ambiguous, and no
 /// exit code has been recorded since: it may still be running.

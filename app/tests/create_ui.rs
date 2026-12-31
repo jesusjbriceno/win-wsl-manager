@@ -153,6 +153,11 @@ impl Fake {
         self
     }
 
+    fn delivery_works(&self) -> &Self {
+        self.0.lock().unwrap().fail_delivery = false;
+        self
+    }
+
     fn wsl_ready(&self) -> &Self {
         let mut inner = self.0.lock().unwrap();
         inner.installed = true;
@@ -654,6 +659,12 @@ fn unsettled_json(json: &str) -> String {
     let at = json.find("\"unsettled\":").expect("state carries unsettled");
     let rest = &json[at..];
     rest[..rest.find(",\"journalError\":").unwrap_or(rest.len())].to_string()
+}
+
+fn resumable_json(json: &str) -> String {
+    let at = json.find("\"resumable\":").expect("state carries resumable");
+    let rest = &json[at..];
+    rest[..rest.find(",\"freshPreviewRequired\":").unwrap_or(rest.len())].to_string()
 }
 
 fn craft_unsettled(journal: &Path) {
@@ -1798,7 +1809,10 @@ fn closing_busy_cancel_and_spawn_failure_during_resume_follow_the_start_rules() 
     assert!(get(&f.app).1.contains("\"cancelRequested\":true"));
     resume_gate.1.store(true, Ordering::SeqCst);
     let done = poll(&f.app, &["finished", "error"], 10);
-    assert!(done.contains("\"state\":\"cancelled\""), "cancel acts between steps: {done}");
+    assert!(
+        done.contains("\"state\":\"pending-restart\""),
+        "cancel never settles a dispatched platform step: {done}"
+    );
     assert!(f.busy.claim("backup"));
     f.busy.release("backup");
 
@@ -2073,4 +2087,206 @@ fn waiting_for_a_restart_is_not_shown_as_a_failed_step() {
     assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
     let done = poll(&f.app, &["finished", "error"], 10);
     assert!(done.contains(waiting), "{done}");
+}
+
+
+#[test]
+fn cancelling_an_uncertain_resume_never_drops_the_run() {
+    for (ambiguous, use_gate) in [(true, true), (false, true), (true, false), (false, false)] {
+        let name = format!("cancel-resume-{ambiguous}-{use_gate}");
+        let f = fixture(&name);
+        f.fake.missing_wsl();
+        if ambiguous {
+            f.fake.elevated_error(ElevatedError::ambiguous(Some(258), "SECRET_RAW_ELEVATION detail"));
+        }
+        let shown = ready(&f.app, "wwm-lab");
+        assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+        let done = poll(&f.app, &["finished", "error"], 10);
+        let finished = &done[done.find("\"finished\":").unwrap()..];
+        let run = field(finished, "run").expect("run id");
+        assert_eq!(f.fake.elevated_calls(), 1);
+        let g = gate();
+        if use_gate {
+            f.app.set_apply_gate(Some(g.clone()));
+        }
+        assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+        if use_gate {
+            wait_started(&g);
+        }
+        let answer = cancel(&f.app).1;
+        assert!(answer == "{\"ok\":true,\"requested\":true}" || answer == "{\"ok\":true,\"requested\":false}", "{answer}");
+        if use_gate {
+            g.1.store(true, Ordering::SeqCst);
+        }
+        let done = poll(&f.app, &["finished", "error"], 10);
+        assert!(!done.contains("\"state\":\"cancelled\""), "{ambiguous}/{use_gate}: {done}");
+        assert!(done.contains("\"state\":\"pending-restart\""), "{ambiguous}/{use_gate}: {done}");
+        let (_, json) = get(&f.app);
+        let unsettled = unsettled_json(&json);
+        assert!(unsettled.contains(&format!("\"run\":\"{run}\"")), "{ambiguous}/{use_gate}: {json}");
+        assert!(unsettled.contains("\"state\":\"pending-restart\""), "{ambiguous}/{use_gate}: {json}");
+        assert!(unsettled.contains(&format!("\"elevationUncertain\":{ambiguous}")), "{ambiguous}/{use_gate}: {json}");
+        let next = ready(&f.app, "next-lab");
+        let next_id = plan_id(&next);
+        let probes = f.fake.probes().len();
+        let mutations = f.fake.mutations().len();
+        assert_eq!(
+            start_plan(&f.app, &next_id).1,
+            "{\"ok\":false,\"code\":\"unfinished-run\"}",
+            "{ambiguous}/{use_gate}"
+        );
+        assert_eq!(f.fake.probes().len(), probes);
+        assert_eq!(f.fake.mutations().len(), mutations);
+        assert_eq!(f.fake.elevated_calls(), 1, "{ambiguous}/{use_gate}: second installer");
+    }
+}
+
+#[test]
+fn a_partial_run_can_be_resumed_from_the_window() {
+    let f = fixture("partial-resume");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_delivery();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    let run = field(finished, "run").expect("run id");
+    assert!(finished.contains("\"state\":\"partial\""), "{done}");
+    assert!(finished.contains("\"code\":\"guest-delivery\""), "{done}");
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"unsettled\":null"), "{json}");
+    let resumable = resumable_json(&json);
+    assert!(resumable.contains(&format!("\"run\":\"{run}\"")), "{json}");
+    assert!(resumable.contains("\"distro\":\"wwm-lab\""), "{json}");
+    assert!(resumable.contains("\"state\":\"partial\""), "{json}");
+    assert!(resumable.contains("\"step\":\"wsl-conf\""), "{json}");
+    assert!(resumable.contains("\"code\":\"guest-delivery\""), "{json}");
+    // While an unsettled run exists, only that one can be resumed.
+    let other = "run-9999999999999-8-8";
+    craft_unsettled_as(&f.journal, other);
+    let (_, json) = get(&f.app);
+    assert!(unsettled_json(&json).contains(other), "{json}");
+    assert!(resumable_json(&json).contains(&run), "{json}");
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":false,\"code\":\"not-unsettled\"}");
+    assert_eq!(settle_run(&f.app, other, true).1, "{\"ok\":true}");
+    // close does not accept partial runs, so settle refuses them (engine close unchanged).
+    assert_eq!(settle_run(&f.app, &run, true).1, "{\"ok\":false,\"code\":\"not-unsettled\"}");
+    f.fake.delivery_works();
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let finished = &done[done.find("\"finished\":").unwrap()..];
+    assert!(finished.contains("\"state\":\"done\""), "{done}");
+    assert_eq!(field(finished, "run").as_deref(), Some(run.as_str()), "{done}");
+    assert_eq!(f.fake.delivered(), GUEST_BYTES);
+    let (_, json) = get(&f.app);
+    assert!(resumable_json(&json).contains("[]"), "{json}");
+}
+
+#[test]
+fn resuming_keeps_completed_steps_checked_not_pending() {
+    let f = fixture("resume-progress");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    let run = field(&done[done.find("\"finished\":").unwrap()..], "run").expect("run id");
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
+    assert!(done.contains("\"id\":\"wsl2\",\"state\":\"checked\""), "{done}");
+    assert!(done.contains("\"id\":\"distro\",\"state\":\"checked\""), "{done}");
+    assert!(!done.contains("\"state\":\"pending\""), "completed steps stayed pending: {done}");
+}
+
+#[test]
+fn engine_errors_mark_the_started_step_failed_and_elevation_ambiguous_waiting() {
+    let f = fixture("error-progress");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(
+        done.contains("\"id\":\"linux-user\",\"state\":\"failed\",\"code\":\"command-failed\""),
+        "{done}"
+    );
+    assert!(!done.contains("\"id\":\"linux-user\",\"state\":\"started\""), "{done}");
+
+    let f = fixture("ambiguous-progress");
+    f.fake.missing_wsl();
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.elevated_error(ElevatedError::ambiguous(Some(258), "SECRET_RAW_ELEVATION detail"));
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(
+        done.contains("\"id\":\"wsl2\",\"state\":\"waiting\",\"code\":\"elevation-ambiguous\""),
+        "{done}"
+    );
+    assert!(!done.contains("\"id\":\"wsl2\",\"state\":\"failed\""), "{done}");
+    assert!(!done.contains("SECRET_RAW"), "{done}");
+}
+
+#[test]
+fn a_run_held_by_another_process_shows_interrupted_and_resume_answers_locked() {
+    let f = fixture("locked-run");
+    craft_unsettled(&f.journal);
+    let run = "run-0000000000000-0-0";
+    let held = Store::open(&f.journal).unwrap().lock().unwrap();
+    let (_, json) = get(&f.app);
+    let unsettled = unsettled_json(&json);
+    assert!(unsettled.contains("\"state\":\"interrupted\""), "{json}");
+    assert_eq!(resume_run(&f.app, run).1, "{\"ok\":true}");
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"phase\":\"finished\""), "{done}");
+    assert!(done.contains("\"code\":\"locked\""), "{done}");
+    drop(held);
+}
+
+
+#[test]
+fn settle_refuses_closing_while_in_progress_and_panic_releases_busy_and_transition() {
+    let f = fixture("settle-gate");
+    craft_unsettled(&f.journal);
+    let run = "run-0000000000000-0-0";
+    let gate = gate();
+    f.app.set_settle_gate(Some(gate.clone()));
+    let app = f.app.clone();
+    let handle = std::thread::spawn(move || settle_run(&app, run, true).1);
+    wait_started(&gate);
+    assert!(!may_close(&f.backup, &f.install, &f.app), "window closed while settle was in progress");
+    assert!(!f.busy.claim("backup"), "Busy free while settle was in progress");
+    gate.1.store(true, Ordering::SeqCst);
+    assert_eq!(handle.join().unwrap(), "{\"ok\":true}");
+    f.app.set_settle_gate(None);
+    assert!(f.app.request_close());
+
+    let f = fixture("settle-panic");
+    craft_unsettled(&f.journal);
+    let run = "run-0000000000000-0-0";
+    let path = run_journal(&f, run);
+    let before = fs::read(&path).unwrap();
+    f.app.set_settle_panic(true);
+    let answer = settle_run(&f.app, run, true).1;
+    assert_eq!(answer, "{\"ok\":false,\"code\":\"internal-error\"}");
+    assert!(!answer.contains("SECRET_RAW"), "{answer}");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(f.busy.claim("backup"), "Busy stayed claimed after settle panic");
+    f.busy.release("backup");
+    assert!(f.app.request_close(), "transitioning stayed set after settle panic");
+}
+
+
+#[test]
+fn state_never_shows_our_own_running_run_as_unsettled() {
+    let f = fixture("state-own-running");
+    let shown = ready(&f.app, "wwm-lab");
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    wait_started(&g);
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"phase\":\"running\""), "{json}");
+    assert_eq!(unsettled_json(&json), "\"unsettled\":null");
+    assert!(resumable_json(&json).starts_with("\"resumable\":[]"), "{json}");
+    g.1.store(true, Ordering::SeqCst);
+    let done = poll(&f.app, &["finished", "error"], 10);
+    assert!(done.contains("\"state\":\"done\""), "{done}");
 }

@@ -3,11 +3,15 @@
 //! a fake host; the Windows glue (`window.rs`) injects the embedded guest bytes and the
 //! engine's normal host journal folder and shares the busy place and close handling.
 //!
-//! `GET /api/create/state` is read-only and needs no guard. It also reports the unsettled run
-//! from the host journal, if any: its id, distro, `RunState`, whether resume or settle apply,
-//! whether removal is needed and whether an elevated install may still be running. Journal
-//! reads happen outside the shared state lock and are cached between frequent polls, while a
-//! damaged journal answers a stable `journalError` code instead of "nothing pending".
+//! `GET /api/create/state` is read-only and needs no guard. One response comes from one moment
+//! (a phase change during the journal read retries it). It reports the unsettled run, if any
+//! (`run`, `distro`, `state`, `canResume`, `canSettle`, `needsRemoval`, `elevationUncertain`),
+//! a separate `resumable` list of partial or cancelled runs that started a step (`run`,
+//! `distro`, `state`, `step`, `code`), `journalError` with stable codes such as
+//! `journal-corrupt`, and `freshPreviewRequired`. Our own running run is never reported as
+//! unsettled. Journal reads happen outside the shared state lock and frequent polls reuse a
+//! fingerprint cache; a run held by another process shows as interrupted and resume answers
+//! `locked`.
 //!
 //! `POST /api/create/preview`, `POST /api/create/start`, `POST /api/create/cancel`,
 //! `POST /api/create/resume` and `POST /api/create/settle` are guarded like the install part:
@@ -32,19 +36,23 @@
 //! refusals happen before claiming Busy or changing state. It calls
 //! `Executor::apply_windows_created` with the stored name, fixed profile and plan id, the
 //! injected guest bytes and the injected journal folder, so it names only the exact run the
-//! engine created. `resume` accepts only the reported unsettled run and calls
-//! `Executor::resume_windows` with the injected guest (never the generic resume); a run
-//! waiting for removal is refused with `not-resumable`. `settle` requires
-//! `acknowledged: true` and calls `Executor::close`, never touching a distro. Both run on
-//! their own threads under the same Busy, progress, cancel, panic, spawn-failure and close
-//! rules as start; a thread that cannot start restores the phase and frees Busy. When a
-//! run that only prepared WSL finishes done, the state says `freshPreviewRequired`: creating the
-//! distro needs a new preview and a new `planId`. A step that waits for a restart shows
-//! `waiting`, not `failed`. A run lives on its own thread; the state
-//! shows `running` with per-step progress from `Event`, then `finished` with the run id,
-//! `RunState`, stable code and the final progress (including any failed step), or `error`
-//! with a stable code. `cancel` only sets the engine's between-steps cancel and reports that
-//! the request was accepted. Closing the window is refused while a creation or resume runs.
+//! engine created. `resume` accepts the reported unsettled run or a run from `resumable`, but
+//! while an unsettled run exists only that one; it calls `Executor::resume_windows` with the
+//! injected guest (never the generic resume), refuses a run waiting for removal with
+//! `not-resumable`, and initializes already checked or skipped steps so they never show as
+//! pending. `resume` runs on its own thread under the same Busy, progress, cancel, panic,
+//! spawn-failure and close rules as start. `settle` requires `acknowledged: true` and calls
+//! `Executor::close` synchronously on the request thread, never touching a distro; it claims
+//! Busy, refuses closing while in progress, and catches a panic so Busy and transitioning are
+//! always released. `Executor::close` accepts only unsettled runs, not partial or cancelled
+//! ones, so settle refuses those with `not-unsettled` and they remain resumable. When a run
+//! that only prepared WSL finishes done, whatever state it came from, nothing continues by
+//! itself: the state says `freshPreviewRequired` and creating the distro needs a new preview
+//! and a new `planId`. Progress keeps the final step states; a step that waits for a restart
+//! or an uncertain elevation shows `waiting`, never flashing `failed`, and an engine error
+//! marks the started step `failed` with its code. `cancel` only sets the engine's
+//! between-steps cancel: a dispatched platform step whose check has not passed keeps the run
+//! `pending-restart`. Closing the window is refused while a creation, resume or settle runs.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -54,7 +62,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use win_wsl_manager_engine::apply::Cancel;
-use win_wsl_manager_engine::host::{preview_windows, Event, Executor, Host, Outcome, RunState, UnsettledRun};
+use win_wsl_manager_engine::host::{preview_windows, Event, Executor, Host, Outcome, ResumableRun, RunState, UnsettledRun};
 use win_wsl_manager_engine::store::StoreError;
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{self, Preparation};
@@ -227,13 +235,28 @@ struct Shared {
     transitioning: bool,
     /// Set when a run that only prepared WSL finishes done; cleared when a fresh preview is ready.
     fresh_preview_required: bool,
+    /// Incremented on every phase/journal-changing action so a state reply never mixes moments.
+    epoch: u64,
+}
+
+/// The resumable and unsettled runs from one journal read.
+#[derive(Clone)]
+struct JournalState {
+    unsettled: Option<UnsettledRun>,
+    resumable: Vec<ResumableRun>,
+}
+
+impl JournalState {
+    fn empty() -> Self {
+        Self { unsettled: None, resumable: Vec::new() }
+    }
 }
 
 /// A cached journal scan, reused by frequent polls. Never read while holding `shared`.
 struct JournalSnapshot {
     signature: u64,
     scanned_at: Instant,
-    result: Result<Option<UnsettledRun>, String>,
+    result: Result<JournalState, String>,
 }
 
 struct JournalCache {
@@ -280,16 +303,24 @@ fn journal_signature(journal: &Path) -> u64 {
     hasher.finish()
 }
 
-/// Reads the journal outside every app lock. A missing runs folder is simply no unsettled run;
+/// Reads the journal outside every app lock. A missing runs folder is simply no pending runs;
 /// any unreadable or damaged journal is a stable error code, never "nothing pending".
-fn read_journal(journal: &Path) -> Result<Option<UnsettledRun>, String> {
+fn read_journal(journal: &Path) -> Result<JournalState, String> {
     match fs::metadata(journal.join("runs")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(JournalState::empty()),
         _ => {}
     }
-    Executor::open(journal)
-        .and_then(|executor| executor.unsettled())
-        .map_err(|error| error.code.to_string())
+    let executor = Executor::open(journal).map_err(|error| error.code.to_string())?;
+    let unsettled = executor.unsettled().map_err(|error| error.code.to_string())?;
+    let resumable = executor.resumable().map_err(|error| error.code.to_string())?;
+    Ok(JournalState { unsettled, resumable })
+}
+
+/// Drops the cached journal scan; every state-changing action uses this one helper.
+fn invalidate_cache(cache: &Mutex<JournalCache>) {
+    let mut cache = lock_cache(cache);
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.snapshot = None;
 }
 
 /// The state is replaced whole, so a poisoned lock must not take the window down with it.
@@ -522,6 +553,10 @@ pub struct App {
     /// Test seam: when set, a started run pauses before applying so tests can change the
     /// journal deterministically.
     apply_gate: Mutex<Option<Arc<(AtomicBool, AtomicBool)>>>,
+    /// Test seam: pauses settle after it claims Busy and before calling the engine.
+    settle_gate: Mutex<Option<Arc<(AtomicBool, AtomicBool)>>>,
+    /// Test seam: makes the next settle panic inside the caught close call.
+    settle_panic: Arc<AtomicBool>,
 }
 
 impl App {
@@ -543,6 +578,7 @@ impl App {
                 closing: false,
                 transitioning: false,
                 fresh_preview_required: false,
+                epoch: 0,
             })),
             guest,
             journal,
@@ -550,6 +586,8 @@ impl App {
             journal_scan: Arc::new(Mutex::new(())),
             fail_spawn: Arc::new(AtomicBool::new(false)),
             apply_gate: Mutex::new(None),
+            settle_gate: Mutex::new(None),
+            settle_panic: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -563,16 +601,24 @@ impl App {
         *self.apply_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
     }
 
+    /// Test seam: pauses settle after claiming Busy and before calling the engine.
+    pub fn set_settle_gate(&self, gate: Option<Arc<(AtomicBool, AtomicBool)>>) {
+        *self.settle_gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
+    }
+
+    /// Test seam: makes the next settle panic inside the caught close call.
+    pub fn set_settle_panic(&self, panics: bool) {
+        self.settle_panic.store(panics, Ordering::SeqCst);
+    }
+
     /// Drops the cached journal scan so the next read looks again.
     fn invalidate_journal(&self) {
-        let mut cache = lock_cache(&self.journal_cache);
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.snapshot = None;
+        invalidate_cache(&self.journal_cache);
     }
 
     /// Cached journal view for frequent polls; disk access happens outside `shared` and outside
     /// the cache lock.
-    fn journal_view(&self) -> Result<Option<UnsettledRun>, String> {
+    fn journal_view(&self) -> Result<JournalState, String> {
         let Some(journal) = self.journal.clone() else { return Err("no-state-folder".to_string()) };
         let signature = journal_signature(&journal);
         {
@@ -604,7 +650,7 @@ impl App {
     }
 
     /// Forces a fresh journal read before a changing action, outside every shared lock.
-    fn journal_fresh(&self) -> Result<Option<UnsettledRun>, String> {
+    fn journal_fresh(&self) -> Result<JournalState, String> {
         let Some(journal) = self.journal.clone() else { return Err("no-state-folder".to_string()) };
         let _scan = self.journal_scan.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let generation = lock_cache(&self.journal_cache).generation;
@@ -617,19 +663,19 @@ impl App {
         result
     }
 
-    /// True when the window may close now; a running creation refuses it.
+    /// True when the window may close now; a running creation, resume or an in-progress
+    /// settle refuses it.
     pub fn request_close(&self) -> bool {
         let mut state = lock(&self.shared);
-        match &mut state.phase {
-            Phase::Running { close_requested, .. } => {
-                *close_requested = true;
-                false
-            }
-            _ => {
-                state.closing = true;
-                true
-            }
+        if let Phase::Running { close_requested, .. } = &mut state.phase {
+            *close_requested = true;
+            return false;
         }
+        if state.transitioning {
+            return false;
+        }
+        state.closing = true;
+        true
     }
 
     /// Takes back an accepted close when a later part refuses it, so this part does not stay
@@ -702,6 +748,7 @@ impl App {
         }
         let previous = std::mem::replace(&mut state.phase, Phase::Planning);
         state.busy_claimed = true;
+        state.epoch = state.epoch.wrapping_add(1);
         drop(state);
         let host = self.host.clone();
         let shared = self.shared.clone();
@@ -721,6 +768,7 @@ impl App {
                 state.fresh_preview_required = false;
             }
             state.phase = next;
+            state.epoch = state.epoch.wrapping_add(1);
             if state.busy_claimed {
                 state.busy_claimed = false;
                 busy.release(BUSY_OWNER);
@@ -731,6 +779,7 @@ impl App {
             let mut state = lock(&self.shared);
             state.phase = previous;
             state.busy_claimed = false;
+            state.epoch = state.epoch.wrapping_add(1);
             drop(state);
             self.busy.release(BUSY_OWNER);
             return json_code("internal-error");
@@ -788,11 +837,11 @@ impl App {
                 lock(&self.shared).transitioning = false;
                 return json_code(&code);
             }
-            Ok(Some(_)) => {
+            Ok(journal) if journal.unsettled.is_some() => {
                 lock(&self.shared).transitioning = false;
                 return json_code("unfinished-run");
             }
-            Ok(None) => {}
+            Ok(_) => {}
         }
         let cancel = Arc::new(Cancel::default());
         let previous = {
@@ -816,6 +865,7 @@ impl App {
             );
             state.busy_claimed = true;
             state.transitioning = false;
+            state.epoch = state.epoch.wrapping_add(1);
             previous
         };
         let host = self.host.clone();
@@ -852,6 +902,7 @@ impl App {
             let mut state = lock(&self.shared);
             state.phase = previous;
             state.busy_claimed = false;
+            state.epoch = state.epoch.wrapping_add(1);
             drop(state);
             self.busy.release(BUSY_OWNER);
             return json_code("internal-error");
@@ -886,26 +937,30 @@ impl App {
             lock(&self.shared).transitioning = false;
             return json_code("no-state-folder");
         };
-        let unsettled = match self.journal_fresh() {
+        let journal_state = match self.journal_fresh() {
             Err(code) => {
                 lock(&self.shared).transitioning = false;
                 return json_code(&code);
             }
-            Ok(None) => {
+            Ok(journal) => journal,
+        };
+        let (steps, checked, skipped) = if let Some(run) = journal_state.unsettled {
+            if run.id != run_id {
                 lock(&self.shared).transitioning = false;
                 return json_code("not-unsettled");
             }
-            Ok(Some(run)) if run.id != run_id => {
-                lock(&self.shared).transitioning = false;
-                return json_code("not-unsettled");
-            }
-            Ok(Some(run)) if run.state == RunState::RemovalIncomplete => {
+            if run.state == RunState::RemovalIncomplete {
                 lock(&self.shared).transitioning = false;
                 return json_code("not-resumable");
             }
-            Ok(Some(run)) => run,
+            (run.steps, run.checked, run.skipped)
+        } else if let Some(run) = journal_state.resumable.into_iter().find(|run| run.id == run_id) {
+            (run.steps, run.checked, run.skipped)
+        } else {
+            lock(&self.shared).transitioning = false;
+            return json_code("not-unsettled");
         };
-        let progress = progress_from_steps(&unsettled.steps);
+        let progress = progress_from_run(&steps, &checked, &skipped);
         let cancel = Arc::new(Cancel::default());
         let previous = {
             let mut state = lock(&self.shared);
@@ -928,6 +983,7 @@ impl App {
             );
             state.busy_claimed = true;
             state.transitioning = false;
+            state.epoch = state.epoch.wrapping_add(1);
             previous
         };
         let host = self.host.clone();
@@ -953,6 +1009,7 @@ impl App {
             let mut state = lock(&self.shared);
             state.phase = previous;
             state.busy_claimed = false;
+            state.epoch = state.epoch.wrapping_add(1);
             drop(state);
             self.busy.release(BUSY_OWNER);
             return json_code("internal-error");
@@ -960,8 +1017,10 @@ impl App {
         ok_json()
     }
 
-    /// Ends the reported unsettled run with the engine's `close`, never touching a distro.
-    /// Requires an explicit acknowledgement; refusal changes nothing.
+    /// Ends the reported unsettled run with the engine's `close`, synchronously on this
+    /// request's thread, never touching a distro. It claims Busy, refuses closing while it is
+    /// in progress and always releases Busy/transitioning even if close panics. `close` only
+    /// accepts unsettled runs (not partial or cancelled ones); refusal changes nothing.
     fn post_settle(&self, request: &Request) -> crate::Reply {
         if let Some(refused) = self.guarded(request) {
             return refused;
@@ -989,20 +1048,19 @@ impl App {
             lock(&self.shared).transitioning = false;
             return json_code("no-state-folder");
         };
-        match self.journal_fresh() {
+        let journal_state = match self.journal_fresh() {
             Err(code) => {
                 lock(&self.shared).transitioning = false;
                 return json_code(&code);
             }
-            Ok(None) => {
+            Ok(state) => state,
+        };
+        match journal_state.unsettled {
+            Some(ref run) if run.id == run_id => {}
+            _ => {
                 lock(&self.shared).transitioning = false;
                 return json_code("not-unsettled");
             }
-            Ok(Some(run)) if run.id != run_id => {
-                lock(&self.shared).transitioning = false;
-                return json_code("not-unsettled");
-            }
-            Ok(Some(_)) => {}
         }
         {
             let mut state = lock(&self.shared);
@@ -1016,7 +1074,19 @@ impl App {
             }
             state.busy_claimed = true;
         }
-        let result = Executor::open(&journal).and_then(|executor| executor.close(&run_id));
+        let settle_gate = self
+            .settle_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let settle_panic = self.settle_panic.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_apply_gate(settle_gate);
+            if settle_panic.swap(false, Ordering::SeqCst) {
+                panic!("SECRET_RAW_SETTLE_PANIC");
+            }
+            Executor::open(&journal).and_then(|executor| executor.close(&run_id))
+        }));
         {
             let mut state = lock(&self.shared);
             if state.busy_claimed {
@@ -1024,11 +1094,13 @@ impl App {
                 self.busy.release(BUSY_OWNER);
             }
             state.transitioning = false;
+            state.epoch = state.epoch.wrapping_add(1);
         }
         self.invalidate_journal();
         match result {
-            Ok(_) => ok_json(),
-            Err(error) => json_code(error.code),
+            Ok(Ok(_)) => ok_json(),
+            Ok(Err(error)) => json_code(error.code),
+            Err(_) => json_code("internal-error"),
         }
     }
 
@@ -1049,121 +1121,170 @@ impl App {
     }
 
     fn state_reply(&self) -> crate::Reply {
-        // The journal is read outside the shared lock; a running own run is not an unsettled
-        // run left from an earlier session.
-        let running = matches!(lock(&self.shared).phase, Phase::Running { .. });
-        let journal = if running { Ok(None) } else { self.journal_view() };
-        let mut out = String::from("{\"token\":");
-        write_json_string(&mut out, &self.token);
-        let state = lock(&self.shared);
-        let phase = match &state.phase {
-            Phase::Idle => "idle",
-            Phase::Planning => "planning",
-            Phase::Ready { .. } => "ready",
-            Phase::Running { .. } => "running",
-            Phase::Finished { .. } => "finished",
-            Phase::Error { .. } => "error",
-        };
-        let (close_requested, cancel_requested) = match &state.phase {
-            Phase::Running { cancel, close_requested, .. } => (*close_requested, cancel.is_cancelled()),
-            _ => (false, false),
-        };
-        let _ = write!(
-            out,
-            ",\"phase\":\"{phase}\",\"closeRequested\":{close_requested},\"cancelRequested\":{cancel_requested}"
-        );
-        out.push_str(",\"preview\":");
-        match &state.phase {
-            Phase::Ready { preview } => out.push_str(&preview.to_json()),
-            _ => out.push_str("null"),
-        }
-        out.push_str(",\"progress\":");
-        match &state.phase {
-            Phase::Running { progress, .. }
-            | Phase::Finished { progress, .. }
-            | Phase::Error { progress, .. } => {
-                out.push('[');
-                for (index, step) in progress.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
+        loop {
+            let (epoch, running) = {
+                let state = lock(&self.shared);
+                (state.epoch, matches!(state.phase, Phase::Running { .. }))
+            };
+            // Journal disk access happens outside the shared lock. Our own running run is never
+            // reported as an unsettled one.
+            let journal = if running { Ok(JournalState::empty()) } else { self.journal_view() };
+            let mut out = String::from("{\"token\":");
+            write_json_string(&mut out, &self.token);
+            let state = lock(&self.shared);
+            if state.epoch != epoch {
+                // A run started, finished or settled while the journal was read: retry so one
+                // response never mixes two moments.
+                continue;
+            }
+            let phase = match &state.phase {
+                Phase::Idle => "idle",
+                Phase::Planning => "planning",
+                Phase::Ready { .. } => "ready",
+                Phase::Running { .. } => "running",
+                Phase::Finished { .. } => "finished",
+                Phase::Error { .. } => "error",
+            };
+            let (close_requested, cancel_requested) = match &state.phase {
+                Phase::Running { cancel, close_requested, .. } => (*close_requested, cancel.is_cancelled()),
+                _ => (false, false),
+            };
+            let _ = write!(
+                out,
+                ",\"phase\":\"{phase}\",\"closeRequested\":{close_requested},\"cancelRequested\":{cancel_requested}"
+            );
+            out.push_str(",\"preview\":");
+            match &state.phase {
+                Phase::Ready { preview } => out.push_str(&preview.to_json()),
+                _ => out.push_str("null"),
+            }
+            out.push_str(",\"progress\":");
+            match &state.phase {
+                Phase::Running { progress, .. }
+                | Phase::Finished { progress, .. }
+                | Phase::Error { progress, .. } => {
+                    out.push('[');
+                    for (index, step) in progress.iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&step.to_json());
                     }
-                    out.push_str(&step.to_json());
+                    out.push(']');
                 }
-                out.push(']');
+                _ => out.push_str("null"),
             }
-            _ => out.push_str("null"),
-        }
-        out.push_str(",\"finished\":");
-        match &state.phase {
-            Phase::Finished { run, state, code, .. } => {
-                out.push_str("{\"run\":");
-                match run {
-                    Some(run) => write_json_string(&mut out, run),
-                    None => out.push_str("null"),
+            out.push_str(",\"finished\":");
+            match &state.phase {
+                Phase::Finished { run, state, code, .. } => {
+                    out.push_str("{\"run\":");
+                    match run {
+                        Some(run) => write_json_string(&mut out, run),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(",\"state\":");
+                    match state {
+                        Some(state) => write_json_string(&mut out, state.label()),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(",\"code\":");
+                    match code {
+                        Some(code) => write_json_string(&mut out, code),
+                        None => out.push_str("null"),
+                    }
+                    out.push('}');
                 }
-                out.push_str(",\"state\":");
-                match state {
-                    Some(state) => write_json_string(&mut out, state.label()),
-                    None => out.push_str("null"),
+                _ => out.push_str("null"),
+            }
+            out.push_str(",\"error\":");
+            match &state.phase {
+                Phase::Error { code, .. } => {
+                    out.push_str("{\"code\":");
+                    write_json_string(&mut out, code);
+                    out.push('}');
                 }
-                out.push_str(",\"code\":");
-                match code {
-                    Some(code) => write_json_string(&mut out, code),
-                    None => out.push_str("null"),
+                _ => out.push_str("null"),
+            }
+            out.push_str(",\"unsettled\":");
+            match &journal {
+                Ok(JournalState { unsettled: Some(run), .. }) => {
+                    let can_resume = matches!(
+                        run.state,
+                        RunState::Interrupted | RunState::Uncertain | RunState::PendingRestart
+                    );
+                    let needs_removal = run.state == RunState::RemovalIncomplete;
+                    out.push_str("{\"run\":");
+                    write_json_string(&mut out, &run.id);
+                    out.push_str(",\"distro\":");
+                    write_json_string(&mut out, &run.distro);
+                    let _ = write!(
+                        out,
+                        ",\"state\":\"{}\",\"canResume\":{can_resume},\"canSettle\":true,\"needsRemoval\":{needs_removal},\"elevationUncertain\":{}}}",
+                        run.state.label(),
+                        run.elevation_uncertain
+                    );
                 }
-                out.push('}');
+                _ => out.push_str("null"),
             }
-            _ => out.push_str("null"),
-        }
-        out.push_str(",\"error\":");
-        match &state.phase {
-            Phase::Error { code, .. } => {
-                out.push_str("{\"code\":");
-                write_json_string(&mut out, code);
-                out.push('}');
+            out.push_str(",\"journalError\":");
+            match &journal {
+                Err(code) => {
+                    out.push_str("{\"code\":");
+                    write_json_string(&mut out, code);
+                    out.push('}');
+                }
+                Ok(_) => out.push_str("null"),
             }
-            _ => out.push_str("null"),
-        }
-        out.push_str(",\"unsettled\":");
-        match &journal {
-            Ok(Some(run)) => {
-                let can_resume = matches!(
-                    run.state,
-                    RunState::Interrupted | RunState::Uncertain | RunState::PendingRestart
-                );
-                let needs_removal = run.state == RunState::RemovalIncomplete;
-                out.push_str("{\"run\":");
-                write_json_string(&mut out, &run.id);
-                out.push_str(",\"distro\":");
-                write_json_string(&mut out, &run.distro);
-                let _ = write!(
-                    out,
-                    ",\"state\":\"{}\",\"canResume\":{can_resume},\"canSettle\":true,\"needsRemoval\":{needs_removal},\"elevationUncertain\":{}}}",
-                    run.state.label(),
-                    run.elevation_uncertain
-                );
+            out.push_str(",\"resumable\":");
+            match &journal {
+                Ok(journal) => {
+                    out.push('[');
+                    for (index, run) in journal.resumable.iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        out.push_str("{\"run\":");
+                        write_json_string(&mut out, &run.id);
+                        out.push_str(",\"distro\":");
+                        write_json_string(&mut out, &run.distro);
+                        out.push_str(",\"state\":");
+                        write_json_string(&mut out, run.state.label());
+                        out.push_str(",\"step\":");
+                        match &run.step {
+                            Some(step) => write_json_string(&mut out, step),
+                            None => out.push_str("null"),
+                        }
+                        out.push_str(",\"code\":");
+                        match &run.code {
+                            Some(code) => write_json_string(&mut out, code),
+                            None => out.push_str("null"),
+                        }
+                        out.push('}');
+                    }
+                    out.push(']');
+                }
+                Err(_) => out.push_str("[]"),
             }
-            _ => out.push_str("null"),
+            let _ = write!(out, ",\"freshPreviewRequired\":{}}}", state.fresh_preview_required);
+            return json_reply(200, &out);
         }
-        out.push_str(",\"journalError\":");
-        match &journal {
-            Err(code) => {
-                out.push_str("{\"code\":");
-                write_json_string(&mut out, code);
-                out.push('}');
-            }
-            Ok(_) => out.push_str("null"),
-        }
-        let _ = write!(out, ",\"freshPreviewRequired\":{}}}", state.fresh_preview_required);
-        json_reply(200, &out)
     }
 }
 
-/// Initial progress for a resumed run: its recorded step ids, all pending until events arrive.
-fn progress_from_steps(steps: &[String]) -> Vec<StepProgress> {
+/// Initial progress for a resumed run: steps already checked or skipped keep that state.
+fn progress_from_run(steps: &[String], checked: &[String], skipped: &[String]) -> Vec<StepProgress> {
     steps
         .iter()
-        .map(|id| StepProgress { id: id.clone(), state: "pending", code: None })
+        .map(|id| {
+            let state = if checked.contains(id) {
+                "checked"
+            } else if skipped.contains(id) {
+                "skipped"
+            } else {
+                "pending"
+            };
+            StepProgress { id: id.clone(), state, code: None }
+        })
         .collect()
 }
 
@@ -1231,10 +1352,16 @@ fn finish_run(
             }
         }
         stopped => {
-            let code = match stopped {
-                Ok(Err(error)) => error.code.to_string(),
-                _ => "internal-error".to_string(),
+            let (code, engine_error) = match stopped {
+                Ok(Err(error)) => (error.code.to_string(), true),
+                _ => ("internal-error".to_string(), false),
             };
+            if engine_error {
+                if let Some(item) = progress.iter_mut().rev().find(|item| item.state == "started") {
+                    item.state = if code == "elevation-ambiguous" { "waiting" } else { "failed" };
+                    item.code = Some(code.clone());
+                }
+            }
             match active {
                 Some(run) => {
                     let state = load_run_state(journal, &run);
@@ -1244,17 +1371,15 @@ fn finish_run(
             }
         }
     };
+    invalidate_cache(cache);
     let mut state = lock(shared);
     state.phase = next;
     state.fresh_preview_required |= fresh_preview_required;
+    state.epoch = state.epoch.wrapping_add(1);
     if state.busy_claimed {
         state.busy_claimed = false;
         busy.release(BUSY_OWNER);
     }
-    drop(state);
-    let mut cache = lock_cache(cache);
-    cache.generation = cache.generation.wrapping_add(1);
-    cache.snapshot = None;
 }
 
 /// Records one executor event into the running step's progress.
@@ -1265,7 +1390,10 @@ fn record_event(shared: &Mutex<Shared>, event: &Event) {
         Event::Started(step) => (step, "started", None),
         Event::Checked(step) => (step, "checked", None),
         Event::Skipped(step) => (step, "skipped", None),
-        Event::Failed(step, code) => (step, "failed", Some(code.clone())),
+        Event::Failed(step, code) => {
+            let kind = if code == "pending-restart" || code == "elevation-ambiguous" { "waiting" } else { "failed" };
+            (step, kind, Some(code.clone()))
+        }
     };
     if let Some(item) = progress.iter_mut().find(|item| item.id == *step) {
         item.state = kind;
