@@ -4322,6 +4322,14 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
     where = browser.evaluate("(() => { const a = document.activeElement; return a ? { tag: a.tagName, run: a.dataset ? a.dataset.run : null, button: Boolean(a.closest && a.closest('button')), inUnsettled: Boolean(a.closest && a.closest('.createUnsettled')) } : null; })()")
     check(where is not None and where["run"] == "run-focus-b" and not where["button"] and not where["inUnsettled"],
           f"focus left the same card or landed on another run's button: {where}")
+    # The card itself holds the focus now: the next redraw keeps it there.
+    control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "pending-restart",
+                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "elevationUncertain": False})
+    check(browser.wait("create.unsettled.state === 'pending-restart' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueChecksOnly"),
+          "the unsettled card was not redrawn")
+    where = browser.evaluate("document.activeElement.className + '|' + document.activeElement.dataset.run")
+    check(where == "createResumableItem|run-focus-b", f"a redraw dropped the focus of the card itself: {where}")
     # A focused confirm button that turns disabled moves to the tick of its own card.
     control(browser, createResumable=[], createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U",
                                                           "state": "interrupted", "canResume": True,

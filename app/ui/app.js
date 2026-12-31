@@ -2220,6 +2220,7 @@ function renderCreateRuns(t) {
     card.className = 'createCard createUnsettled';
     card.tabIndex = -1;
     card.dataset.run = unsettled.run;
+    card.dataset.focusKey = `card:${unsettled.run}`;
     card.setAttribute('role', 'group');
     card.setAttribute('aria-label', t.createUnsettled(unsettled.distro));
     const text = document.createElement('p');
@@ -2337,6 +2338,7 @@ function renderCreateRuns(t) {
       item.className = 'createResumableItem';
       item.tabIndex = -1;
       item.dataset.run = run.run;
+      item.dataset.focusKey = `item:${run.run}`;
       const text = document.createElement('p');
       text.className = 'createResumableText';
       const step = t.createStepNames[run.step] || t.createUnknownStep;

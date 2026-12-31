@@ -1081,6 +1081,7 @@ fn panics_spawn_failures_and_non_windows_hosts_are_errors_and_free_busy() {
     let f = fixture("spawn");
     f.app.set_spawn_failure(true);
     assert_eq!(ask(&f.app, "wwm-lab").1, "{\"ok\":false,\"code\":\"internal-error\"}");
+    assert!(f.notes.lock().unwrap().is_empty(), "a preview that never started notified");
     let (_, json) = get(&f.app);
     assert_eq!(field(&json, "phase").as_deref(), Some("idle"), "{json}");
     assert!(f.busy.claim("backup"));
@@ -1172,7 +1173,7 @@ fn start_refuses_extra_wrong_stale_blocked_and_guarded_bodies_before_host_or_sta
         "{\"name\":\"wwm-lab\"}".into(),
         "{\"planId\":123,\"lang\":\"es\"}".into(),
         format!("{{\"planId\":\"{first}\",\"lang\":true}}"),
-        format!("{{\"planId\":\"[\"x\"]\",\"lang\":\"es\"}}"),
+        format!("{{\"planId\":[\"{first}\"],\"lang\":\"es\"}}"),
         format!("{{\"planId\":\"{first}\",\"lang\":\"es\"}} trailing"),
         "{}".into(),
         "".into(),
@@ -1876,8 +1877,10 @@ fn closing_busy_cancel_and_spawn_failure_during_resume_follow_the_start_rules() 
     let (run, _) = start_until(&f, "wwm-lab", &["finished", "error"]);
     let path = run_journal(&f, &run);
     let before = fs::read(&path).unwrap();
+    let notes = f.notes.lock().unwrap().len();
     f.app.set_spawn_failure(true);
     assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":false,\"code\":\"internal-error\"}");
+    assert_eq!(f.notes.lock().unwrap().len(), notes, "a resume that never started notified");
     assert_eq!(fs::read(&path).unwrap(), before);
     assert!(f.busy.claim("backup"));
     f.busy.release("backup");
