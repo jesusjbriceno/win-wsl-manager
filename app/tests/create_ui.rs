@@ -2372,3 +2372,20 @@ fn a_damaged_unrelated_journal_does_not_block_a_readable_unsettled_run() {
     let (_, json) = get(&f.app);
     assert!(json.contains("\"journalError\":{\"code\":\"journal-corrupt\"}"), "{json}");
 }
+
+#[test]
+fn a_running_resumed_step_shows_as_started() {
+    let f = fixture("resume-shows-started");
+    let shown = ready(&f.app, "wwm-lab");
+    f.fake.fail_console();
+    assert_eq!(start_plan(&f.app, &plan_id(&shown)).1, "{\"ok\":true}");
+    let run = finished_run(&poll(&f.app, &["finished", "error"], 10));
+    let g = gate();
+    f.fake.console_gate(g.clone());
+    assert_eq!(resume_run(&f.app, &run).1, "{\"ok\":true}");
+    wait_started(&g);
+    let (_, json) = get(&f.app);
+    assert!(json.contains("\"id\":\"linux-user\",\"state\":\"started\""), "{json}");
+    g.1.store(true, Ordering::SeqCst);
+    assert!(poll(&f.app, &["finished", "error"], 10).contains("\"state\":\"done\""));
+}

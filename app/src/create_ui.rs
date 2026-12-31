@@ -1368,9 +1368,12 @@ fn finish_run(
                     item.code = Some(problem.code.clone());
                 }
             }
-            // A cancel before the next step leaves it pending: nothing is running any more.
-            for item in progress.iter_mut().filter(|item| item.state == "started") {
-                item.state = "pending";
+            // Stopped between steps, without a problem: the next step never ran, so it is pending
+            // again. Engine errors never reach this arm; the one below marks their step.
+            if outcome.problems.is_empty() {
+                for item in progress.iter_mut().filter(|item| item.state == "started") {
+                    item.state = "pending";
+                }
             }
             // A platform-only run leaves WSL ready and no distro: creating it needs a new
             // preview and consent (L147), whatever state the run came from.
