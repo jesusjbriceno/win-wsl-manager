@@ -687,3 +687,192 @@ fn windows_preview_groups_non_ascii_case_variants_but_fails_closed() {
     assert_eq!(codes(&p), ["distro-exists"]);
     assert!(p.steps.is_empty());
 }
+
+// ---------------------------------------------------------------- P1-P2 platform verdict
+
+fn platform_output(
+    install_status: &str,
+    hns: &str,
+    vmcompute: &str,
+    vfpext: &str,
+    build: &str,
+    hypervisor: &str,
+    feature: &str,
+) -> String {
+    format!(
+        "install_status={install_status}\nservice_hns={hns}\nservice_vmcompute={vmcompute}\nservice_vfpext={vfpext}\nbuild={build}\nhypervisor={hypervisor}\nfeature={feature}\n"
+    )
+}
+
+#[test]
+fn platform_verdict_parser_covers_every_branch() {
+    assert_eq!(
+        parse_platform_verdict("install_status=present\n"),
+        PlatformVerdict::RestartRequired
+    );
+    let verdict = |hns, vmcompute, vfpext, build, hypervisor, feature| {
+        parse_platform_verdict(&platform_output(
+            "absent", hns, vmcompute, vfpext, build, hypervisor, feature,
+        ))
+    };
+    // Ready, including a stopped service (its service key still exists) and no vfpext before 22621.
+    assert_eq!(verdict("present", "present", "present", "26100", "True", "1"), PlatformVerdict::Ready);
+    assert_eq!(verdict("present", "present", "absent", "22620", "True", "1"), PlatformVerdict::Ready);
+    // vfpext is required from build 22621.
+    assert_eq!(verdict("present", "present", "absent", "22621", "True", "1"), PlatformVerdict::NotEnabled);
+    assert_eq!(verdict("present", "present", "absent", "26100", "True", "1"), PlatformVerdict::NotEnabled);
+    // Hypervisor matrix: false with services and feature fine is virtualization-off; errors/missing unknown.
+    assert_eq!(verdict("present", "present", "present", "26100", "False", "1"), PlatformVerdict::VirtualizationOff);
+    assert_eq!(verdict("present", "present", "present", "26100", "true", "1"), PlatformVerdict::Ready);
+    assert_eq!(verdict("present", "present", "present", "26100", "false", "1"), PlatformVerdict::VirtualizationOff);
+    for bad in ["error", "not-queried", "", "maybe"] {
+        assert!(
+            matches!(verdict("present", "present", "present", "26100", bad, "1"), PlatformVerdict::Unknown(_)),
+            "hypervisor={bad}"
+        );
+    }
+    let missing = platform_output("absent", "present", "present", "present", "26100", "True", "1")
+        .replace("hypervisor=True\n", "");
+    assert!(matches!(parse_platform_verdict(&missing), PlatformVerdict::Unknown(_)));
+    // A proven absent service or known disabled/absent/unknown feature is not-enabled.
+    for (hns, vmcompute, feature) in [
+        ("absent", "present", "1"),
+        ("present", "absent", "1"),
+        ("present", "present", "2"),
+        ("present", "present", "3"),
+        ("present", "present", "4"),
+        ("present", "present", "unknown"),
+        ("present", "present", "absent"),
+        ("present", "present", "0x800f0831"),
+    ] {
+        assert_eq!(
+            verdict(hns, vmcompute, "present", "26100", "True", feature),
+            PlatformVerdict::NotEnabled,
+            "{hns}/{vmcompute}/{feature}"
+        );
+    }
+    // Q1: feature=not-queried is only accepted as not-enabled when a required service is absent.
+    assert_eq!(verdict("absent", "present", "present", "26100", "not-queried", "not-queried"), PlatformVerdict::NotEnabled);
+    assert_eq!(verdict("present", "absent", "present", "26100", "not-queried", "not-queried"), PlatformVerdict::NotEnabled);
+    assert_eq!(verdict("present", "present", "absent", "26100", "not-queried", "not-queried"), PlatformVerdict::NotEnabled);
+    assert!(matches!(
+        verdict("present", "present", "present", "26100", "True", "not-queried"),
+        PlatformVerdict::Unknown(_)
+    ));
+    // The same line when all services are present is unknown, including below 22621 where vfpext is not required.
+    for (vfpext, build) in [("present", "26100"), ("absent", "19045")] {
+        let got = verdict("present", "present", vfpext, build, "True", "not-queried");
+        assert!(matches!(got, PlatformVerdict::Unknown(_)), "{got:?}");
+    }
+    // feature=error is unknown.
+    assert!(matches!(verdict("present", "present", "present", "26100", "True", "error"), PlatformVerdict::Unknown(_)));
+    // Any malformed, incomplete, duplicated or unknown line is unknown, never ready.
+    let good = platform_output("absent", "present", "present", "present", "26100", "True", "1");
+    for bad in [
+        String::new(),
+        "garbage\n".to_string(),
+        good.lines().take(5).collect::<Vec<_>>().join("\n") + "\n",
+        good.replace("build=26100", "build=abc"),
+        good.replace("build=26100", "build=26100\nbuild=26100"),
+        good.replace("feature=1", "feature=9"),
+        good.replace("service_hns=present", "service_hns=maybe"),
+        good.replace("install_status=absent", "install_status=weird"),
+        format!("{good}bogus=1\n"),
+        "install_status=present\ngarbage\n".to_string(),
+    ] {
+        assert!(
+            matches!(parse_platform_verdict(&bad), PlatformVerdict::Unknown(_)),
+            "should be unknown: {bad:?}"
+        );
+    }
+    assert!(matches!(
+        parse_platform_verdict(&good.replacen("build=26100\n", "", 1)),
+        PlatformVerdict::Unknown(_)
+    ));
+}
+
+fn windows_prepared_with(
+    inventory: &Inventory,
+    reg: &Probe<Vec<Registered>>,
+    platform: &PlatformVerdict,
+    name: &str,
+) -> Preparation {
+    prepare_windows_with_platform(
+        &Catalog::builtin(),
+        "wsl-base",
+        inventory,
+        &facts(),
+        reg,
+        platform,
+        name,
+    )
+    .unwrap()
+}
+
+#[test]
+fn windows_preview_uses_each_platform_verdict() {
+    let empty = windows_inventory(Probe::Present(Vec::new()));
+    let reg = registered(&[]);
+    let ready = windows_prepared_with(&empty, &reg, &PlatformVerdict::Ready, "wwm-lab");
+    assert_eq!(codes(&ready), Vec::<&str>::new());
+    assert!(ready.warnings.is_empty(), "ready has no wsl2-unproven warning: {:?}", ready.warnings);
+    assert_eq!(ready.steps.len(), 5);
+
+    // Ready also removes the old listed-WSL2 proxy blocker.
+    let listed_v1 = windows_inventory(Probe::Present(vec![WslDistro {
+        name: "Old".into(),
+        state: "Stopped".into(),
+        is_default: true,
+        version: WslVersion::V1,
+    }]));
+    let ready_v1 = windows_prepared_with(
+        &listed_v1,
+        &registered(&["Old"]),
+        &PlatformVerdict::Ready,
+        "wwm-lab",
+    );
+    assert_eq!(codes(&ready_v1), Vec::<&str>::new(), "{:?}", ready_v1.problems);
+    assert!(ready_v1.warnings.is_empty(), "{:?}", ready_v1.warnings);
+
+    let unknown = windows_prepared_with(
+        &empty,
+        &reg,
+        &PlatformVerdict::Unknown("timed out".into()),
+        "wwm-lab",
+    );
+    assert_eq!(codes(&unknown), Vec::<&str>::new());
+    assert_eq!(unknown.warnings.iter().map(|p| p.code).collect::<Vec<_>>(), ["wsl2-unproven"]);
+    assert_eq!(unknown.steps.len(), 5);
+
+    let not_enabled = windows_prepared_with(
+        &empty,
+        &reg,
+        &PlatformVerdict::NotEnabled,
+        "wwm-lab",
+    );
+    assert_eq!(codes(&not_enabled), Vec::<&str>::new(), "{:?}", not_enabled.problems);
+    assert!(not_enabled.warnings.is_empty());
+    assert_eq!(not_enabled.steps.len(), 1);
+    assert_eq!(not_enabled.steps[0].id, "wsl2");
+    assert_eq!(not_enabled.steps[0].command[1..], ["--install", "--no-distribution"]);
+    assert!(not_enabled.steps[0].needs_admin && not_enabled.steps[0].may_restart_windows);
+    assert!(not_enabled.replan);
+
+    let restart = windows_prepared_with(
+        &empty,
+        &reg,
+        &PlatformVerdict::RestartRequired,
+        "wwm-lab",
+    );
+    assert_eq!(codes(&restart), ["pending-restart"]);
+    assert!(restart.steps.is_empty());
+
+    let virtual_off = windows_prepared_with(
+        &empty,
+        &reg,
+        &PlatformVerdict::VirtualizationOff,
+        "wwm-lab",
+    );
+    assert_eq!(codes(&virtual_off), ["virtualization-off"]);
+    assert!(virtual_off.steps.is_empty());
+}

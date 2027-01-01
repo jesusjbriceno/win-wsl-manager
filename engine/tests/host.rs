@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::guest;
-use win_wsl_manager_engine::host::{detect_host, preview_windows, ElevatedError, Executor, Event, Host, RealHost, Registered, Removal, RunState};
+use win_wsl_manager_engine::host::{detect_host, preview_windows, ElevatedError, Executor, Event, Host, PlatformVerdict, RealHost, Registered, Removal, RunState};
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{prepare, probe_host, Preparation};
 use win_wsl_manager_engine::run_cli;
@@ -76,6 +76,14 @@ struct Inner {
     elevation_error: RefCell<Option<ElevatedError>>,
     /// How many times the elevated platform method was called.
     elevation_calls: Cell<u32>,
+    /// Typed native-Windows platform verdict returned by the simulated host.
+    platform_verdict: RefCell<PlatformVerdict>,
+    /// Scripted answers returned before falling back to `platform_verdict`.
+    platform_script: RefCell<VecDeque<PlatformVerdict>>,
+    /// How many times the host was asked for a platform verdict.
+    platform_calls: Cell<u32>,
+    /// The distro install exits 0 without registering anything.
+    distro_no_register: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -125,6 +133,10 @@ impl Fake {
             substitute_after_install: RefCell::default(),
             elevation_error: RefCell::default(),
             elevation_calls: Cell::new(0),
+            platform_verdict: RefCell::new(PlatformVerdict::Ready),
+            platform_script: RefCell::default(),
+            platform_calls: Cell::new(0),
+            distro_no_register: Cell::new(false),
         };
         (Temp(base), Fake(Rc::new(inner)))
     }
@@ -139,6 +151,30 @@ impl Fake {
 
     fn fail_next(&self, command: &'static str) {
         self.0.fails.borrow_mut().push_back(command);
+    }
+
+    fn platform(&self, verdict: PlatformVerdict) -> &Self {
+        *self.0.platform_verdict.borrow_mut() = verdict;
+        self.0.platform_script.borrow_mut().clear();
+        self
+    }
+
+    fn platform_answers(&self, verdicts: impl IntoIterator<Item = PlatformVerdict>) -> &Self {
+        self.0.platform_script.borrow_mut().extend(verdicts);
+        self
+    }
+
+    fn platform_calls(&self) -> u32 {
+        self.0.platform_calls.get()
+    }
+
+    fn reset_platform_calls(&self) {
+        self.0.platform_calls.set(0);
+    }
+
+    fn no_distro_registration(&self) -> &Self {
+        self.0.distro_no_register.set(true);
+        self
     }
 
     fn pop_fail(&self, command: &str) -> bool {
@@ -260,6 +296,9 @@ impl Fake {
                 let failed = self.pop_fail("distro");
                 if failed && !self.0.create_on_fail.get() {
                     return self.out(1, "");
+                }
+                if self.0.distro_no_register.get() && !failed {
+                    return self.out(0, "");
                 }
                 let fresh = self.register(name);
                 if let Some((old, new)) = self.0.substitute_after_install.borrow_mut().take() {
@@ -409,6 +448,14 @@ impl Host for Fake {
             .filter(|(_, name)| !self.0.ghosts.borrow().contains(name))
             .map(|(guid, name)| Registered { guid: guid.clone(), name: name.clone() })
             .collect())
+    }
+
+    fn platform_verdict(&self) -> PlatformVerdict {
+        self.0.platform_calls.set(self.0.platform_calls.get() + 1);
+        if let Some(scripted) = self.0.platform_script.borrow_mut().pop_front() {
+            return scripted;
+        }
+        self.0.platform_verdict.borrow().clone()
     }
 
     fn run_attached(&self, args: &[String]) -> Result<CommandOutput, String> {
@@ -3074,4 +3121,738 @@ fn resumable_never_blames_a_step_that_passed_later() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].step.as_deref(), Some("distro-restart"));
     assert_eq!(list[0].code, None);
+}
+
+// ---------------------------------------------------------------- P1-P7 platform verdict and distro failures
+
+/// Writes an old `host-1` journal for a wsl2 step with only the `--version` check.
+fn craft_old_wsl2_journal(
+    state: &Path,
+    commands: &[(&str, Vec<String>)],
+    extra: &[Vec<&str>],
+) -> String {
+    let _ = Store::open(state).unwrap();
+    let id = "run-0000000000000-0-0";
+    let dir = state.join("runs").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let mut journal = Journal::create(&dir.join("journal")).unwrap();
+    let check_argv = vec![r"C:\Windows\System32\wsl.exe".to_string(), "--version".to_string()];
+    let mut text = "4:wsl2\n".to_string();
+    for (mode, argv) in commands {
+        text.push_str(&format!("{mode} {}\n", argv.join("\u{1f}")));
+    }
+    text.push_str(&format!("c {}\n{}\n", check_argv.join("\u{1f}"), "wsl-version"));
+    let hash = sha256_hex(text.as_bytes());
+    journal
+        .append(&["begin", "host-1", "plan-id", "wsl-base", LAB, &hash, "0"])
+        .unwrap();
+    journal.append(&["step", "0", "wsl2"]).unwrap();
+    for (seq, (mode, argv)) in commands.iter().enumerate() {
+        let mut fields = vec![
+            "plan".to_string(),
+            "0".to_string(),
+            seq.to_string(),
+            mode.to_string(),
+            argv.len().to_string(),
+        ];
+        fields.extend(argv.iter().cloned());
+        journal.append(&fields.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+    }
+    let mut check = vec![
+        "check".to_string(),
+        "0".to_string(),
+        "0".to_string(),
+        check_argv.len().to_string(),
+        "wsl-version".to_string(),
+    ];
+    check.extend(check_argv.iter().cloned());
+    check.push("-".to_string());
+    journal.append(&check.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+    journal.append(&["prepared", "0"]).unwrap();
+    for record in extra {
+        journal.append(record).unwrap();
+    }
+    id.to_string()
+}
+
+#[test]
+fn preview_windows_reads_each_platform_verdict_through_the_host_trait() {
+    let (_temp, fake) = windows_fake("preview-verdicts");
+    fake.platform(PlatformVerdict::Ready);
+    let ready = windows_preview(&fake, LAB);
+    assert!(ready.problems.is_empty(), "{:?}", ready.problems);
+    assert!(ready.warnings.is_empty());
+    assert_eq!(ready.steps.len(), 5);
+
+    fake.platform(PlatformVerdict::NotEnabled);
+    let plan = windows_preview(&fake, LAB);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(plan.steps.iter().map(|s| s.id).collect::<Vec<_>>(), ["wsl2"]);
+    assert_eq!(plan.steps[0].command[1..], ["--install", "--no-distribution"]);
+
+    fake.platform(PlatformVerdict::RestartRequired);
+    let plan = windows_preview(&fake, LAB);
+    assert_eq!(plan.problems.iter().map(|p| p.code).collect::<Vec<_>>(), ["pending-restart"]);
+    assert!(plan.steps.is_empty());
+
+    fake.platform(PlatformVerdict::VirtualizationOff);
+    let plan = windows_preview(&fake, LAB);
+    assert_eq!(plan.problems.iter().map(|p| p.code).collect::<Vec<_>>(), ["virtualization-off"]);
+    assert!(plan.steps.is_empty());
+
+    fake.0.registry.borrow_mut().clear();
+    fake.platform(PlatformVerdict::Unknown("timed out".into()));
+    let plan = windows_preview(&fake, LAB);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(plan.warnings.iter().map(|p| p.code).collect::<Vec<_>>(), ["wsl2-unproven"]);
+    assert_eq!(plan.steps.len(), 5);
+}
+
+#[test]
+fn nonzero_exit_with_version_ok_and_not_enabled_is_not_done() {
+    let (_temp, fake) = windows_platform_fake("real-defect");
+    fake.0.version_ok.set(true);
+    fake.platform(PlatformVerdict::NotEnabled);
+    fake.fail_next("platform");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    assert_eq!(plan.steps.iter().map(|s| s.id).collect::<Vec<_>>(), ["wsl2"]);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec!["platform-not-enabled"]));
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--install Ubuntu")));
+    assert_eq!(executor.unsettled().unwrap(), None, "partial is resumable, not unsettled");
+}
+
+#[test]
+fn exit_zero_with_restart_required_waits_and_finishes_when_ready() {
+    let (_temp, fake) = windows_platform_fake("restart-required");
+    fake.platform(PlatformVerdict::RestartRequired);
+    fake.0.version_ok.set(true);
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    assert_eq!(codes(&outcome), vec!["pending-restart"]);
+    let run = outcome.run.unwrap();
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::PendingRestart);
+    assert_eq!(fake.0.elevation_calls.get(), 1, "no second installer");
+    fake.platform(PlatformVerdict::Ready);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.0.elevation_calls.get(), 1, "still no second installer");
+}
+
+#[test]
+fn exit_zero_with_not_enabled_stays_pending_restart_without_a_second_installer() {
+    let (_temp, fake) = windows_platform_fake("exit0-not-enabled");
+    fake.platform(PlatformVerdict::NotEnabled);
+    fake.0.version_ok.set(true);
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    let run = outcome.run.unwrap();
+    let again = resume_native(&fake, &executor, &run);
+    assert_eq!(again.state, RunState::PendingRestart);
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+}
+
+#[test]
+fn unknown_after_dispatch_is_never_done_cancelled_or_installed_twice() {
+    let (_temp, fake) = windows_platform_fake("unknown-after-dispatch");
+    fake.platform(PlatformVerdict::Unknown("malformed".into()));
+    fake.0.version_ok.set(true);
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::PendingRestart);
+    assert_eq!(codes(&outcome), vec!["platform-unproven"]);
+    let run = outcome.run.unwrap();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let cancelled_resume = executor.resume_windows(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(cancelled_resume.state, RunState::PendingRestart, "cancel never settles unknown");
+    assert_eq!(codes(&cancelled_resume), vec!["pending-restart"], "base exit-path code");
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_eq!(codes(&resumed), vec!["platform-unproven"]);
+    assert_eq!(fake.0.elevation_calls.get(), 1, "never a second installer");
+    fake.platform(PlatformVerdict::Ready);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+}
+
+#[test]
+fn ready_with_a_nonzero_installer_exit_is_done() {
+    let (_temp, fake) = windows_platform_fake("ready-nonzero");
+    fake.platform(PlatformVerdict::Ready);
+    fake.0.version_ok.set(true);
+    fake.fail_next("platform");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Done);
+    assert!(outcome.problems.is_empty());
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+}
+
+#[test]
+fn old_version_only_journal_does_not_finish_without_ready_in_native_path() {
+    let commands = [(
+        "attached",
+        vec![
+            r"C:\Windows\System32\wsl.exe".to_string(),
+            "--install".to_string(),
+            "--no-distribution".to_string(),
+        ],
+    )];
+    let (_temp, fake) = windows_platform_fake("old-version-only-native");
+    fake.0.version_ok.set(true);
+    fake.platform(PlatformVerdict::NotEnabled);
+    let state = _temp.0.join("state");
+    let run = craft_old_wsl2_journal(
+        &state,
+        &commands,
+        &[
+            vec!["started", "0", "0"],
+            vec!["exit", "0", "0", "0"],
+            vec!["end", "pending-restart", "0"],
+        ],
+    );
+    let executor = Executor::open(&state).unwrap();
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::PendingRestart, "version alone never finishes");
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.starts_with("attached --install")).count(), 0);
+    fake.platform(PlatformVerdict::Unknown("garbage".into()));
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::PendingRestart, vec!["platform-unproven"]));
+    fake.platform(PlatformVerdict::Ready);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.starts_with("attached --install")).count(), 0);
+
+    // Generic resume keeps its old behaviour (P1).
+    let (_temp, fake) = windows_platform_fake("old-version-only-generic");
+    fake.0.version_ok.set(true);
+    fake.platform(PlatformVerdict::NotEnabled);
+    let state = _temp.0.join("state");
+    let run = craft_old_wsl2_journal(
+        &state,
+        &commands,
+        &[
+            vec!["started", "0", "0"],
+            vec!["exit", "0", "0", "0"],
+            vec!["end", "pending-restart", "0"],
+        ],
+    );
+    let executor = Executor::open(&state).unwrap();
+    assert_eq!(resume(&fake, &executor, &run).state, RunState::Done);
+}
+
+#[test]
+fn native_distro_install_without_registration_reports_the_new_failures() {
+    // Nonzero exit without registration: distro-install-failed for every verdict.
+    for verdict in [
+        PlatformVerdict::Ready,
+        PlatformVerdict::NotEnabled,
+        PlatformVerdict::RestartRequired,
+        PlatformVerdict::VirtualizationOff,
+        PlatformVerdict::Unknown("x".into()),
+    ] {
+        let (_temp, fake) = windows_fake("distro-nonzero");
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        fake.fail_next("distro");
+        let inner = fake.clone();
+        let outcome = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |e| {
+                if matches!(e, Event::Started(s) if s == "distro") {
+                    inner.platform(verdict.clone());
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            (outcome.state, codes(&outcome)),
+            (RunState::Partial, vec!["distro-install-failed"]),
+            "{verdict:?}"
+        );
+        assert!(!fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+    }
+
+    // Exit 0 without registration: re-probe; waiting verdicts wait; others fail.
+    for (verdict, expected, waiting_code) in [
+        (PlatformVerdict::RestartRequired, (RunState::PendingRestart, vec!["pending-restart"]), "pending-restart"),
+        (PlatformVerdict::NotEnabled, (RunState::PendingRestart, vec!["pending-restart"]), "pending-restart"),
+        (PlatformVerdict::VirtualizationOff, (RunState::PendingRestart, vec!["virtualization-off"]), "virtualization-off"),
+        (PlatformVerdict::Ready, (RunState::Partial, vec!["distro-install-failed"]), ""),
+        (PlatformVerdict::Unknown("x".into()), (RunState::Partial, vec!["distro-install-failed"]), ""),
+    ] {
+        let (_temp, fake) = windows_fake("distro-exit0");
+        fake.no_distro_registration();
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let inner = fake.clone();
+        let outcome = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |e| {
+                if matches!(e, Event::Started(s) if s == "distro") {
+                    inner.platform(verdict.clone());
+                }
+            })
+            .unwrap();
+        assert_eq!((outcome.state, codes(&outcome)), expected, "{verdict:?}");
+        let run = outcome.run.unwrap();
+        if outcome.state == RunState::PendingRestart {
+            let installs = |fake: &Fake| {
+                fake.wsl_commands().iter().filter(|line| line.contains("--install Ubuntu-26.04")).count()
+            };
+            let before = installs(&fake);
+            // Still waiting: resuming neither finishes nor runs the distro installer again.
+            let again = resume_native(&fake, &executor, &run);
+            assert_eq!(
+                (again.state, codes(&again)),
+                (RunState::PendingRestart, vec![waiting_code]),
+                "{verdict:?}"
+            );
+            assert_eq!(installs(&fake), before);
+            // Once ready, resume runs the distro install because the name is still absent.
+            fake.platform(PlatformVerdict::Ready);
+            fake.0.distro_no_register.set(false);
+            assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+            assert_eq!(installs(&fake), before + 1);
+            assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+        }
+    }
+}
+
+#[test]
+fn an_owned_distro_that_vanished_still_reports_distro_missing() {
+    let (_temp, fake) = windows_fake("owned-vanished");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let cancel = Cancel::default();
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "distro") {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    let run = outcome.run.unwrap();
+    // Crash right after ownership was recorded: the run owned LAB, which now vanished.
+    truncate_after(&state, &run, "owned\t", 1);
+    fake.unregister(LAB);
+    fake.fail_next("distro");
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec!["distro-missing"]));
+}
+
+#[test]
+fn real_host_platform_verdict_uses_a_fixed_bounded_powershell_probe() {
+    let dir = std::env::temp_dir().join(format!("wwm-real-{}-platform", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ps-fake");
+    write_script(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat \"$0.out\"\n");
+    fs::write(
+        dir.join("ps-fake.out"),
+        "install_status=absent\nservice_hns=present\nservice_vmcompute=present\nservice_vfpext=present\nbuild=26100\nhypervisor=True\nfeature=1\n",
+    )
+    .unwrap();
+    let host = RealHost { wsl: script.clone(), powershell: script.clone(), dir: None };
+    assert_eq!(host.platform_verdict(), PlatformVerdict::Ready);
+    let args: Vec<String> = fs::read_to_string(dir.join("ps-fake.args"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(args.len(), 5);
+    assert_eq!((args[0].as_str(), args[1].as_str(), args[2].as_str(), args[3].as_str()), ("-NoLogo", "-NoProfile", "-NonInteractive", "-Command"));
+    let text = &args[4];
+    for needle in [
+        "InstallStatus",
+        r"HKLM:\SYSTEM\CurrentControlSet\Services\",
+        "HNS",
+        "vmcompute",
+        "vfpext",
+        "Test-Path",
+        "CurrentBuildNumber",
+        "Win32_OptionalFeature",
+        "VirtualMachinePlatform",
+        "Win32_ComputerSystem",
+        "HypervisorPresent",
+        "HRESULT 0x800f0831,",
+        "feature=not-queried",
+        "22621",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
+    assert!(!text.contains("Get-Service"), "service status is not queried: {text}");
+    assert!(!text.contains("--status"), "no localized status text is used: {text}");
+    let services = text.find("service_hns=").unwrap();
+    let wmi = text.find("Win32_OptionalFeature").unwrap();
+    assert!((text.find("Test-Path").unwrap() < wmi) && (services < wmi), "services are checked before WMI: {text}");
+    // A malformed answer, a nonzero exit and a timeout are unknown, never ready.
+    fs::write(dir.join("ps-fake.out"), "garbage\n").unwrap();
+    assert!(matches!(host.platform_verdict(), PlatformVerdict::Unknown(_)));
+    write_script(&script, "#!/bin/sh\nexit 1\n");
+    assert!(matches!(host.platform_verdict(), PlatformVerdict::Unknown(_)));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_checked_version_only_journal_still_requires_ready_on_native_resume() {
+    let commands = [(
+        "attached",
+        vec![
+            r"C:\Windows\System32\wsl.exe".to_string(),
+            "--install".to_string(),
+            "--no-distribution".to_string(),
+        ],
+    )];
+    let (_temp, fake) = windows_platform_fake("old-checked-version-only");
+    fake.0.version_ok.set(true);
+    fake.platform(PlatformVerdict::NotEnabled);
+    let state = _temp.0.join("state");
+    let run = craft_old_wsl2_journal(
+        &state,
+        &commands,
+        &[
+            vec!["started", "0", "0"],
+            vec!["exit", "0", "0", "0"],
+            vec!["checked", "0", "0"],
+            vec!["end", "cancelled", "0"],
+        ],
+    );
+    let executor = Executor::open(&state).unwrap();
+    fake.reset_platform_calls();
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!(resumed.state, RunState::PendingRestart);
+    assert_ne!(resumed.state, RunState::Done);
+    assert_eq!(fake.platform_calls(), 1, "a checked step with a command is re-probed once");
+    fake.platform(PlatformVerdict::Ready);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.wsl_commands().iter().filter(|line| line.starts_with("attached --install")).count(), 0);
+}
+
+// ---------------------------------------------------------------- L191 amendments Q1-Q7
+
+fn replace_journal_records(state: &Path, run: &str, keep: impl Fn(&[String]) -> bool) {
+    let path = journal_path(state, run);
+    let rows = Journal::read(&path).unwrap();
+    let kept: Vec<Vec<String>> = rows.into_iter().filter(|row| keep(row)).collect();
+    fs::remove_file(&path).unwrap();
+    let mut journal = Journal::create(&path).unwrap();
+    for row in kept {
+        let fields: Vec<&str> = row.iter().map(String::as_str).collect();
+        journal.append(&fields).unwrap();
+    }
+}
+
+#[test]
+fn virtualization_off_waits_after_dispatch_and_never_reinstalls() {
+    for (case, nonzero) in [("exit-zero", false), ("nonzero", true)] {
+        let (_temp, fake) = windows_platform_fake(&format!("virt-off-{case}"));
+        fake.platform(PlatformVerdict::VirtualizationOff);
+        fake.0.version_ok.set(true);
+        if nonzero {
+            fake.fail_next("platform");
+        }
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let outcome = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(
+            (outcome.state, codes(&outcome)),
+            (RunState::PendingRestart, vec!["virtualization-off"]),
+            "{case}"
+        );
+        let run = outcome.run.unwrap();
+        let again = resume_native(&fake, &executor, &run);
+        assert_eq!(
+            (again.state, codes(&again)),
+            (RunState::PendingRestart, vec!["virtualization-off"]),
+            "{case}"
+        );
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{case}: no second installer");
+    }
+}
+
+#[test]
+fn virtualization_off_distro_exit_zero_waits_with_its_own_code() {
+    let (_temp, fake) = windows_fake("virt-off-distro");
+    fake.no_distro_registration();
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let inner = fake.clone();
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |e| {
+            if matches!(e, Event::Started(s) if s == "distro") {
+                inner.platform(PlatformVerdict::VirtualizationOff);
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        (outcome.state, codes(&outcome)),
+        (RunState::PendingRestart, vec!["virtualization-off"])
+    );
+    let run = outcome.run.unwrap();
+    let installs = |fake: &Fake| {
+        fake.wsl_commands().iter().filter(|line| line.contains("--install Ubuntu-26.04")).count()
+    };
+    let before = installs(&fake);
+    let again = resume_native(&fake, &executor, &run);
+    assert_eq!(
+        (again.state, codes(&again)),
+        (RunState::PendingRestart, vec!["virtualization-off"])
+    );
+    assert_eq!(installs(&fake), before, "still waiting: no second distro install");
+}
+
+#[test]
+fn check_only_platform_unknown_continues_to_the_distro_step() {
+    let (_temp, fake) = windows_fake("check-only-unknown");
+    fake.platform(PlatformVerdict::Unknown("broken WMI".into()));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(plan.steps.len(), 5);
+    assert!(plan.steps[0].command.is_empty(), "WSL is already installed");
+    fake.reset_platform_calls();
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Done);
+    assert!(outcome.problems.is_empty());
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB), "the distro step ran");
+    assert_eq!(fake.0.elevation_calls.get(), 0);
+    assert!(!fake.wsl_commands().iter().any(|line| line.contains("--install --no-distribution")));
+    assert_eq!(fake.platform_calls(), 2, "one planning probe and one platform-step probe");
+}
+
+#[test]
+fn check_only_negative_verdicts_stop_partial_without_dispatch_unsettled_or_blocking() {
+    for (verdict, code) in [
+        (PlatformVerdict::RestartRequired, "pending-restart"),
+        (PlatformVerdict::NotEnabled, "platform-not-enabled"),
+        (PlatformVerdict::VirtualizationOff, "virtualization-off"),
+    ] {
+        let (_temp, fake) = windows_fake("check-only-negative");
+        fake.platform(PlatformVerdict::Unknown("planning".into()));
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        // Preview and apply planning see Unknown (5 steps); the platform step sees the negative verdict.
+        fake.platform_answers([PlatformVerdict::Unknown("planning".into()), verdict.clone()]);
+        let outcome = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec![code]), "{verdict:?}");
+        assert_eq!(fake.0.elevation_calls.get(), 0);
+        assert!(state_commands(&fake).is_empty(), "{verdict:?}: nothing dispatched");
+        assert!(executor.unsettled().unwrap().is_none(), "{verdict:?}: partial is not unsettled");
+        // A new start is allowed once the platform is fine again.
+        fake.platform(PlatformVerdict::Ready);
+        let next = windows_preview(&fake, "wwm-next");
+        assert!(next.problems.is_empty(), "{:?}", next.problems);
+        let second = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", "wwm-next", &next.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!(second.state, RunState::Done);
+    }
+}
+
+#[test]
+fn check_only_negative_verdict_on_resume_stops_partial_and_keeps_owned_distro() {
+    // Resume of an untouched cancelled run: platform never checked, nothing dispatched.
+    for (verdict, code) in [
+        (PlatformVerdict::RestartRequired, "pending-restart"),
+        (PlatformVerdict::NotEnabled, "platform-not-enabled"),
+        (PlatformVerdict::VirtualizationOff, "virtualization-off"),
+    ] {
+        let (_temp, fake) = windows_fake("resume-check-only-negative");
+        fake.platform(PlatformVerdict::Unknown("planning".into()));
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let first = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |_| {})
+            .unwrap();
+        assert_eq!(first.state, RunState::Cancelled);
+        let run = first.run.unwrap();
+        fake.platform(verdict.clone());
+        let before = fake.wsl_commands().len();
+        let resumed = resume_native(&fake, &executor, &run);
+        assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec![code]), "{verdict:?}");
+        let after = &fake.wsl_commands()[before..];
+        assert!(!after.iter().any(|line| line.contains("--install") || line.starts_with("console") || line.starts_with("stdin") || line.starts_with("elevated")), "{after:?}");
+        assert!(executor.unsettled().unwrap().is_none());
+    }
+
+    // An owned distro with later steps still pending: the platform check-only stop leaves it untouched.
+    let (_temp, fake) = windows_fake("resume-check-only-owned");
+    fake.platform(PlatformVerdict::Ready);
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let cancel = Cancel::default();
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "distro") {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert_eq!(first.state, RunState::Cancelled);
+    let run = first.run.unwrap();
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+    // Remove only the platform step's progress: the platform is unchecked while the distro is owned.
+    replace_journal_records(&state, &run, |row| {
+        !(matches!(row[0].as_str(), "started" | "checked" | "failed" | "skipped" | "exit" | "elevated")
+            && row.get(1).map(String::as_str) == Some("0"))
+    });
+    fake.platform(PlatformVerdict::VirtualizationOff);
+    let before = fake.wsl_commands().len();
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!(
+        (resumed.state, codes(&resumed)),
+        (RunState::Partial, vec!["virtualization-off"])
+    );
+    let after = &fake.wsl_commands()[before..];
+    assert!(!after.iter().any(|line| line.starts_with("console") || line.starts_with("stdin") || line.starts_with("elevated") || line.contains("--terminate")), "{after:?}");
+    assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB), "owned distro kept");
+    assert!(executor.unsettled().unwrap().is_none());
+}
+
+#[test]
+fn checked_check_only_step_is_not_probed_again_on_resume() {
+    let (_temp, fake) = windows_fake("checked-check-only");
+    fake.platform(PlatformVerdict::Unknown("planning".into()));
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let cancel = Cancel::default();
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &cancel, &mut |event| {
+            if matches!(event, Event::Checked(step) if step == "linux-user") {
+                cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert_eq!(first.state, RunState::Cancelled);
+    let run = first.run.unwrap();
+    fake.reset_platform_calls();
+    fake.platform(PlatformVerdict::NotEnabled);
+    assert_eq!(resume_native(&fake, &executor, &run).state, RunState::Done);
+    assert_eq!(fake.platform_calls(), 0, "checked check-only platform step is never re-probed");
+}
+
+#[test]
+fn exit_path_does_not_probe_again_and_cancel_before_reprobe_keeps_base_behaviour() {
+    let (_temp, fake) = windows_platform_fake("exit-path-no-probe");
+    fake.platform(PlatformVerdict::NotEnabled);
+    fake.0.version_ok.set(true);
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let first = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(first.state, RunState::PendingRestart);
+    let run = first.run.unwrap();
+    fake.reset_platform_calls();
+    // The second scripted answer would change the outcome if the exit path probed again.
+    fake.platform_answers([PlatformVerdict::Unknown("first".into()), PlatformVerdict::Ready]);
+    let resumed = resume_native(&fake, &executor, &run);
+    assert_eq!((resumed.state, codes(&resumed)), (RunState::PendingRestart, vec!["platform-unproven"]));
+    assert_eq!(fake.platform_calls(), 1, "only the platform-step attempt probes; never the exit path");
+
+    // A proven nonzero exit cancelled before re-probing uses base behaviour and probes nothing.
+    let (_temp, fake) = windows_platform_fake("cancel-before-reprobe");
+    fake.platform(PlatformVerdict::Ready);
+    fake.0.version_ok.set(false);
+    fake.fail_next("platform");
+    let state = _temp.0.join("state");
+    let executor = Executor::open(&state).unwrap();
+    let plan = windows_preview(&fake, LAB);
+    let outcome = executor
+        .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(outcome.state, RunState::Partial);
+    let run = outcome.run.unwrap();
+    fake.reset_platform_calls();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    let resumed = executor.resume_windows(&fake, &run, GUEST, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(resumed.state, RunState::Cancelled);
+    assert_eq!(fake.platform_calls(), 0, "cancel before re-probing probes nothing");
+    assert_eq!(fake.0.elevation_calls.get(), 1);
+}
+
+#[test]
+fn distro_exit_zero_without_registration_resumes_for_each_verdict() {
+    for (verdict, wait) in [
+        (PlatformVerdict::RestartRequired, Some("pending-restart")),
+        (PlatformVerdict::NotEnabled, Some("pending-restart")),
+        (PlatformVerdict::VirtualizationOff, Some("virtualization-off")),
+        (PlatformVerdict::Ready, None),
+        (PlatformVerdict::Unknown("x".into()), None),
+    ] {
+        let (_temp, fake) = windows_fake("distro-resume-verdict");
+        fake.no_distro_registration();
+        let state = _temp.0.join("state");
+        let executor = Executor::open(&state).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        let outcome = executor
+            .apply_windows(&fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        assert_eq!((outcome.state, codes(&outcome)), (RunState::Partial, vec!["distro-install-failed"]));
+        let run = outcome.run.unwrap();
+        let installs = |fake: &Fake| {
+            fake.wsl_commands().iter().filter(|line| line.contains("--install Ubuntu-26.04")).count()
+        };
+        let before = installs(&fake);
+        fake.platform(verdict.clone());
+        if wait.is_none() {
+            fake.0.distro_no_register.set(false);
+        }
+        let resumed = resume_native(&fake, &executor, &run);
+        match wait {
+            Some(code) => {
+                assert_eq!(
+                    (resumed.state, codes(&resumed)),
+                    (RunState::PendingRestart, vec![code]),
+                    "{verdict:?}"
+                );
+                assert_eq!(installs(&fake), before, "{verdict:?}: waits without installing");
+            }
+            None => {
+                assert_eq!(resumed.state, RunState::Done, "{verdict:?}: may retry when name is absent");
+                assert_eq!(installs(&fake), before + 1, "{verdict:?}");
+                assert!(fake.0.registry.borrow().iter().any(|(_, name)| name == LAB));
+            }
+        }
+    }
 }

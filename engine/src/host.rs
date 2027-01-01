@@ -23,6 +23,7 @@ use std::time::Duration;
 use crate::apply::Cancel;
 use crate::plan::{Catalog, PlanError};
 use crate::provision::{self, Expect, Preparation, Step};
+pub use crate::provision::{parse_platform_verdict, PlatformVerdict};
 use crate::store::{now_ms, sha256_hex, Journal, Store, StoreError, Result};
 use crate::{
     decode_windows_text, detect_with, run_captured, CommandOutput, Inventory, Probe, SystemProbe, MAX_COMMAND_BYTES,
@@ -39,6 +40,13 @@ const REGISTRY_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFT
 /// estimate, not an upper bound (a tar can expand sparse files). The identifier arrives as a
 /// separate argument, validated as a GUID by `valid_guid`.
 const DISK_SIZE_SCRIPT: &str = r#"& {param($g) $ErrorActionPreference='Stop';$p=Get-ItemProperty -LiteralPath ('HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss\{'+$g+'}');if($null -eq $p.BasePath){exit 1};$n=if($null -ne $p.VhdFileName){$p.VhdFileName}else{'ext4.vhdx'};$v=Join-Path ($p.BasePath -replace '^\\\\\?\\','') $n;if(-not (Test-Path -LiteralPath $v)){exit 2};Write-Output (Get-Item -LiteralPath $v -Force).Length}"#;
+
+/// One constant read-only PowerShell script for the native Windows WSL2 platform verdict (P1,
+/// P2). No user input; stable machine-readable lines. `InstallStatus` is WSL's VOLATILE key under
+/// the `Lxss` key and exists only until Windows restarts. Services count as present by their
+/// service key (a stopped service still counts), `vfpext` is required from build 22621, and
+/// `VirtualMachinePlatform` comes from `Win32_OptionalFeature` (read-only, no elevation).
+const PLATFORM_SCRIPT: &str = r#"$ErrorActionPreference='Stop';$base='HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss';if(Test-Path -LiteralPath ($base+'\InstallStatus')){Write-Output 'install_status=present';exit 0};Write-Output 'install_status=absent';$svc='HKLM:\SYSTEM\CurrentControlSet\Services\';$hns=Test-Path -LiteralPath ($svc+'HNS');$vmcompute=Test-Path -LiteralPath ($svc+'vmcompute');$vfpext=Test-Path -LiteralPath ($svc+'vfpext');if($hns){Write-Output 'service_hns=present'}else{Write-Output 'service_hns=absent'};if($vmcompute){Write-Output 'service_vmcompute=present'}else{Write-Output 'service_vmcompute=absent'};if($vfpext){Write-Output 'service_vfpext=present'}else{Write-Output 'service_vfpext=absent'};$p=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion';if($null -eq $p.CurrentBuildNumber){exit 1};$build=[int]$p.CurrentBuildNumber.ToString();Write-Output ('build='+$build);if(-not ($hns -and $vmcompute -and ($build -lt 22621 -or $vfpext))){Write-Output 'hypervisor=not-queried';Write-Output 'feature=not-queried'}else{try{$f=Get-CimInstance -ClassName Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform'" -ErrorAction Stop;if($null -eq $f){Write-Output 'feature=unknown'}else{Write-Output ('feature='+$f.InstallState)}}catch{if($_.FullyQualifiedErrorId.StartsWith('HRESULT 0x800f0831,')){Write-Output 'feature=unknown'}else{Write-Output 'feature=error'}};try{$c=Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop;if($null -eq $c -or $null -eq $c.HypervisorPresent){Write-Output 'hypervisor=error'}else{Write-Output ('hypervisor='+$c.HypervisorPresent)}}catch{Write-Output 'hypervisor=error'}};"#;
 
 /// One constant read-only PowerShell script for the drive of a distro's virtual disk: the first
 /// two characters of its `Lxss` key's `BasePath` (like `D:`), which may start with `\\?\`. The identifier arrives as a
@@ -57,6 +65,8 @@ extern "system" {
 }
 /// The registry listing probe run during detection (L134: can take more than 10 s).
 const REGISTERED_TIMEOUT: Duration = Duration::from_secs(30);
+/// The native platform verdict query (WMI took more than 8 s on a fast PC; allow 30 s).
+const PLATFORM_TIMEOUT: Duration = Duration::from_secs(30);
 /// The per-distro disk size and drive registry probes keep the earlier bound.
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first check after a stop also starts the distro.
@@ -106,6 +116,10 @@ impl ElevatedError {
 pub trait Host: SystemProbe {
     /// Registered distros from the registry, GUID and name. Unreadable is an error, never a guess.
     fn registered(&self) -> std::result::Result<Vec<Registered>, String>;
+    /// Typed native-Windows platform readiness (P1, P2). The default is unknown, never ready.
+    fn platform_verdict(&self) -> PlatformVerdict {
+        PlatformVerdict::Unknown("this backend has no platform verdict".to_string())
+    }
     /// Runs a command attached to the terminal: the user sees it, no timeout.
     fn run_attached(&self, args: &[String]) -> std::result::Result<CommandOutput, String>;
     /// Runs a read-only command, bounded and with captured output.
@@ -250,6 +264,10 @@ impl SystemProbe for RealHost {
 impl Host for RealHost {
     fn registered(&self) -> std::result::Result<Vec<Registered>, String> {
         read_registered(self)
+    }
+
+    fn platform_verdict(&self) -> PlatformVerdict {
+        read_platform_verdict(self)
     }
 
     fn run_attached(&self, args: &[String]) -> std::result::Result<CommandOutput, String> {
@@ -441,6 +459,23 @@ fn read_registered<S: SystemProbe + ?Sized>(probe: &S) -> std::result::Result<Ve
     parse_registry(&decode_windows_text(&output.stdout))
 }
 
+/// Reads the typed native platform verdict through the host's fixed PowerShell probe, bounded
+/// and with fixed argv. Any timeout, truncation, failing exit or malformed answer is unknown.
+fn read_platform_verdict<S: SystemProbe + ?Sized>(probe: &S) -> PlatformVerdict {
+    let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", PLATFORM_SCRIPT];
+    let output = match probe.run_bounded(POWERSHELL_EXE, &args, PLATFORM_TIMEOUT, MAX_COMMAND_BYTES) {
+        Ok(output) => output,
+        Err(error) => return PlatformVerdict::Unknown(error),
+    };
+    if output.timed_out || output.truncated {
+        return PlatformVerdict::Unknown("incomplete platform probe output".to_string());
+    }
+    if output.exit_code != Some(0) {
+        return PlatformVerdict::Unknown(format!("platform probe exited with {:?}", output.exit_code));
+    }
+    parse_platform_verdict(&decode_windows_text(&output.stdout))
+}
+
 /// Parses the registry query output: an optional `default=<guid>` line and `<guid>=<name>` lines.
 fn parse_registry(text: &str) -> std::result::Result<Vec<Registered>, String> {
     let mut out = Vec::new();
@@ -547,6 +582,7 @@ fn windows_plan(
 ) -> std::result::Result<(Preparation, Probe<Vec<Registered>>), PlanError> {
     let mut inventory = detect_with(host);
     let facts = provision::probe_host(host);
+    let platform = host.platform_verdict();
     // The authoritative registry is read after probing, so a distro that arrived during the
     // probes is part of the evidence used for planning and the pre-existing GUIDs.
     let registered = match host.registered() {
@@ -560,7 +596,8 @@ fn windows_plan(
             info.distros = Probe::Present(Vec::new());
         }
     }
-    let preparation = provision::prepare_windows(catalog, profile, &inventory, &facts, &registered, name)?;
+    let preparation =
+        provision::prepare_windows_with_platform(catalog, profile, &inventory, &facts, &registered, &platform, name)?;
     Ok((preparation, registered))
 }
 
@@ -795,6 +832,8 @@ struct RunData {
     steps: Vec<ExecStep>,
     pre_guids: Vec<String>,
     owned: Option<String>,
+    /// A previously owned distro vanished and was released (D6, P7).
+    released: bool,
     started: BTreeSet<usize>,
     checked: BTreeSet<usize>,
     skipped: BTreeSet<usize>,
@@ -1001,7 +1040,7 @@ impl Executor {
         self.prepare_journal(&mut journal, plan_id, profile, name, &steps, &registered)
             .map_err(|error| named(&id, error))?;
         let data = self.load(&id)?.ok_or_else(corrupt)?;
-        self.execute(host, &id, data, journal, guest, cancel, observe).map_err(|error| named(&id, error))
+        self.execute(host, &id, data, journal, guest, cancel, observe, false).map_err(|error| named(&id, error))
     }
 
     /// Opt-in native Windows apply: replans fresh with [`preview_windows`], refuses a blocked
@@ -1065,7 +1104,7 @@ impl Executor {
             .map_err(|error| named(&id, error))?;
         let data = self.load(&id)?.ok_or_else(corrupt)?;
         created(&id);
-        self.execute(host, &id, data, journal, guest, cancel, observe).map_err(|error| named(&id, error))
+        self.execute(host, &id, data, journal, guest, cancel, observe, true).map_err(|error| named(&id, error))
     }
 
     /// Continues an interrupted, partial, cancelled, pending-restart or uncertain run from its
@@ -1150,7 +1189,8 @@ impl Executor {
         let mut journal = Journal::reopen(&self.journal_path(run))?;
         journal.append(&["resume", &now_ms().to_string()])?;
         begun();
-        self.execute(host, run, data, journal, guest, cancel, observe).map_err(|error| named(run, error))
+        let native = opt_in == ResumeOptIn::NativeWindowsElevated;
+        self.execute(host, run, data, journal, guest, cancel, observe, native).map_err(|error| named(run, error))
     }
 
     /// Describes exactly what would be deleted. Only for the owned distro, still under the same
@@ -1346,6 +1386,7 @@ impl Executor {
         guest: &[u8],
         cancel: &Cancel,
         observe: &mut dyn FnMut(&Event),
+        native: bool,
     ) -> Result<Outcome> {
         let mut state = RunState::Done;
         let mut problems = Vec::new();
@@ -1354,7 +1395,7 @@ impl Executor {
                 state = RunState::Cancelled;
                 break;
             }
-            match self.advance(host, id, index, &mut data, &mut journal, guest, observe) {
+            match self.advance(host, id, index, &mut data, &mut journal, guest, observe, native) {
                 Ok(Ok(())) => {}
                 Ok(Err(stop)) => {
                     let step = &data.steps[index];
@@ -1377,17 +1418,24 @@ impl Executor {
         // not passed (exit 0 waiting for restart, or uncertain elevation) keeps the run
         // pending-restart; cancel, errors or early stops never settle it.
         if let Some(waiting) = waiting_platform(&data) {
-            if waiting.ambiguous
-                && !matches!(data.elevated.get(&waiting.index).map(|(state, _)| *state), Some(ElevatedState::Ambiguous))
-            {
-                self.record_elevated(waiting.index, &mut data, &mut journal, ElevatedState::Ambiguous, None)?;
-            }
-            state = RunState::PendingRestart;
             let step_id = data.steps[waiting.index].id.clone();
-            if !problems.iter().any(|problem| problem.step == step_id) {
-                journal.append(&["failed", &waiting.index.to_string(), waiting.code, &now_ms().to_string()])?;
-                observe(&Event::Failed(step_id.clone(), waiting.code.to_string()));
-                problems.push(Problem { step: step_id, code: waiting.code.to_string() });
+            // A native check-only step dispatched nothing, so it never leaves a restart owed.
+            let nothing_dispatched = native && data.steps[waiting.index].commands.is_empty();
+            if !nothing_dispatched {
+                if waiting.ambiguous
+                    && !matches!(
+                        data.elevated.get(&waiting.index).map(|(state, _)| *state),
+                        Some(ElevatedState::Ambiguous)
+                    )
+                {
+                    self.record_elevated(waiting.index, &mut data, &mut journal, ElevatedState::Ambiguous, None)?;
+                }
+                state = RunState::PendingRestart;
+                if !problems.iter().any(|problem| problem.step == step_id) {
+                    journal.append(&["failed", &waiting.index.to_string(), waiting.code, &now_ms().to_string()])?;
+                    observe(&Event::Failed(step_id.clone(), waiting.code.to_string()));
+                    problems.push(Problem { step: step_id, code: waiting.code.to_string() });
+                }
             }
         }
         journal.append(&["end", state.label(), &now_ms().to_string()])?;
@@ -1405,13 +1453,19 @@ impl Executor {
         journal: &mut Journal,
         guest: &[u8],
         observe: &mut dyn FnMut(&Event),
+        native: bool,
     ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
         if data.checked.contains(&index) {
+            // Q5: only a platform step WITH a command is revalidated when an old journal says
+            // checked; a check-only step is not probed again on resume.
+            if native && data.steps[index].id == "wsl2" && !data.steps[index].commands.is_empty() {
+                return self.advance_wsl2(host, id, index, data, journal, observe, native);
+            }
             return Ok(Ok(()));
         }
         match data.steps[index].id.as_str() {
-            "distro" => self.advance_distro(host, id, index, data, journal, observe),
-            "wsl2" => self.advance_wsl2(host, id, index, data, journal, observe),
+            "distro" => self.advance_distro(host, id, index, data, journal, observe, native),
+            "wsl2" => self.advance_wsl2(host, id, index, data, journal, observe, native),
             "wsl-conf" => self.advance_guest(host, id, index, data, journal, guest, observe),
             "distro-restart" => self.advance_restart(host, id, index, data, journal, observe),
             _ => self.advance_generic(host, id, index, data, journal, observe),
@@ -1446,10 +1500,8 @@ impl Executor {
         self.advance_generic(host, _id, index, data, journal, observe)
     }
 
-    /// The platform step: a check failure after `--install --no-distribution` exited with 0
-    /// leaves the run `pending-restart`, and resuming only checks again (D7). An elevated
-    /// dispatch that might have launched is never repeated: its ambiguity is durable before
-    /// the error is returned, and every later resume only rechecks.
+    /// The platform step (Q2-Q6, P3-P5, D7). One pure table decides the native outcome for
+    /// both a fresh dispatch and a resume; check-only and command steps differ (Q4/Q5).
     fn advance_wsl2(
         &self,
         host: &dyn Host,
@@ -1458,36 +1510,81 @@ impl Executor {
         data: &mut RunData,
         journal: &mut Journal,
         observe: &mut dyn FnMut(&Event),
+        native: bool,
     ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
+        let has_command = !data.steps[index].commands.is_empty();
         let elevated = is_elevated_step(&data.steps[index]);
-        if data.started.contains(&index) {
+        let already_checked = data.checked.contains(&index);
+        let started = data.started.contains(&index);
+        if started || (native && has_command && already_checked) {
             if elevated && !data.exits.contains_key(&(index, 0)) {
                 let known = data.elevated.get(&index).map(|(state, _)| *state);
                 if !matches!(known, Some(ElevatedState::NotLaunched | ElevatedState::Ambiguous)) {
-                    // Old elevated journals and crashes after dispatch carry no definite
-                    // not-launched result: persist ambiguity before any check or return.
                     self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
                 }
             }
-            if self.run_checks(host, index, data)?.is_none() {
-                return self.mark_checked(index, data, journal, observe);
-            }
-            if data.exits.get(&(index, 0)) == Some(&0) {
-                // Never repeat the platform command while a restart is owed (D7).
-                return Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)));
-            }
-            if elevated && !data.exits.contains_key(&(index, 0)) {
-                let state = data.elevated.get(&index).map(|(state, _)| *state);
-                if state != Some(ElevatedState::NotLaunched) {
-                    if state != Some(ElevatedState::Ambiguous) {
-                        self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
+            if native {
+                // P5 / Q6: re-probe once here; the exit path never probes.
+                let verdict = host.platform_verdict();
+                let checks = self.run_checks(host, index, data)?;
+                let action = decide_platform(
+                    &verdict,
+                    data.exits.get(&(index, 0)).copied(),
+                    has_command,
+                    checks.is_none(),
+                );
+                match action {
+                    PlatformAction::Done => {
+                        if already_checked {
+                            return Ok(Ok(()));
+                        }
+                        return self.mark_checked(index, data, journal, observe);
                     }
-                    // Ambiguous launch: only rechecks may run until the check passes.
-                    return Ok(Err(Stop::new("elevation-ambiguous", RunState::PendingRestart)));
+                    PlatformAction::Stop { code, state } | PlatformAction::Retry { code, state } => {
+                        // Existing elevation-ambiguous rules win over the platform verdict.
+                        if elevated && !data.exits.contains_key(&(index, 0)) {
+                            let now = data.elevated.get(&index).map(|(state, _)| *state);
+                            if now != Some(ElevatedState::NotLaunched) {
+                                if now != Some(ElevatedState::Ambiguous) {
+                                    self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
+                                }
+                                return Ok(Err(Stop::new("elevation-ambiguous", RunState::PendingRestart)));
+                            }
+                        }
+                        if !matches!(action, PlatformAction::Retry { .. }) || already_checked {
+                            return Ok(Err(Stop::new(code, state)));
+                        }
+                        // Retry allowed after a proven nonzero exit or a not-launched UAC.
+                    }
                 }
-                // Definitely not launched: explicit native resume may retry after checks.
+            } else {
+                // Generic and CLI resume keep their earlier behaviour (P1).
+                let checks = self.run_checks(host, index, data)?;
+                if checks.is_none() {
+                    if already_checked {
+                        return Ok(Ok(()));
+                    }
+                    return self.mark_checked(index, data, journal, observe);
+                }
+                if elevated && !data.exits.contains_key(&(index, 0)) {
+                    let state = data.elevated.get(&index).map(|(state, _)| *state);
+                    if state != Some(ElevatedState::NotLaunched) {
+                        if state != Some(ElevatedState::Ambiguous) {
+                            self.record_elevated(index, data, journal, ElevatedState::Ambiguous, None)?;
+                        }
+                        return Ok(Err(Stop::new("elevation-ambiguous", RunState::PendingRestart)));
+                    }
+                }
+                if data.exits.get(&(index, 0)) == Some(&0) {
+                    return Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)));
+                }
+                if already_checked {
+                    return Ok(Err(checks.unwrap_or_else(|| Stop::new("check-failed", RunState::Partial))));
+                }
             }
-            // Fall through: an interrupted or partial non-elevated attempt may run again.
+        }
+        if already_checked {
+            return Ok(Ok(()));
         }
         self.mark_started(index, data, journal, observe)?;
         if let Some((mode, argv)) = data.steps[index].commands.first().cloned() {
@@ -1529,12 +1626,31 @@ impl Executor {
                 data.exits.insert((index, 0), output.exit_code.unwrap_or(-1));
             }
         }
-        match self.run_checks(host, index, data)? {
-            None => self.mark_checked(index, data, journal, observe),
-            Some(_) if data.exits.get(&(index, 0)) == Some(&0) => {
-                Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)))
+        if native {
+            // Fresh dispatch/check: probe once after the command (or for the check-only step).
+            let verdict = host.platform_verdict();
+            let checks = self.run_checks(host, index, data)?;
+            let action = decide_platform(
+                &verdict,
+                data.exits.get(&(index, 0)).copied(),
+                has_command,
+                checks.is_none(),
+            );
+            match action {
+                PlatformAction::Done => self.mark_checked(index, data, journal, observe),
+                PlatformAction::Stop { code, state } | PlatformAction::Retry { code, state } => {
+                    Ok(Err(Stop::new(code, state)))
+                }
             }
-            Some(stop) => Ok(Err(stop)),
+        } else {
+            let checks = self.run_checks(host, index, data)?;
+            match checks {
+                None => self.mark_checked(index, data, journal, observe),
+                Some(_) if data.exits.get(&(index, 0)) == Some(&0) => {
+                    Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)))
+                }
+                Some(stop) => Ok(Err(stop)),
+            }
         }
     }
 
@@ -1635,8 +1751,9 @@ impl Executor {
         }
     }
 
-    /// The distro step, with the ownership rules (D5, D6). The name must belong to a GUID that
-    /// did not exist before, and only after a clean exit, before any check.
+    /// The distro step, with the ownership rules (D5, D6) and the native install-failure
+    /// codes (P7). The name must belong to a GUID that did not exist before, and only after a
+    /// clean exit, before any check.
     fn advance_distro(
         &self,
         host: &dyn Host,
@@ -1645,11 +1762,13 @@ impl Executor {
         data: &mut RunData,
         journal: &mut Journal,
         observe: &mut dyn FnMut(&Event),
+        native: bool,
     ) -> std::result::Result<std::result::Result<(), Stop>, StoreError> {
         let listed = match self.registered_or_stop(host) {
             Ok(listed) => listed,
             Err(stop) => return Ok(Err(stop)),
         };
+        let mut had_owned = data.released;
         match listed.iter().find(|entry| entry.name.eq_ignore_ascii_case(&data.distro)) {
             Some(entry) if data.owned.as_deref().is_some_and(|owned| same_guid(owned, &entry.guid)) => {
                 // Owned and present: never run the command again, only finish the checks.
@@ -1668,7 +1787,24 @@ impl Executor {
             None => {
                 if let Some(gone) = data.owned.take() {
                     journal.append(&["released", &gone, &now_ms().to_string()])?;
+                    data.released = true;
+                    had_owned = true;
                 }
+            }
+        }
+        let was_started = data.started.contains(&index);
+        // P7: after an exit 0 that registered nothing, resume re-probes first and only runs the
+        // distro installer again once the platform is ready.
+        if native && !had_owned && was_started && data.exits.get(&(index, 0)) == Some(&0) {
+            match host.platform_verdict() {
+                PlatformVerdict::RestartRequired | PlatformVerdict::NotEnabled => {
+                    return Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)));
+                }
+                PlatformVerdict::VirtualizationOff => {
+                    return Ok(Err(Stop::new("virtualization-off", RunState::PendingRestart)));
+                }
+                // Q7: ready and unknown may retry the distro install (name absent, GUIDs excluded).
+                PlatformVerdict::Ready | PlatformVerdict::Unknown(_) => {}
             }
         }
         self.mark_started(index, data, journal, observe)?;
@@ -1706,11 +1842,34 @@ impl Executor {
                 // Ownership is durable before any check runs (D5).
                 journal.append(&["owned", &entry.guid, &now_ms().to_string()])?;
                 data.owned = Some(entry.guid.clone());
+                data.released = false;
             }
             // The name appeared in any other case: the run stays undecided about it.
             Some(_) => return Ok(Err(Stop::new("distro-unowned", RunState::Uncertain))),
-            // Whatever `--list` says, a distro without an identifier cannot be owned.
-            None => return Ok(Err(Stop::new("distro-missing", RunState::Partial))),
+            // P7: without prior ownership, a failed install is a new stable code; only an
+            // environment that was owned and vanished is still `distro-missing`.
+            None => {
+                if had_owned {
+                    return Ok(Err(Stop::new("distro-missing", RunState::Partial)));
+                }
+                if native {
+                    if exited_clean {
+                        match host.platform_verdict() {
+                            PlatformVerdict::RestartRequired | PlatformVerdict::NotEnabled => {
+                                return Ok(Err(Stop::new("pending-restart", RunState::PendingRestart)));
+                            }
+                            PlatformVerdict::VirtualizationOff => {
+                                return Ok(Err(Stop::new("virtualization-off", RunState::PendingRestart)));
+                            }
+                            PlatformVerdict::Ready | PlatformVerdict::Unknown(_) => {
+                                return Ok(Err(Stop::new("distro-install-failed", RunState::Partial)));
+                            }
+                        }
+                    }
+                    return Ok(Err(Stop::new("distro-install-failed", RunState::Partial)));
+                }
+                return Ok(Err(Stop::new("distro-missing", RunState::Partial)));
+            }
         }
         match self.run_checks(host, index, data)? {
             None => self.mark_checked(index, data, journal, observe),
@@ -1984,8 +2143,14 @@ impl Executor {
                     };
                     data.answers.insert(index, answer);
                 }
-                ["owned", guid, _] => data.owned = Some(guid.to_string()),
-                ["released", guid, _] if data.owned.as_deref() == Some(*guid) => data.owned = None,
+                ["owned", guid, _] => {
+                    data.owned = Some(guid.to_string());
+                    data.released = false;
+                }
+                ["released", guid, _] if data.owned.as_deref() == Some(*guid) => {
+                    data.owned = None;
+                    data.released = true;
+                }
                 ["checked", index, _] => {
                     data.checked.insert(number(index)?);
                 }
@@ -2015,6 +2180,66 @@ impl Executor {
     }
 }
 
+/// What the platform step should do for one native attempt (Q2-Q5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlatformAction {
+    Done,
+    Stop { code: &'static str, state: RunState },
+    Retry { code: &'static str, state: RunState },
+}
+
+/// Pure table of the native platform-step outcome (Q2-Q5).
+fn decide_platform(
+    verdict: &PlatformVerdict,
+    exit: Option<i32>,
+    has_command: bool,
+    version_ok: bool,
+) -> PlatformAction {
+    use PlatformAction::{Done, Retry, Stop};
+    if !has_command {
+        return match verdict {
+            PlatformVerdict::Ready | PlatformVerdict::Unknown(_) if version_ok => Done,
+            PlatformVerdict::Ready | PlatformVerdict::Unknown(_) => {
+                Stop { code: "check-failed", state: RunState::Partial }
+            }
+            PlatformVerdict::RestartRequired => {
+                Stop { code: "pending-restart", state: RunState::Partial }
+            }
+            PlatformVerdict::NotEnabled => {
+                Stop { code: "platform-not-enabled", state: RunState::Partial }
+            }
+            PlatformVerdict::VirtualizationOff => {
+                Stop { code: "virtualization-off", state: RunState::Partial }
+            }
+        };
+    }
+    match verdict {
+        PlatformVerdict::Ready => {
+            if version_ok {
+                Done
+            } else {
+                match exit {
+                    Some(0) => Stop { code: "pending-restart", state: RunState::PendingRestart },
+                    _ => Retry { code: "check-failed", state: RunState::Partial },
+                }
+            }
+        }
+        PlatformVerdict::Unknown(_) => {
+            Stop { code: "platform-unproven", state: RunState::PendingRestart }
+        }
+        PlatformVerdict::RestartRequired => {
+            Stop { code: "pending-restart", state: RunState::PendingRestart }
+        }
+        PlatformVerdict::NotEnabled => match exit {
+            Some(0) => Stop { code: "pending-restart", state: RunState::PendingRestart },
+            _ => Retry { code: "platform-not-enabled", state: RunState::Partial },
+        },
+        PlatformVerdict::VirtualizationOff => {
+            Stop { code: "virtualization-off", state: RunState::PendingRestart }
+        }
+    }
+}
+
 const REGISTRY_UNREADABLE: &str = "registry-unreadable";
 
 /// Step ids of a run, with those already checked and skipped.
@@ -2039,9 +2264,10 @@ struct PlatformWait {
     ambiguous: bool,
 }
 
-/// A platform step (the exact platform install) that was started and not checked, with an exit
-/// code 0 waiting for restart or an uncertain elevation. A declined/not-launched or nonzero
-/// exit may still end cancelled.
+/// A platform step (the exact platform install) that was started and not checked, with an
+/// exit code 0 waiting for restart or an uncertain elevation. Journal evidence only (Q6):
+/// the exit path never probes the host again. A declined/not-launched or nonzero exit may
+/// still end cancelled.
 fn waiting_platform(data: &RunData) -> Option<PlatformWait> {
     for (index, step) in data.steps.iter().enumerate() {
         if !(step.id == "wsl2" || is_elevated_step(step))
@@ -2634,6 +2860,163 @@ mod registry_probe {
             *fake.answer.borrow_mut() = answer;
             let error = read_registered(&fake).unwrap_err();
             assert!(error.contains(expected), "{error}");
+        }
+    }
+}
+
+/// The platform probe runs with a fixed script and a 30 s bound (L134, L189); failures are
+/// always unknown, never ready.
+#[cfg(test)]
+mod platform_probe {
+    use std::cell::RefCell;
+    use std::time::Duration;
+    use crate::{CommandOutput, SystemProbe, MAX_COMMAND_BYTES, POWERSHELL_EXE};
+    use super::{parse_platform_verdict, read_platform_verdict, PlatformVerdict, PLATFORM_SCRIPT};
+
+    struct Fake {
+        answer: RefCell<CommandOutput>,
+        calls: RefCell<Vec<(String, Vec<String>, Duration, usize)>>,
+    }
+
+    impl SystemProbe for Fake {
+        fn os(&self) -> String {
+            "windows".to_string()
+        }
+        fn env_var(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn file_exists(&self, _: &str) -> std::result::Result<bool, String> {
+            Ok(true)
+        }
+        fn read_text_bounded(&self, _: &str, _: usize) -> std::result::Result<String, String> {
+            Err("unused".to_string())
+        }
+        fn run_bounded(
+            &self,
+            program: &str,
+            args: &[&str],
+            timeout: Duration,
+            max_bytes: usize,
+        ) -> std::result::Result<CommandOutput, String> {
+            self.calls.borrow_mut().push((
+                program.to_string(),
+                args.iter().map(|arg| arg.to_string()).collect(),
+                timeout,
+                max_bytes,
+            ));
+            Ok(self.answer.borrow().clone())
+        }
+    }
+
+    fn output(exit: Option<i32>, timed_out: bool, truncated: bool, stdout: &str) -> CommandOutput {
+        CommandOutput {
+            exit_code: exit,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            timed_out,
+            truncated,
+        }
+    }
+
+    #[test]
+    fn platform_probe_is_fixed_bounded_and_fails_closed() {
+        let ready = "install_status=absent\nservice_hns=present\nservice_vmcompute=present\nservice_vfpext=present\nbuild=26100\nhypervisor=True\nfeature=1\n";
+        let fake = Fake {
+            answer: RefCell::new(output(Some(0), false, false, ready)),
+            calls: RefCell::new(Vec::new()),
+        };
+        assert_eq!(read_platform_verdict(&fake), PlatformVerdict::Ready);
+        {
+            let calls = fake.calls.borrow();
+            assert_eq!(calls.len(), 1);
+            let (program, args, timeout, max_bytes) = &calls[0];
+            assert_eq!(program, POWERSHELL_EXE);
+            assert_eq!(&args[..4], ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+            assert_eq!(args.len(), 5);
+            assert_eq!(args[4], PLATFORM_SCRIPT);
+            assert_eq!(*timeout, Duration::from_secs(30));
+            assert_eq!(*max_bytes, MAX_COMMAND_BYTES);
+        }
+        for needle in [
+            "InstallStatus",
+            r#"HKLM:\SYSTEM\CurrentControlSet\Services\"#,
+            "HNS",
+            "vmcompute",
+            "vfpext",
+            "Test-Path",
+            "CurrentBuildNumber",
+            "Win32_OptionalFeature",
+            "VirtualMachinePlatform",
+            "Win32_ComputerSystem",
+            "HypervisorPresent",
+            "HRESULT 0x800f0831,",
+            "feature=not-queried",
+            "22621",
+        ] {
+            assert!(PLATFORM_SCRIPT.contains(needle), "missing {needle}");
+        }
+        assert!(!PLATFORM_SCRIPT.contains("--status"), "no localized status text");
+        let service = PLATFORM_SCRIPT.find("service_hns=").unwrap();
+        let wmi = PLATFORM_SCRIPT.find("Win32_OptionalFeature").unwrap();
+        assert!(service < wmi && PLATFORM_SCRIPT.find("$svc+'HNS'").unwrap() < wmi, "services before WMI");
+        assert_eq!(parse_platform_verdict(ready), PlatformVerdict::Ready);
+        for answer in [
+            output(None, true, false, ""),
+            output(Some(0), false, true, ready),
+            output(Some(1), false, false, ready),
+            output(Some(0), false, false, "garbage\n"),
+        ] {
+            *fake.answer.borrow_mut() = answer;
+            assert!(matches!(read_platform_verdict(&fake), PlatformVerdict::Unknown(_)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod platform_decision {
+    use super::{decide_platform, PlatformAction, PlatformVerdict, RunState};
+
+    #[test]
+    fn platform_decision_table_covers_every_combination() {
+        let stop = |code, state| PlatformAction::Stop { code, state };
+        let retry = |code, state| PlatformAction::Retry { code, state };
+        let cases = [
+            // Check-only platform step (WSL was already installed).
+            (PlatformVerdict::Ready, None, false, true, PlatformAction::Done),
+            (PlatformVerdict::Unknown("x".into()), None, false, true, PlatformAction::Done),
+            (PlatformVerdict::Ready, None, false, false, stop("check-failed", RunState::Partial)),
+            (PlatformVerdict::Unknown("x".into()), None, false, false, stop("check-failed", RunState::Partial)),
+            (PlatformVerdict::RestartRequired, None, false, true, stop("pending-restart", RunState::Partial)),
+            (PlatformVerdict::RestartRequired, None, false, false, stop("pending-restart", RunState::Partial)),
+            (PlatformVerdict::NotEnabled, None, false, true, stop("platform-not-enabled", RunState::Partial)),
+            (PlatformVerdict::NotEnabled, None, false, false, stop("platform-not-enabled", RunState::Partial)),
+            (PlatformVerdict::VirtualizationOff, None, false, true, stop("virtualization-off", RunState::Partial)),
+            (PlatformVerdict::VirtualizationOff, None, false, false, stop("virtualization-off", RunState::Partial)),
+            // Command dispatched: ready succeeds only with a passing version check, whatever the exit.
+            (PlatformVerdict::Ready, Some(0), true, true, PlatformAction::Done),
+            (PlatformVerdict::Ready, Some(1), true, true, PlatformAction::Done),
+            (PlatformVerdict::Ready, None, true, true, PlatformAction::Done),
+            (PlatformVerdict::Ready, Some(0), true, false, stop("pending-restart", RunState::PendingRestart)),
+            (PlatformVerdict::Ready, Some(1), true, false, retry("check-failed", RunState::Partial)),
+            (PlatformVerdict::Ready, None, true, false, retry("check-failed", RunState::Partial)),
+            (PlatformVerdict::Unknown("x".into()), Some(0), true, true, stop("platform-unproven", RunState::PendingRestart)),
+            (PlatformVerdict::Unknown("x".into()), Some(1), true, true, stop("platform-unproven", RunState::PendingRestart)),
+            (PlatformVerdict::Unknown("x".into()), None, true, false, stop("platform-unproven", RunState::PendingRestart)),
+            (PlatformVerdict::RestartRequired, Some(0), true, true, stop("pending-restart", RunState::PendingRestart)),
+            (PlatformVerdict::RestartRequired, Some(1), true, false, stop("pending-restart", RunState::PendingRestart)),
+            (PlatformVerdict::NotEnabled, Some(0), true, true, stop("pending-restart", RunState::PendingRestart)),
+            (PlatformVerdict::NotEnabled, Some(1), true, true, retry("platform-not-enabled", RunState::Partial)),
+            (PlatformVerdict::NotEnabled, None, true, false, retry("platform-not-enabled", RunState::Partial)),
+            (PlatformVerdict::VirtualizationOff, Some(0), true, true, stop("virtualization-off", RunState::PendingRestart)),
+            (PlatformVerdict::VirtualizationOff, Some(1), true, true, stop("virtualization-off", RunState::PendingRestart)),
+            (PlatformVerdict::VirtualizationOff, None, true, false, stop("virtualization-off", RunState::PendingRestart)),
+        ];
+        for (verdict, exit, has_command, version_ok, expected) in cases {
+            assert_eq!(
+                decide_platform(&verdict, exit, has_command, version_ok),
+                expected,
+                "{verdict:?}/{exit:?}/{has_command}/{version_ok}"
+            );
         }
     }
 }

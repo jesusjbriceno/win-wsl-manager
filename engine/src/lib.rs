@@ -10,6 +10,8 @@ pub mod provision;
 pub mod run_cli;
 pub mod store;
 
+pub use provision::{parse_platform_verdict, PlatformVerdict};
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};

@@ -14,7 +14,7 @@ use win_wsl_manager::install_ui::{App as InstallApp, Glue as InstallGlue};
 use win_wsl_manager::{may_close, Busy, CreationEnding};
 use win_wsl_manager_engine::analysis::ANALYSIS_SCRIPT;
 use win_wsl_manager_engine::guest::GUEST_INSTALL_PATH;
-use win_wsl_manager_engine::host::{ElevatedError, Executor, Host, Registered, RunState};
+use win_wsl_manager_engine::host::{ElevatedError, Executor, Host, PlatformVerdict, Registered, RunState};
 use win_wsl_manager_engine::install::PREVIEW_SCRIPT;
 use win_wsl_manager_engine::store::{Journal, Store};
 use win_wsl_manager_engine::{
@@ -303,6 +303,9 @@ impl SystemProbe for Fake {
 }
 
 impl Host for Fake {
+    fn platform_verdict(&self) -> PlatformVerdict {
+        PlatformVerdict::Ready
+    }
     fn registered(&self) -> Result<Vec<Registered>, String> {
         let (panics, error, registry, gate) = {
             let mut inner = self.0.lock().unwrap();
@@ -891,7 +894,7 @@ fn only_one_name_field_is_accepted_and_every_other_body_is_refused_before_any_wo
 }
 
 #[test]
-fn first_distro_preview_is_ready_with_a_warning_and_safe_step_facts() {
+fn first_distro_preview_is_ready_without_a_warning_and_safe_step_facts() {
     let f = fixture("first");
     // The first success body carries only the user's name.
     let body = "{\"name\":\"wwm-lab\"}";
@@ -911,7 +914,7 @@ fn first_distro_preview_is_ready_with_a_warning_and_safe_step_facts() {
     assert!(preview.contains("\"release\":\"Ubuntu-26.04\""), "{preview}");
     assert!(preview.contains("\"status\":\"ready\""), "{preview}");
     assert!(preview.contains("\"blocked\":false"), "{preview}");
-    assert!(preview.contains("\"warnings\":[\"wsl2-unproven\"]"), "{preview}");
+    assert!(preview.contains("\"warnings\":[]"), "{preview}");
     assert!(preview.contains("\"problems\":[]"), "{preview}");
     assert!(preview.contains("\"replanAfter\":true"), "{preview}");
     assert!(preview.contains("\"interactive\":true"), "{preview}");

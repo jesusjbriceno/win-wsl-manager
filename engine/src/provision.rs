@@ -32,6 +32,110 @@ const EXCLUDED: [(&str, &str); 2] = [
     ("distro-backup", "a new distro has nothing to back up; the existing ones are not touched"),
 ];
 
+/// Typed native-Windows verdict on whether WSL2 can start here (P1, P2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlatformVerdict {
+    /// Services, feature and (from build 22621) vfpext are present.
+    Ready,
+    /// WSL's installer left its volatile `InstallStatus`, so Windows needs a restart.
+    RestartRequired,
+    /// A required service is proven absent, the feature is not enabled, or Windows does not know it.
+    NotEnabled,
+    /// Services and feature are fine but firmware virtualization is off (Q2).
+    VirtualizationOff,
+    /// A read error, timeout or malformed answer; never treated as ready.
+    Unknown(String),
+}
+
+/// Parses the fixed platform probe output. Pure, and fail-closed on any doubt.
+///
+/// The script emits `key=value` lines: `install_status=present` alone means a restart is owed;
+/// otherwise `install_status=absent`, the three service lines, `build`, `hypervisor` and
+/// `feature` are required. `feature=not-queried` is accepted only when a required service is
+/// absent (Q1). Anything malformed, missing or errored is unknown.
+pub fn parse_platform_verdict(text: &str) -> PlatformVerdict {
+    let unknown = |why: &str| PlatformVerdict::Unknown(why.to_string());
+    let text = text.trim_start_matches('\u{feff}');
+    let mut values: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return unknown("malformed platform probe line");
+        };
+        if !matches!(
+            key,
+            "install_status"
+                | "service_hns"
+                | "service_vmcompute"
+                | "service_vfpext"
+                | "build"
+                | "hypervisor"
+                | "feature"
+        ) || values.insert(key, value).is_some()
+        {
+            return unknown("unexpected or repeated platform probe field");
+        }
+    }
+    match values.get("install_status").copied() {
+        Some("present") => return PlatformVerdict::RestartRequired,
+        Some("absent") => {}
+        _ => return unknown("missing install status"),
+    }
+    let service = |key: &str| match values.get(key).copied() {
+        Some("present") => Some(true),
+        Some("absent") => Some(false),
+        _ => None,
+    };
+    let (Some(hns), Some(vmcompute), Some(vfpext)) = (
+        service("service_hns"),
+        service("service_vmcompute"),
+        service("service_vfpext"),
+    ) else {
+        return unknown("missing or malformed service state");
+    };
+    let Some(build) = values
+        .get("build")
+        .and_then(|value| (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())).then_some(*value))
+        .and_then(|value| value.parse::<u32>().ok())
+    else {
+        return unknown("malformed Windows build");
+    };
+    let required_absent = !hns || !vmcompute || (build >= 22621 && !vfpext);
+    let Some(feature) = values.get("feature").copied() else {
+        return unknown("missing feature state");
+    };
+    if feature == "not-queried" {
+        return if required_absent {
+            PlatformVerdict::NotEnabled
+        } else {
+            unknown("the feature was not queried while all required services exist")
+        };
+    }
+    let hypervisor = match values.get("hypervisor").copied() {
+        Some("True" | "true") => true,
+        Some("False" | "false") => false,
+        _ => return unknown("missing or malformed hypervisor state"),
+    };
+    match feature {
+        "error" => return unknown("the feature query failed"),
+        "1" => {}
+        // Win32_OptionalFeature InstallState: 2 disabled, 3 absent, 4 unknown; no instance or
+        // DISM's 0x800f0831 means Windows does not know the feature at all.
+        "2" | "3" | "4" | "unknown" | "absent" | "0x800f0831" => return PlatformVerdict::NotEnabled,
+        _ => return unknown("malformed feature state"),
+    }
+    if required_absent {
+        return PlatformVerdict::NotEnabled;
+    }
+    if !hypervisor {
+        return PlatformVerdict::VirtualizationOff;
+    }
+    PlatformVerdict::Ready
+}
+
 /// What the installed WSL can do, beyond the general inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostFacts {
@@ -504,6 +608,27 @@ pub fn prepare_windows(
     registered: &Probe<Vec<Registered>>,
     name: &str,
 ) -> Result<Preparation, PlanError> {
+    prepare_windows_with_platform(
+        catalog,
+        profile,
+        inventory,
+        facts,
+        registered,
+        &PlatformVerdict::Unknown("not checked".to_string()),
+        name,
+    )
+}
+
+/// Native Windows preview with the typed platform verdict (P1, P2, P6).
+pub fn prepare_windows_with_platform(
+    catalog: &Catalog,
+    profile: &str,
+    inventory: &Inventory,
+    facts: &HostFacts,
+    registered: &Probe<Vec<Registered>>,
+    platform: &PlatformVerdict,
+    name: &str,
+) -> Result<Preparation, PlanError> {
     if inventory.platform.os != "windows"
         || inventory.platform.in_wsl != Probe::Present(false)
         || inventory.running_distro != Probe::Absent
@@ -514,7 +639,7 @@ pub fn prepare_windows(
         ));
     }
     let later = checked_later(catalog, profile, name)?;
-    let (planned, warnings) = plan_windows_steps(inventory, facts, registered, name);
+    let (planned, warnings) = plan_windows_steps(inventory, facts, registered, platform, name);
     Ok(finish_preparation(profile, name, later, planned, warnings))
 }
 
@@ -589,6 +714,7 @@ fn plan_windows_steps(
     inventory: &Inventory,
     facts: &HostFacts,
     registered: &Probe<Vec<Registered>>,
+    platform: &PlatformVerdict,
     name: &str,
 ) -> (Result<(Vec<Step>, bool), Vec<Problem>>, Vec<Problem>) {
     let mut findings = WindowsFindings::new();
@@ -650,6 +776,37 @@ fn plan_windows_steps(
         return (Err(findings.blockers), findings.warnings);
     }
     let registered = list;
+    // P6: the typed platform verdict decides the platform-only and restart cases before the
+    // distro list proxy is consulted.
+    if matches!(platform, PlatformVerdict::NotEnabled) {
+        if target_registered {
+            findings.block("distro-exists", "that name is already in use; existing distros are never changed");
+        }
+        if !findings.blockers.is_empty() {
+            return (Err(findings.blockers), findings.warnings);
+        }
+        return (Ok((vec![install_platform()], true)), findings.warnings);
+    }
+    if matches!(platform, PlatformVerdict::VirtualizationOff) {
+        findings.block(
+            "virtualization-off",
+            "firmware virtualization is disabled on this computer",
+        );
+        if target_registered {
+            findings.block("distro-exists", "that name is already in use; existing distros are never changed");
+        }
+        return (Err(findings.blockers), findings.warnings);
+    }
+    if matches!(platform, PlatformVerdict::RestartRequired) {
+        findings.block(
+            "pending-restart",
+            "WSL was installed and Windows needs to restart before it can work",
+        );
+        if target_registered {
+            findings.block("distro-exists", "that name is already in use; existing distros are never changed");
+        }
+        return (Err(findings.blockers), findings.warnings);
+    }
     let mut default = None;
     let mut known_list = None;
     let mut empty = false;
@@ -693,14 +850,17 @@ fn plan_windows_steps(
     if target_registered {
         findings.block("distro-exists", "that name is already in use; existing distros are never changed");
     }
-    if empty {
-        findings.warn(
-            "wsl2-unproven",
-            "no listed distro proves WSL2 works; the WSL version alone does not prove virtualization",
-        );
-    } else if let Some(list) = known_list {
-        if !list.iter().any(|d| d.version == WslVersion::V2) {
-            findings.block("wsl2-unproven", "no listed distro shows that WSL2 works on this computer");
+    // P6: ready removes the old WSL2-proven warning/blocker; unknown keeps today's proxy.
+    if matches!(platform, PlatformVerdict::Unknown(_)) {
+        if empty {
+            findings.warn(
+                "wsl2-unproven",
+                "no listed distro proves WSL2 works; the WSL version alone does not prove virtualization",
+            );
+        } else if let Some(list) = known_list {
+            if !list.iter().any(|d| d.version == WslVersion::V2) {
+                findings.block("wsl2-unproven", "no listed distro shows that WSL2 works on this computer");
+            }
         }
     }
     findings.blockers.extend(facts_problems(facts));
