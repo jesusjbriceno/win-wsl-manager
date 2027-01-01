@@ -3022,3 +3022,26 @@ fn a_checked_step_that_fails_again_shows_its_cause() {
     let unsettled = unsettled_json(&get(&f.app).1);
     assert!(unsettled.contains("\"code\":\"virtualization-off\""), "{unsettled}");
 }
+
+#[test]
+fn the_unsettled_cause_follows_the_record_order_of_each_step() {
+    let cases: [(&str, &[&str], &str); 3] = [
+        // A later failure replaces the earlier one.
+        ("later", &["failed", "0", "virtualization-off", "0"], "\"code\":\"virtualization-off\""),
+        // Another step passing does not settle this failure.
+        ("other", &["checked", "1", "0"], "\"code\":\"platform-unproven\""),
+        // A skipped step settles it like a checked one.
+        ("skipped", &["skipped", "0", "0"], "\"code\":null"),
+    ];
+    for (name, record, want) in cases {
+        let f = fixture(&format!("unsettled-code-{name}"));
+        let run = "run-0000000000000-0-0";
+        craft_unsettled_pending_with_code(&f.journal, run, "platform-unproven");
+        let mut log = Journal::reopen(&f.journal.join("runs").join(run).join("journal")).unwrap();
+        log.append(record).unwrap();
+        log.append(&["end", "pending-restart", "0"]).unwrap();
+        drop(log);
+        let unsettled = unsettled_json(&get(&f.app).1);
+        assert!(unsettled.contains(want), "{name}: {unsettled}");
+    }
+}
