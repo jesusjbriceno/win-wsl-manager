@@ -103,7 +103,11 @@ fn the_creation_notice_carries_no_names_paths_codes_and_the_install_stays_as_bef
             assert!(!title.is_empty() && !body.is_empty(), "creation {ending:?} {lang}");
             assert!(title.contains("Creaci") || title.contains("Creation"), "{title}");
             for text in [title, body] {
-                for bad in ["\\", "/", "C:", "wsl.exe", "Ubuntu", "wwm-lab", "pending-restart", "elevation-ambiguous"] {
+                for bad in [
+                    "\\", "/", "C:", "wsl.exe", "Ubuntu", "wwm-lab", "pending-restart", "elevation-ambiguous",
+                    "platform-not-enabled", "virtualization-off", "platform-unproven",
+                    "distro-install-failed", "distro-missing",
+                ] {
                     assert!(!text.contains(bad), "the creation notice carries {bad}: {text}");
                 }
             }

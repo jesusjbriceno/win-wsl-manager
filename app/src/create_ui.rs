@@ -67,7 +67,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use win_wsl_manager_engine::apply::Cancel;
 use win_wsl_manager_engine::host::{preview_windows, Event, Executor, Host, Outcome, ResumableRun, RunState, UnsettledRun};
-use win_wsl_manager_engine::store::StoreError;
+use win_wsl_manager_engine::store::{Journal, StoreError};
 use win_wsl_manager_engine::plan::Catalog;
 use win_wsl_manager_engine::provision::{self, Preparation};
 
@@ -264,10 +264,18 @@ struct Shared {
     epoch: u64,
 }
 
+/// The unsettled run plus the problem code its journal recorded last, so the page can
+/// explain a pending-restart caused by virtualization or an unproven platform.
+#[derive(Clone)]
+struct UnsettledView {
+    run: UnsettledRun,
+    code: Option<String>,
+}
+
 /// The resumable and unsettled runs from one journal read.
 #[derive(Clone)]
 struct JournalState {
-    unsettled: Option<UnsettledRun>,
+    unsettled: Option<UnsettledView>,
     resumable: Vec<ResumableRun>,
 }
 
@@ -328,6 +336,28 @@ fn journal_signature(journal: &Path) -> u64 {
     hasher.finish()
 }
 
+/// The problem code of the last failed step that was not later checked or skipped, read
+/// from the same journal records the engine replays. `None` when there is no such record.
+fn failed_code(journal: &Path, id: &str) -> Option<String> {
+    let path = journal.join("runs").join(id).join("journal");
+    let records = Journal::read(&path).ok()?;
+    let mut failed: Option<(String, String)> = None;
+    let mut finished: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for record in records {
+        let Some(kind) = record.first().map(String::as_str) else { continue };
+        if matches!(kind, "checked" | "skipped") {
+            if let Some(index) = record.get(1) {
+                finished.insert(index.clone());
+            }
+        } else if kind == "failed" {
+            if let (Some(index), Some(code)) = (record.get(1), record.get(2)) {
+                failed = Some((index.clone(), code.clone()));
+            }
+        }
+    }
+    failed.filter(|(index, _)| !finished.contains(index)).map(|(_, code)| code)
+}
+
 /// Reads the journal outside every app lock. A missing runs folder is simply no pending runs;
 /// any unreadable or damaged journal is a stable error code, never "nothing pending".
 fn read_journal(journal: &Path) -> Result<JournalState, String> {
@@ -344,6 +374,10 @@ fn read_journal(journal: &Path) -> Result<JournalState, String> {
         Err(_) if unsettled.is_some() => Vec::new(),
         Err(error) => return Err(error.code.to_string()),
     };
+    let unsettled = unsettled.map(|run| {
+        let code = failed_code(journal, &run.id);
+        UnsettledView { run, code }
+    });
     Ok(JournalState { unsettled, resumable })
 }
 
@@ -1043,7 +1077,8 @@ impl App {
             }
             Ok(journal) => journal,
         };
-        let (steps, checked, skipped) = if let Some(run) = journal_state.unsettled {
+        let (steps, checked, skipped) = if let Some(view) = journal_state.unsettled {
+            let run = view.run;
             if run.id != run_id {
                 lock(&self.shared).transitioning = false;
                 return json_code("not-unsettled");
@@ -1157,7 +1192,7 @@ impl App {
             Ok(state) => state,
         };
         match journal_state.unsettled {
-            Some(ref run) if run.id == run_id => {}
+            Some(ref view) if view.run.id == run_id => {}
             _ => {
                 lock(&self.shared).transitioning = false;
                 return json_code("not-unsettled");
@@ -1313,7 +1348,8 @@ impl App {
             }
             out.push_str(",\"unsettled\":");
             match &journal {
-                Ok(JournalState { unsettled: Some(run), .. }) => {
+                Ok(JournalState { unsettled: Some(view), .. }) => {
+                    let run = &view.run;
                     let can_resume = matches!(
                         run.state,
                         RunState::Interrupted | RunState::Uncertain | RunState::PendingRestart
@@ -1323,10 +1359,14 @@ impl App {
                     write_json_string(&mut out, &run.id);
                     out.push_str(",\"distro\":");
                     write_json_string(&mut out, &run.distro);
+                    let _ = write!(out, ",\"state\":\"{}\",\"code\":", run.state.label());
+                    match &view.code {
+                        Some(code) => write_json_string(&mut out, code),
+                        None => out.push_str("null"),
+                    }
                     let _ = write!(
                         out,
-                        ",\"state\":\"{}\",\"canResume\":{can_resume},\"canSettle\":true,\"needsRemoval\":{needs_removal},\"elevationUncertain\":{}}}",
-                        run.state.label(),
+                        ",\"canResume\":{can_resume},\"canSettle\":true,\"needsRemoval\":{needs_removal},\"elevationUncertain\":{}}}",
                         run.elevation_uncertain
                     );
                 }
@@ -1425,7 +1465,7 @@ fn start_next_step(shared: &Mutex<Shared>) {
 /// install, is not a failure.
 fn stopped_state(code: &str) -> &'static str {
     match code {
-        "pending-restart" | "elevation-ambiguous" => "waiting",
+        "pending-restart" | "elevation-ambiguous" | "virtualization-off" | "platform-unproven" => "waiting",
         _ => "failed",
     }
 }

@@ -720,6 +720,19 @@ fn craft_unsettled_as(journal: &Path, id: &str) {
     log.append(&["prepared", "0"]).unwrap();
 }
 
+/// A pending-restart journal carrying the exact problem code the engine recorded.
+fn craft_unsettled_pending_with_code(journal: &Path, id: &str, code: &str) {
+    let _ = Store::open(journal).unwrap();
+    let dir = journal.join("runs").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let mut log = Journal::create(&dir.join("journal")).unwrap();
+    log.append(&["begin", "host-1", "plan-id", "wsl-base", "wwm-lab", "hash", "0"]).unwrap();
+    log.append(&["step", "0", "wsl2"]).unwrap();
+    log.append(&["prepared", "0"]).unwrap();
+    log.append(&["failed", "0", code, "0"]).unwrap();
+    log.append(&["end", "pending-restart", "0"]).unwrap();
+}
+
 fn count_runs(journal: &Path) -> usize {
     fs::read_dir(journal.join("runs")).map(|entries| entries.count()).unwrap_or(0)
 }
@@ -1556,12 +1569,34 @@ fn state_reports_the_unsettled_run_from_the_journal_without_touching_busy_or_hos
     assert!(unsettled.contains("\"canSettle\":true"), "{json}");
     assert!(unsettled.contains("\"needsRemoval\":false"), "{json}");
     assert!(unsettled.contains("\"elevationUncertain\":false"), "{json}");
+    assert!(unsettled.contains("\"code\":null"), "{json}");
     assert!(json.contains("\"journalError\":null"), "{json}");
     assert!(json.contains("\"freshPreviewRequired\":false"), "{json}");
     assert_eq!(f.fake.probes().len(), probes, "reading the state probed the host");
     assert_eq!(f.fake.mutations().len(), mutations);
     assert!(f.busy.claim("backup"));
     f.busy.release("backup");
+}
+
+#[test]
+fn unsettled_state_reports_the_problem_code_for_new_pending_restart_cases() {
+    for code in ["virtualization-off", "platform-unproven", "pending-restart"] {
+        let f = fixture(&format!("unsettled-code-{code}"));
+        let run = "run-0000000000000-0-0";
+        craft_unsettled_pending_with_code(&f.journal, run, code);
+        let (_, json) = get(&f.app);
+        let unsettled = unsettled_json(&json);
+        assert!(unsettled.contains(&format!("\"run\":\"{run}\"")), "{json}");
+        assert!(unsettled.contains("\"state\":\"pending-restart\""), "{json}");
+        assert!(unsettled.contains(&format!("\"code\":\"{code}\"")), "{json}");
+        assert!(unsettled.contains("\"canResume\":true"), "{json}");
+        assert!(unsettled.contains("\"elevationUncertain\":false"), "{json}");
+    }
+    // An interrupted journal with no recorded failure still carries a null code, never a made-up one.
+    let f = fixture("unsettled-code-null");
+    craft_unsettled(&f.journal);
+    let unsettled = unsettled_json(&get(&f.app).1);
+    assert!(unsettled.contains("\"code\":null"), "{unsettled}");
 }
 
 #[test]
@@ -2535,6 +2570,13 @@ fn creation_ending_has_exactly_five_endings_and_never_overclaims() {
         (Some(S::Done), Some("internal-error"), true),
         (Some(S::Cancelled), Some("internal-error"), true),
         (Some(S::PendingRestart), Some("command-failed"), true),
+        (Some(S::PendingRestart), Some("virtualization-off"), true),
+        (Some(S::PendingRestart), Some("platform-unproven"), false),
+        (Some(S::Partial), Some("pending-restart"), true),
+        (Some(S::Partial), Some("platform-not-enabled"), true),
+        (Some(S::Partial), Some("virtualization-off"), true),
+        (Some(S::Partial), Some("distro-install-failed"), true),
+        (Some(S::Partial), Some("distro-missing"), true),
         (None, Some("internal-error"), true),
         (None, None, false),
     ] {

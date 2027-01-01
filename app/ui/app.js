@@ -18,7 +18,7 @@ const TEXTS = {
     isDefault: 'Predeterminado',
     states: { Running: 'En marcha', Stopped: 'Detenido' },
     nextNoWsl: 'Para trabajar con Linux hace falta WSL y un entorno. Puedes crear uno aquí abajo.',
-    nextEmpty: 'WSL está listo, pero todavía no hay ningún entorno. Puedes crear uno aquí abajo.',
+    nextEmpty: 'WSL está instalado, pero todavía no hay ningún entorno. Puedes crear uno aquí abajo.',
     nextSome: 'Puedes revisar o completar uno de estos entornos, crear otro aquí abajo o hacer una copia sin tocar los que ya tienes.',
     nextUnknown: 'No se pudieron leer los entornos, así que no se propone ningún cambio.',
     backupTitle: 'Respaldar todos los entornos',
@@ -250,6 +250,7 @@ const TEXTS = {
     createUnsettled: (distro) => `La creación de ${distro} quedó sin terminar.`,
     createContinue: 'Continuar',
     createContinueChecksOnly: 'Continuar solo vuelve a comprobar si ya está listo y nunca abre un segundo instalador.',
+    createContinueRechecks: 'Continuar vuelve a comprobar si ya está listo. Si la instalación anterior terminó con un error, puede pedirte permiso para repetirla.',
     createContinueGoesOn: 'Continuar vuelve a comprobar cómo quedó y, si puede, sigue desde el paso donde se detuvo: puede abrir la ventana de Linux o pedirte el permiso de administrador. Si encuentra un entorno con ese nombre y no puede confirmar que es de esta creación, no lo toca y no sigue.',
     createCloseIt: 'Dar por cerrada',
     createCloseConfirmTitle: 'Dar por cerrada esta creación',
@@ -286,7 +287,7 @@ const TEXTS = {
     isDefault: 'Default',
     states: { Running: 'Running', Stopped: 'Stopped' },
     nextNoWsl: 'To work with Linux you need WSL and an environment. You can create one below.',
-    nextEmpty: 'WSL is ready, but there are no environments yet. You can create one below.',
+    nextEmpty: 'WSL is installed, but there are no environments yet. You can create one below.',
     nextSome: 'You can review or complete one of these environments, create another below or make a copy without touching the ones you have.',
     nextUnknown: 'The environments could not be read, so no change is suggested.',
     backupTitle: 'Back up all environments',
@@ -518,6 +519,7 @@ const TEXTS = {
     createUnsettled: (distro) => `The creation of ${distro} was left unfinished.`,
     createContinue: 'Continue',
     createContinueChecksOnly: 'Continuing only checks again whether it is ready and never opens a second installer.',
+    createContinueRechecks: 'Continuing checks again whether it is ready. If the previous installation ended with an error, it may ask for your permission to repeat it.',
     createContinueGoesOn: 'Continuing checks again how it was left and, if it can, goes on from the step where it stopped: it may open the Linux window or ask for the administrator permission. If it finds an environment with that name and cannot confirm it belongs to this creation, it does not touch it and stops.',
     createCloseIt: 'Close it',
     createCloseConfirmTitle: 'Close this creation',
@@ -687,6 +689,12 @@ const CREATE_JOURNAL_ERRORS = {
 /** Plain words for the problems and warnings a creation preview can carry (T5c). */
 const CREATE_PROBLEMS = {
   'wsl2-unproven': ['Ningún entorno demuestra que WSL2 funcione en este equipo; puede que haga falta reiniciar Windows o activar la virtualización.', 'No environment shows that WSL2 works on this computer; WSL2 may need a Windows restart or virtualization may not be enabled.'],
+  'pending-restart': ['WSL está instalado, pero Windows tiene que reiniciarse. Después vuelve a abrir la aplicación.', 'WSL is installed, but Windows needs a restart. Then open the application again.'],
+  'platform-not-enabled': ['Windows no pudo activar la parte que WSL2 necesita. WSL puede estar instalado, pero todavía no puede arrancar entornos: activa Plataforma de máquina virtual en las características de Windows y vuelve a intentarlo.', 'Windows could not turn on the part WSL2 needs. WSL may be installed, but it cannot start environments yet: turn on Virtual Machine Platform in Windows features and try again.'],
+  'virtualization-off': ['La virtualización está desactivada en este equipo. Reinicia Windows primero y, si sigue igual, actívala en la configuración de la BIOS o UEFI del equipo.', "Virtualization is off on this computer. Restart Windows first and, if it continues, turn it on in the computer's BIOS or UEFI settings."],
+  'platform-unproven': ['No se pudo confirmar que WSL2 pueda arrancar en este equipo. Espera un momento y vuelve a comprobarlo.', 'It could not be confirmed that WSL2 can start on this computer. Wait a moment and check again.'],
+  'distro-install-failed': ['El entorno no llegó a crearse. No se borró nada de lo que ya tenías. Puedes intentarlo otra vez.', 'The environment was not created. Nothing you already had was deleted. You can try again.'],
+  'distro-missing': ['El entorno nuevo existía y ya no está.', 'The new environment existed and is gone now.'],
   'windows-unknown': ['No se pudo leer la versión de Windows.', 'The Windows version could not be read.'],
   'windows-too-old': ['Esta versión de Windows es demasiado antigua para WSL: hace falta la compilación 19041 o posterior.', 'This Windows version is too old for WSL: build 19041 or later is needed.'],
   'wsl-options-unknown': ['No se pudo comprobar qué opciones tiene WSL para instalar.', 'What WSL can install could not be checked.'],
@@ -709,7 +717,11 @@ const CREATE_REASONS = {
   'guest-answer': ['La configuración dentro del entorno no respondió bien.', 'The setup inside the environment did not answer well.'],
   review: ['La configuración de /etc/wsl.conf tiene otra sección [boot] y hay que revisarla a mano; no se escribió nada.', 'The /etc/wsl.conf file has another [boot] section that needs a person to review it; nothing was written.'],
   'elevation-ambiguous': ['No se sabe si la instalación de WSL2 terminó. El instalador de Windows puede seguir abierto: deja que termine, reinicia Windows y vuelve a abrir la aplicación.', 'It is not known whether the WSL2 installation finished. The Windows installer may still be open: let it finish, restart Windows and open the application again.'],
-  'pending-restart': ['Windows necesita reiniciarse antes de continuar.', 'Windows needs a restart before continuing.'],
+  'pending-restart': ['Windows necesita reiniciarse antes de continuar. Reinicia Windows y vuelve a comprobarlo.', 'Windows needs a restart before continuing. Restart Windows and check again.'],
+  'platform-not-enabled': ['Windows no pudo activar la parte que WSL2 necesita. WSL puede estar instalado, pero todavía no puede arrancar entornos: activa Plataforma de máquina virtual en las características de Windows y vuelve a intentarlo.', 'Windows could not turn on the part WSL2 needs. WSL may be installed, but it cannot start environments yet: turn on Virtual Machine Platform in Windows features and try again.'],
+  'virtualization-off': ['La virtualización está desactivada en este equipo. Reinicia Windows primero y, si sigue igual, actívala en la configuración de la BIOS o UEFI del equipo.', "Virtualization is off on this computer. Restart Windows first and, if it continues, turn it on in the computer's BIOS or UEFI settings."],
+  'platform-unproven': ['No se pudo confirmar que WSL2 pueda arrancar en este equipo. Espera un momento y vuelve a comprobarlo.', 'It could not be confirmed that WSL2 can start on this computer. Wait a moment and check again.'],
+  'distro-install-failed': ['El entorno no llegó a crearse. No se borró nada de lo que ya tenías. Puedes intentarlo otra vez.', 'The environment was not created. Nothing you already had was deleted. You can try again.'],
   'distro-changed': ['El entorno cambió mientras se preparaba; se detuvo antes de tocarlo.', 'The environment changed while it was being prepared; it stopped before touching it.'],
   'distro-unowned': ['El entorno con ese nombre apareció, pero esta creación no puede reclamarlo; no se ha tocado.', 'An environment with that name appeared, but this creation cannot claim it; it has not been touched.'],
   'not-owned': ['Esta creación no tiene ningún entorno propio que pueda tocar; no se ha tocado nada.', 'This creation has no environment of its own it can touch; nothing has been touched.'],
@@ -723,7 +735,7 @@ const CREATE_REASONS = {
   locked: ['Otra copia de la aplicación está usando la carpeta de datos; vuelve a intentarlo en un momento.', 'Another copy of the application is using the data folder; try again in a moment.'],
   'removal-incomplete': ['No se pudo terminar de quitar el entorno creado.', 'The created environment could not be removed completely.'],
   'registry-unreadable': ['No se pudieron leer los entornos registrados.', 'The registered environments could not be read.'],
-  'distro-missing': ['El entorno nuevo ya no está.', 'The new environment is no longer there.'],
+  'distro-missing': ['El entorno nuevo existía y ya no está.', 'The new environment existed and is gone now.'],
   'distro-mismatch': ['La configuración se intentó aplicar en otro entorno; no se ha tocado nada.', 'The setup was tried in another environment; nothing has been touched.'],
   'read-conf': ['No se pudo leer la configuración de /etc/wsl.conf; no se ha escrito nada.', 'The /etc/wsl.conf file could not be read; nothing was written.'],
   apply: ['No se pudo aplicar la configuración del entorno.', 'The environment setup could not be applied.'],
@@ -776,6 +788,11 @@ function createJournalSentence(code) {
 function createStepReasonWords(t, stepId, code) {
   if (stepId === 'wsl2' && code === 'command-failed') return t.createReasonWsl2CommandFailed;
   return createReasonWords(code);
+}
+
+/** Two pending-restart problems whose cause must be shown, never only a restart note. */
+function pendingRestartCause(code) {
+  return code === 'virtualization-off' || code === 'platform-unproven';
 }
 
 /** The engine says where a copy comes from with an English word; the page shows it in the
@@ -2227,9 +2244,12 @@ function renderCreateRuns(t) {
     text.className = 'createCardText';
     const elevationSentence = unsettled.elevationUncertain &&
       (unsettled.state === 'interrupted' || unsettled.state === 'pending-restart');
+    const pendingCause = !elevationSentence && unsettled.state === 'pending-restart' &&
+      pendingRestartCause(unsettled.code);
     const stateSentence = elevationSentence
       ? t.createResultElevationAmbiguous
-      : (t.createResultStates[unsettled.state] || t.createResultUnknownState);
+      : pendingCause ? createReasonWords(unsettled.code)
+        : (t.createResultStates[unsettled.state] || t.createResultUnknownState);
     const parts = [t.createUnsettled(unsettled.distro), stateSentence];
     if (unsettled.needsRemoval) parts.push(t.createNeedsRemoval);
     text.textContent = parts.join(' ');
@@ -2238,8 +2258,9 @@ function renderCreateRuns(t) {
     if (canContinue) {
       const hint = document.createElement('p');
       hint.className = 'createContinueHint';
-      const checksOnly = Boolean(unsettled.elevationUncertain || unsettled.state === 'pending-restart');
-      hint.textContent = checksOnly ? t.createContinueChecksOnly : t.createContinueGoesOn;
+      // Only an uncertain install is never repeated; a failed one may be, with permission.
+      hint.textContent = unsettled.elevationUncertain ? t.createContinueChecksOnly
+        : unsettled.state === 'pending-restart' ? t.createContinueRechecks : t.createContinueGoesOn;
       card.append(hint);
     }
     const actions = document.createElement('div');
@@ -2438,6 +2459,8 @@ function renderCreateRun(t) {
       nowText = t.createNowWaitingRestart;
     } else if (current.state === 'waiting' && current.code === 'elevation-ambiguous') {
       nowText = t.createResultElevationAmbiguous;
+    } else if (current.state === 'waiting' && pendingRestartCause(current.code)) {
+      nowText = createReasonWords(current.code);
     } else if (current.id === 'wsl2') {
       nowText = t.createNowWsl2;
     } else if (current.id === 'distro' && current.state === 'started') {
@@ -2505,8 +2528,13 @@ function renderCreateResult(t) {
     headline = t.createResultElevationAmbiguous;
     if (finished.code && finished.code !== 'elevation-ambiguous') reason = createReasonWords(finished.code);
   } else if (state === 'pending-restart') {
-    headline = t.createResultStates['pending-restart'];
-    if (finished.code && finished.code !== 'pending-restart') reason = createReasonWords(finished.code);
+    if (pendingRestartCause(finished.code)) {
+      headline = createReasonWords(finished.code);
+      reason = '';
+    } else {
+      headline = t.createResultStates['pending-restart'];
+      if (finished.code && finished.code !== 'pending-restart') reason = createReasonWords(finished.code);
+    }
   } else if (state === 'uncertain') {
     headline = finished.code === 'distro-unowned' ? t.createResultUncertainUnowned : t.createResultStates.uncertain;
     if (finished.code && finished.code !== 'distro-unowned') {
