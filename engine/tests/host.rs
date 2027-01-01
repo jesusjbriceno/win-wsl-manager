@@ -3856,3 +3856,37 @@ fn distro_exit_zero_without_registration_resumes_for_each_verdict() {
         }
     }
 }
+
+#[test]
+fn an_unknown_verdict_still_allows_the_retry_of_an_install_that_never_ran_or_failed() {
+    for (kind, first_codes) in [("declined", None), ("failed", Some(vec!["platform-unproven"]))] {
+        let (temp, fake) = windows_platform_fake(&format!("unknown-retry-{kind}"));
+        fake.platform(PlatformVerdict::Unknown("slow".into()));
+        fake.0.version_ok.set(false);
+        let executor = Executor::open(&temp.0.join("state")).unwrap();
+        let plan = windows_preview(&fake, LAB);
+        if kind == "declined" {
+            *fake.0.elevation_error.borrow_mut() = Some(ElevatedError::not_launched(Some(1223), "declined"));
+        } else {
+            fake.fail_next("platform");
+        }
+        let first = executor.apply_windows(
+            &fake, &Catalog::builtin(), "wsl-base", LAB, &plan.plan_id(), GUEST, &Cancel::default(), &mut |_| {},
+        );
+        match first_codes {
+            None => assert_eq!(first.unwrap_err().code, "command-failed"),
+            Some(expected) => {
+                let first = first.unwrap();
+                assert_eq!((first.state, codes(&first)), (RunState::Partial, expected), "no restart is owed");
+            }
+        }
+        assert_eq!(fake.0.elevation_calls.get(), 1, "{kind}");
+        let run = executor.runs().unwrap()[0].id.clone();
+        // The explicit resume launches it again; its exit 0 is then never repeated.
+        let resumed = resume_native(&fake, &executor, &run);
+        assert_eq!(fake.0.elevation_calls.get(), 2, "{kind}: the retry is allowed");
+        assert_eq!((resumed.state, codes(&resumed)), (RunState::PendingRestart, vec!["platform-unproven"]), "{kind}");
+        resume_native(&fake, &executor, &run);
+        assert_eq!(fake.0.elevation_calls.get(), 2, "{kind}: never after exit 0");
+    }
+}

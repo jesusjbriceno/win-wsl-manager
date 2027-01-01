@@ -2224,9 +2224,12 @@ fn decide_platform(
                 }
             }
         }
-        PlatformVerdict::Unknown(_) => {
-            Stop { code: "platform-unproven", state: RunState::PendingRestart }
-        }
+        // Only a dispatch that exited 0 may still owe something; one that never launched or
+        // failed can be tried again on an explicit resume.
+        PlatformVerdict::Unknown(_) => match exit {
+            Some(0) => Stop { code: "platform-unproven", state: RunState::PendingRestart },
+            _ => Retry { code: "platform-unproven", state: RunState::Partial },
+        },
         PlatformVerdict::RestartRequired => {
             Stop { code: "pending-restart", state: RunState::PendingRestart }
         }
@@ -3000,8 +3003,8 @@ mod platform_decision {
             (PlatformVerdict::Ready, Some(1), true, false, retry("check-failed", RunState::Partial)),
             (PlatformVerdict::Ready, None, true, false, retry("check-failed", RunState::Partial)),
             (PlatformVerdict::Unknown("x".into()), Some(0), true, true, stop("platform-unproven", RunState::PendingRestart)),
-            (PlatformVerdict::Unknown("x".into()), Some(1), true, true, stop("platform-unproven", RunState::PendingRestart)),
-            (PlatformVerdict::Unknown("x".into()), None, true, false, stop("platform-unproven", RunState::PendingRestart)),
+            (PlatformVerdict::Unknown("x".into()), Some(1), true, true, retry("platform-unproven", RunState::Partial)),
+            (PlatformVerdict::Unknown("x".into()), None, true, false, retry("platform-unproven", RunState::Partial)),
             (PlatformVerdict::RestartRequired, Some(0), true, true, stop("pending-restart", RunState::PendingRestart)),
             (PlatformVerdict::RestartRequired, Some(1), true, false, stop("pending-restart", RunState::PendingRestart)),
             (PlatformVerdict::NotEnabled, Some(0), true, true, stop("pending-restart", RunState::PendingRestart)),
