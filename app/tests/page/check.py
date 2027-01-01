@@ -3065,9 +3065,11 @@ def c_create_done_pending_restart_failed_and_unknown_codes(browser, lang):
                        "TEXTS[document.documentElement.lang].createResultStates['pending-restart']"),
           "the pending-restart ending did not show its words")
     restart = browser.evaluate("document.getElementById('createResultState').textContent")
-    for piece in (["Reinicia Windows", "vuelve a abrir", "nunca reinicia"] if lang == "es"
-                  else ["Restart Windows", "open the application again", "never restarts"]):
+    for piece in (["reinicia Windows", "vuelve a abrir", "nunca reinicia"] if lang == "es"
+                  else ["restart Windows", "open the application again", "never restarts"]):
         check(piece in restart, f"the pending-restart words lack {piece}: {restart}")
+    # A failed install can also end here: the words never claim that WSL2 was installed.
+    check("instalado" not in restart and "installed" not in restart, f"the restart words claim an install: {restart}")
     check("pending-restart" not in body(browser), "the raw pending-restart state reached the reader")
     check(browser.evaluate("document.getElementById('createResultNoDelete').textContent === "
                            "TEXTS[document.documentElement.lang].createNoDelete"),
@@ -4145,10 +4147,10 @@ def c_create_same_session_pending_restart_continue(browser, lang):
                        "!!document.querySelector('#createRuns [data-create-action=\"continue-unsettled\"]')"),
           "the pending-restart card did not appear in the same session")
     hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint').textContent")
-    check(hint == TEXTS(browser, "createContinueRechecks"),
+    check(hint == TEXTS(browser, "createContinueGoesOn"),
           f"pending-restart Continue does not say it checks again: {hint!r}")
-    check(("puede pedirte permiso para repetirla" in hint if lang == "es" else "may ask for your permission to repeat it" in hint),
-          f"the restart hint hides that a failed install may be repeated: {hint}")
+    check(("pedirte el permiso de administrador" in hint if lang == "es" else "ask for the administrator permission" in hint),
+          f"the restart hint hides that the creation may go on: {hint}")
     clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
     check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
           "Continue from the pending-restart card did not run")
@@ -4328,7 +4330,7 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
     control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "pending-restart",
                                       "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
-    check(browser.wait("create.unsettled.state === 'pending-restart' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueRechecks"),
+    check(browser.wait("create.unsettled.state === 'pending-restart' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueGoesOn"),
           "the unsettled card was not redrawn")
     where = browser.evaluate("document.activeElement.className + '|' + document.activeElement.dataset.run")
     check(where == "createResumableItem|run-focus-b", f"a redraw dropped the focus of the card itself: {where}")
@@ -4511,14 +4513,14 @@ def new_code_pieces(lang, code):
     """The plain meaning each new code must carry: cause and what to do."""
     if lang == "es":
         return {
-            "platform-not-enabled": ["Windows no pudo activar", "WSL2", "entornos", "Plataforma de máquina virtual", "vuelve a intentarlo"],
+            "platform-not-enabled": ["falta activar una parte de Windows", "WSL2", "entornos", "Plataforma de máquina virtual", "vuelve a intentarlo"],
             "virtualization-off": ["virtualización", "desactivada", "Reinicia Windows", "BIOS", "UEFI"],
             "platform-unproven": ["No se pudo confirmar", "WSL2", "arrancar", "vuelve a comprobarlo"],
             "distro-install-failed": ["El entorno no llegó a crearse", "No se borró nada", "intentarlo otra vez"],
             "distro-missing": ["existía", "ya no está"],
         }[code]
     return {
-        "platform-not-enabled": ["Windows could not turn on", "WSL2", "environments", "Virtual Machine Platform", "try again"],
+        "platform-not-enabled": ["a part of Windows is not turned on", "WSL2", "environments", "Virtual Machine Platform", "try again"],
         "virtualization-off": ["Virtualization is off", "Restart Windows", "BIOS", "UEFI settings"],
         "platform-unproven": ["could not be confirmed", "WSL2", "start", "check again"],
         "distro-install-failed": ["environment was not created", "Nothing you already had was deleted", "try again"],

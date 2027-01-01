@@ -237,7 +237,7 @@ const TEXTS = {
       cancelled: 'La creación se canceló.',
       interrupted: 'La creación se interrumpió: no se sabe hasta dónde llegó.',
       uncertain: 'No se sabe si el entorno llegó a crearse; no se ha tocado.',
-      'pending-restart': 'WSL2 está instalado, pero Windows necesita reiniciarse. Reinicia Windows tú mismo y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
+      'pending-restart': 'Para seguir, reinicia Windows y vuelve a abrir la aplicación: la aplicación nunca reinicia Windows.',
       'removal-incomplete': 'No se pudo terminar de quitar el entorno creado.',
       removed: 'El entorno creado se quitó.',
       closed: 'La creación se dio por cerrada sin tocar nada.',
@@ -250,7 +250,6 @@ const TEXTS = {
     createUnsettled: (distro) => `La creación de ${distro} quedó sin terminar.`,
     createContinue: 'Continuar',
     createContinueChecksOnly: 'Continuar solo vuelve a comprobar si ya está listo y nunca abre un segundo instalador.',
-    createContinueRechecks: 'Continuar vuelve a comprobar si ya está listo. Si la instalación anterior terminó con un error, puede pedirte permiso para repetirla.',
     createContinueGoesOn: 'Continuar vuelve a comprobar cómo quedó y, si puede, sigue desde el paso donde se detuvo: puede abrir la ventana de Linux o pedirte el permiso de administrador. Si encuentra un entorno con ese nombre y no puede confirmar que es de esta creación, no lo toca y no sigue.',
     createCloseIt: 'Dar por cerrada',
     createCloseConfirmTitle: 'Dar por cerrada esta creación',
@@ -506,7 +505,7 @@ const TEXTS = {
       cancelled: 'The creation was cancelled.',
       interrupted: 'The creation was interrupted: how far it got is not known.',
       uncertain: 'It is not known whether the environment was created; it has not been touched.',
-      'pending-restart': 'WSL2 is installed, but Windows needs a restart. Restart Windows yourself and open the application again: the application never restarts Windows.',
+      'pending-restart': 'To continue, restart Windows and open the application again: the application never restarts Windows.',
       'removal-incomplete': 'The created environment could not be removed completely.',
       removed: 'The created environment was removed.',
       closed: 'The creation was closed without touching anything.',
@@ -519,7 +518,6 @@ const TEXTS = {
     createUnsettled: (distro) => `The creation of ${distro} was left unfinished.`,
     createContinue: 'Continue',
     createContinueChecksOnly: 'Continuing only checks again whether it is ready and never opens a second installer.',
-    createContinueRechecks: 'Continuing checks again whether it is ready. If the previous installation ended with an error, it may ask for your permission to repeat it.',
     createContinueGoesOn: 'Continuing checks again how it was left and, if it can, goes on from the step where it stopped: it may open the Linux window or ask for the administrator permission. If it finds an environment with that name and cannot confirm it belongs to this creation, it does not touch it and stops.',
     createCloseIt: 'Close it',
     createCloseConfirmTitle: 'Close this creation',
@@ -690,7 +688,7 @@ const CREATE_JOURNAL_ERRORS = {
 const CREATE_PROBLEMS = {
   'wsl2-unproven': ['Ningún entorno demuestra que WSL2 funcione en este equipo; puede que haga falta reiniciar Windows o activar la virtualización.', 'No environment shows that WSL2 works on this computer; WSL2 may need a Windows restart or virtualization may not be enabled.'],
   'pending-restart': ['WSL está instalado, pero Windows tiene que reiniciarse. Después vuelve a abrir la aplicación.', 'WSL is installed, but Windows needs a restart. Then open the application again.'],
-  'platform-not-enabled': ['Windows no pudo activar la parte que WSL2 necesita. WSL puede estar instalado, pero todavía no puede arrancar entornos: activa Plataforma de máquina virtual en las características de Windows y vuelve a intentarlo.', 'Windows could not turn on the part WSL2 needs. WSL may be installed, but it cannot start environments yet: turn on Virtual Machine Platform in Windows features and try again.'],
+  'platform-not-enabled': ['WSL2 todavía no puede arrancar entornos: falta activar una parte de Windows. Activa «Plataforma de máquina virtual» en las características de Windows y vuelve a intentarlo.', 'WSL2 cannot start environments yet: a part of Windows is not turned on. Turn on “Virtual Machine Platform” in Windows features and try again.'],
   'virtualization-off': ['La virtualización está desactivada en este equipo. Reinicia Windows primero y, si sigue igual, actívala en la configuración de la BIOS o UEFI del equipo.', "Virtualization is off on this computer. Restart Windows first and, if it continues, turn it on in the computer's BIOS or UEFI settings."],
   'platform-unproven': ['No se pudo confirmar que WSL2 pueda arrancar en este equipo. Espera un momento y vuelve a comprobarlo.', 'It could not be confirmed that WSL2 can start on this computer. Wait a moment and check again.'],
   'distro-install-failed': ['El entorno no llegó a crearse. No se borró nada de lo que ya tenías. Puedes intentarlo otra vez.', 'The environment was not created. Nothing you already had was deleted. You can try again.'],
@@ -718,7 +716,7 @@ const CREATE_REASONS = {
   review: ['La configuración de /etc/wsl.conf tiene otra sección [boot] y hay que revisarla a mano; no se escribió nada.', 'The /etc/wsl.conf file has another [boot] section that needs a person to review it; nothing was written.'],
   'elevation-ambiguous': ['No se sabe si la instalación de WSL2 terminó. El instalador de Windows puede seguir abierto: deja que termine, reinicia Windows y vuelve a abrir la aplicación.', 'It is not known whether the WSL2 installation finished. The Windows installer may still be open: let it finish, restart Windows and open the application again.'],
   'pending-restart': ['Windows necesita reiniciarse antes de continuar. Reinicia Windows y vuelve a comprobarlo.', 'Windows needs a restart before continuing. Restart Windows and check again.'],
-  'platform-not-enabled': ['Windows no pudo activar la parte que WSL2 necesita. WSL puede estar instalado, pero todavía no puede arrancar entornos: activa Plataforma de máquina virtual en las características de Windows y vuelve a intentarlo.', 'Windows could not turn on the part WSL2 needs. WSL may be installed, but it cannot start environments yet: turn on Virtual Machine Platform in Windows features and try again.'],
+  'platform-not-enabled': ['WSL2 todavía no puede arrancar entornos: falta activar una parte de Windows. Activa «Plataforma de máquina virtual» en las características de Windows y vuelve a intentarlo.', 'WSL2 cannot start environments yet: a part of Windows is not turned on. Turn on “Virtual Machine Platform” in Windows features and try again.'],
   'virtualization-off': ['La virtualización está desactivada en este equipo. Reinicia Windows primero y, si sigue igual, actívala en la configuración de la BIOS o UEFI del equipo.', "Virtualization is off on this computer. Restart Windows first and, if it continues, turn it on in the computer's BIOS or UEFI settings."],
   'platform-unproven': ['No se pudo confirmar que WSL2 pueda arrancar en este equipo. Espera un momento y vuelve a comprobarlo.', 'It could not be confirmed that WSL2 can start on this computer. Wait a moment and check again.'],
   'distro-install-failed': ['El entorno no llegó a crearse. No se borró nada de lo que ya tenías. Puedes intentarlo otra vez.', 'The environment was not created. Nothing you already had was deleted. You can try again.'],
@@ -2258,9 +2256,8 @@ function renderCreateRuns(t) {
     if (canContinue) {
       const hint = document.createElement('p');
       hint.className = 'createContinueHint';
-      // Only an uncertain install is never repeated; a failed one may be, with permission.
-      hint.textContent = unsettled.elevationUncertain ? t.createContinueChecksOnly
-        : unsettled.state === 'pending-restart' ? t.createContinueRechecks : t.createContinueGoesOn;
+      // Only an uncertain install is never repeated; any other may go on after the check.
+      hint.textContent = unsettled.elevationUncertain ? t.createContinueChecksOnly : t.createContinueGoesOn;
       card.append(hint);
     }
     const actions = document.createElement('div');

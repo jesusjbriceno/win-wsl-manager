@@ -2996,3 +2996,29 @@ fn two_resumable_runs_are_listed_oldest_first_for_the_page_to_reverse() {
     let newest_name = resumable.find("\"distro\":\"newest-lab\"").unwrap();
     assert!(oldest_name < newest_name, "{resumable}");
 }
+
+#[test]
+fn the_unsettled_cause_is_the_last_failure_still_standing() {
+    let f = fixture("unsettled-code-order");
+    let run = "run-0000000000000-0-0";
+    craft_unsettled_pending_with_code(&f.journal, run, "virtualization-off");
+    let path = f.journal.join("runs").join(run).join("journal");
+    Journal::reopen(&path).unwrap().append(&["checked", "0", "0"]).unwrap();
+    let unsettled = unsettled_json(&get(&f.app).1);
+    assert!(unsettled.contains("\"code\":null"), "a failure that passed later is no cause: {unsettled}");
+}
+
+#[test]
+fn a_checked_step_that_fails_again_shows_its_cause() {
+    let f = fixture("unsettled-code-again");
+    let run = "run-0000000000000-0-0";
+    craft_unsettled_pending_with_code(&f.journal, run, "pending-restart");
+    let path = f.journal.join("runs").join(run).join("journal");
+    let mut log = Journal::reopen(&path).unwrap();
+    log.append(&["checked", "0", "0"]).unwrap();
+    log.append(&["failed", "0", "virtualization-off", "0"]).unwrap();
+    log.append(&["end", "pending-restart", "0"]).unwrap();
+    drop(log);
+    let unsettled = unsettled_json(&get(&f.app).1);
+    assert!(unsettled.contains("\"code\":\"virtualization-off\""), "{unsettled}");
+}

@@ -342,12 +342,11 @@ fn failed_code(journal: &Path, id: &str) -> Option<String> {
     let path = journal.join("runs").join(id).join("journal");
     let records = Journal::read(&path).ok()?;
     let mut failed: Option<(String, String)> = None;
-    let mut finished: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for record in records {
         let Some(kind) = record.first().map(String::as_str) else { continue };
         if matches!(kind, "checked" | "skipped") {
-            if let Some(index) = record.get(1) {
-                finished.insert(index.clone());
+            if failed.as_ref().is_some_and(|(index, _)| record.get(1) == Some(index)) {
+                failed = None;
             }
         } else if kind == "failed" {
             if let (Some(index), Some(code)) = (record.get(1), record.get(2)) {
@@ -355,7 +354,7 @@ fn failed_code(journal: &Path, id: &str) -> Option<String> {
             }
         }
     }
-    failed.filter(|(index, _)| !finished.contains(index)).map(|(_, code)| code)
+    failed.map(|(_, code)| code)
 }
 
 /// Reads the journal outside every app lock. A missing runs folder is simply no pending runs;
@@ -1584,5 +1583,20 @@ fn record_event(shared: &Mutex<Shared>, event: &Event) {
         item.code = code;
     } else {
         progress.push(StepProgress { id: step.clone(), state: kind, code });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stopped_state;
+
+    #[test]
+    fn a_step_waiting_for_the_user_is_not_shown_as_failed() {
+        for code in ["pending-restart", "elevation-ambiguous", "virtualization-off", "platform-unproven"] {
+            assert_eq!(stopped_state(code), "waiting", "{code}");
+        }
+        for code in ["platform-not-enabled", "distro-install-failed", "distro-missing", "command-failed"] {
+            assert_eq!(stopped_state(code), "failed", "{code}");
+        }
     }
 }
