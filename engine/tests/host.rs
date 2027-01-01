@@ -3462,6 +3462,10 @@ fn an_owned_distro_that_vanished_still_reports_distro_missing() {
     fake.fail_next("distro");
     let resumed = resume_native(&fake, &executor, &run);
     assert_eq!((resumed.state, codes(&resumed)), (RunState::Partial, vec!["distro-missing"]));
+    // The release is durable: a later resume still knows the environment was owned.
+    fake.fail_next("distro");
+    let again = resume_native(&fake, &executor, &run);
+    assert_eq!((again.state, codes(&again)), (RunState::Partial, vec!["distro-missing"]));
 }
 
 #[test]
