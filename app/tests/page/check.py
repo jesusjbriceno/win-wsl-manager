@@ -3135,7 +3135,7 @@ def c_create_unsettled_resumable_and_journal_notices(browser, lang):
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-notice-1")
     control(browser, reset=True, createPhase="ready", createPreview=plan,
             createUnsettled={"run": "run-abc", "distro": "Ubuntu-Test", "state": "pending-restart",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": False},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
@@ -3471,7 +3471,7 @@ def c_create_truthful_uncertain_and_elevation_words(browser, lang):
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-elev-1")
     control(browser, createPhase="ready", createPreview=plan, createFinished=None, createProgress=None,
             createUnsettled={"run": "run-elev", "distro": "Ubuntu-Test", "state": "pending-restart",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": True}, createResumable=[], createJournalError=None)
     check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the unsettled elevation card did not show")
     notice = browser.evaluate("document.querySelector('#createRuns .createUnsettled .createCardText').textContent")
@@ -3544,7 +3544,8 @@ def c_create_codes_exist_and_words_are_clean(browser, lang):
     expected_problems = sorted([
         "wsl2-unproven", "windows-unknown", "windows-too-old", "wsl-options-unknown", "wsl-too-old",
         "release-not-offered", "release-unknown", "internal", "wsl-unknown", "distro-exists",
-        "distro-list-unknown", "registry-unreadable",
+        "distro-list-unknown", "registry-unreadable", "pending-restart", "platform-not-enabled",
+        "virtualization-off", "platform-unproven", "distro-install-failed", "distro-missing",
     ])
     check(problems == expected_problems, f"CREATE_PROBLEMS has codes that are not preview problems or misses some: {problems}")
     reasons = browser.evaluate("Object.keys(CREATE_REASONS).sort()")
@@ -3553,7 +3554,8 @@ def c_create_codes_exist_and_words_are_clean(browser, lang):
         "elevation-ambiguous", "pending-restart", "distro-changed", "distro-unowned", "not-owned",
         "plan-changed", "plan-blocked", "authorization-stale", "still-root", "pre-existing",
         "running-distro", "not-resumable", "locked", "removal-incomplete", "registry-unreadable",
-        "distro-missing", "distro-mismatch", "read-conf", "apply",
+        "distro-missing", "distro-mismatch", "read-conf", "apply", "platform-not-enabled",
+        "virtualization-off", "platform-unproven", "distro-install-failed",
     ])
     check(reasons == expected_reasons, f"CREATE_REASONS has codes that do not exist or misses some: {reasons}")
     for dead in ["stdin", "platform-failed", "remove-exit"]:
@@ -3742,7 +3744,7 @@ def c_create_quick_end_and_blocked_back(browser, lang):
     check(browser.evaluate("!document.getElementById('createResultBack').hidden"), "Back is missing")
     # While the journal blocks a new start there is no form to go back to.
     control(browser, createUnsettled={"run": "run-quick", "distro": "Ubuntu-Test", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
     check(browser.wait("document.getElementById('createResultBack').hidden"), "Back leads to an empty section")
     control(browser, reset=True)
@@ -3764,7 +3766,7 @@ def c_create_unsettled_continue_runs_to_done(browser, lang):
     warning, elapsed, focus), ends done, refreshes the inventory once and clears the card."""
     control(browser, reset=True, createPhase="idle",
             createUnsettled={"run": "run-card-1", "distro": "Ubuntu-Test", "state": "interrupted",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": False},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
@@ -3852,7 +3854,7 @@ def c_create_close_uncertain_tick_warning_and_new_preview(browser, lang):
     plan = create_plan(name="Ubuntu-Test", plan_id="create-plan-close-1")
     control(browser, reset=True, createPhase="ready", createPreview=plan,
             createUnsettled={"run": "run-close", "distro": "Ubuntu-Test", "state": "pending-restart",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": True},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
@@ -3896,7 +3898,7 @@ def c_create_close_uncertain_tick_warning_and_new_preview(browser, lang):
         set_language(browser, lang)
     # A change of state of the same run clears the tick and keeps the confirmation open.
     control(browser, createUnsettled={"run": "run-close", "distro": "Ubuntu-Test", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": True})
     check(browser.wait("document.querySelector('#createRuns .createSettleBox') && "
                        "!document.querySelector('#createRuns input[data-create-tick]').checked && "
@@ -3907,7 +3909,7 @@ def c_create_close_uncertain_tick_warning_and_new_preview(browser, lang):
     check(browser.wait("!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
           "the second tick did not enable the confirm button")
     control(browser, createUnsettled={"run": "run-close-2", "distro": "Ubuntu-Other", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False},
             createRefuseNext="not-unsettled")
     clicked(browser, '#createRuns button[data-create-action="confirm-close"]')
@@ -3954,7 +3956,7 @@ def c_create_needs_removal_and_no_continue(browser, lang):
     here, offers no Continue, and closing still follows canSettle."""
     control(browser, reset=True, createPhase="idle",
             createUnsettled={"run": "run-rem", "distro": "Ubuntu-Rem", "state": "removal-incomplete",
-                             "canResume": False, "canSettle": True, "needsRemoval": True,
+                             "code": None, "canResume": False, "canSettle": True, "needsRemoval": True,
                              "elevationUncertain": False},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
@@ -4044,7 +4046,7 @@ def c_create_resumable_list_order_show_more_and_continue(browser, lang):
     # While an unsettled creation exists, resumable entries offer no Continue.
     control(browser, createPhase="ready", createPreview=plan,
             createUnsettled={"run": "run-block", "distro": "Ubuntu-Block", "state": "interrupted",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": False},
             createResumable=resumable[:2])
     check(browser.wait("document.querySelector('#createRuns .createUnsettled') && "
@@ -4064,14 +4066,14 @@ def c_create_continue_refusals_and_settle_refresh(browser, lang):
     settle refusal clears the tick."""
     control(browser, reset=True, createPhase="idle",
             createUnsettled={"run": "run-ref-1", "distro": "Ubuntu-Ref1", "state": "interrupted",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": False},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
     check(browser.wait("!!document.querySelector('#createRuns .createUnsettled')"), "the refusal card did not show")
     # The first refusal shows a state refreshed by polling: a new run appears.
     control(browser, createUnsettled={"run": "run-ref-2", "distro": "Ubuntu-Ref2", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False},
             createRefuseNext="busy")
     clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
@@ -4104,7 +4106,7 @@ def c_create_continue_refusals_and_settle_refresh(browser, lang):
     check(browser.wait("!document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled"),
           "the tick did not enable confirm")
     control(browser, createUnsettled={"run": "run-ref-2", "distro": "Ubuntu-Ref2", "state": "pending-restart",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": True},
             createRefuseNext="locked")
     clicked(browser, '#createRuns button[data-create-action="confirm-close"]')
@@ -4133,7 +4135,7 @@ def c_create_same_session_pending_restart_continue(browser, lang):
     clicked(browser, "#createStart")
     check(browser.wait("create && create.phase === 'running'"), "the platform run did not start")
     restart = {"run": "run-restart-session", "distro": "Ubuntu-26.04", "state": "pending-restart",
-               "canResume": True, "canSettle": True, "needsRemoval": False, "elevationUncertain": False}
+               "code": "pending-restart", "canResume": True, "canSettle": True, "needsRemoval": False, "elevationUncertain": False}
     control(browser, createPhase="finished",
             createFinished={"run": "run-restart-session", "state": "pending-restart", "code": "pending-restart"},
             createProgress=[{"id": "wsl2", "state": "waiting", "code": "pending-restart"}],
@@ -4143,10 +4145,10 @@ def c_create_same_session_pending_restart_continue(browser, lang):
                        "!!document.querySelector('#createRuns [data-create-action=\"continue-unsettled\"]')"),
           "the pending-restart card did not appear in the same session")
     hint = browser.evaluate("document.querySelector('#createRuns .createContinueHint').textContent")
-    check(hint == TEXTS(browser, "createContinueChecksOnly"),
-          f"pending-restart Continue does not say it only checks: {hint!r}")
-    check(("nunca abre un segundo instalador" in hint if lang == "es" else "never opens a second installer" in hint),
-          f"the checks-only hint lacks the no-second-installer promise: {hint}")
+    check(hint == TEXTS(browser, "createContinueRechecks"),
+          f"pending-restart Continue does not say it checks again: {hint!r}")
+    check(("puede pedirte permiso para repetirla" in hint if lang == "es" else "may ask for your permission to repeat it" in hint),
+          f"the restart hint hides that a failed install may be repeated: {hint}")
     clicked(browser, '#createRuns button[data-create-action="continue-unsettled"]')
     check(browser.wait("create && create.phase === 'running' && !document.getElementById('createRun').hidden"),
           "Continue from the pending-restart card did not run")
@@ -4192,7 +4194,7 @@ def c_create_focus_when_back_disappears(browser, lang):
           "the result did not show with a visible Back")
     browser.evaluate("document.getElementById('createResultBack').focus()")
     control(browser, createUnsettled={"run": "run-focus", "distro": "Ubuntu-Focus", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
     check(browser.wait("document.getElementById('createResultBack').hidden && "
                        "document.querySelector('#createRuns .createUnsettled') && "
@@ -4211,7 +4213,7 @@ def c_create_focus_when_back_disappears(browser, lang):
                        repr(create_code_words(browser, "command-failed"))),
           "the error reason is not visible")
     control(browser, createUnsettled={"run": "run-focus", "distro": "Ubuntu-Focus", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
     check(browser.wait("document.getElementById('createErrorRow').hidden && "
                        "document.getElementById('createErrorBack').getClientRects().length === 0 && "
@@ -4245,7 +4247,7 @@ def c_create_keyboard_only_card_and_close(browser, lang):
     control(browser, reset=True, createPhase="ready",
             createPreview=create_plan(name="Ubuntu-Key", plan_id="create-plan-key"),
             createUnsettled={"run": "run-key", "distro": "Ubuntu-Key", "state": "interrupted",
-                             "canResume": True, "canSettle": True, "needsRemoval": False,
+                             "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                              "elevationUncertain": False},
             createResumable=[], createJournalError=None)
     reload_page(browser, lang)
@@ -4314,7 +4316,7 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
           "the two resumable cards did not come back")
     browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"continue-resumable\"][data-run=\"run-focus-b\"]').focus()")
     control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
     check(browser.wait("!!document.querySelector('#createRuns .createUnsettled') && "
                        "!document.querySelector('#createRuns button[data-create-action=\"continue-resumable\"][data-run=\"run-focus-b\"]')"),
@@ -4324,16 +4326,22 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
           f"focus left the same card or landed on another run's button: {where}")
     # The card itself holds the focus now: the next redraw keeps it there.
     control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "pending-restart",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
-    check(browser.wait("create.unsettled.state === 'pending-restart' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueChecksOnly"),
+    check(browser.wait("create.unsettled.state === 'pending-restart' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueRechecks"),
           "the unsettled card was not redrawn")
     where = browser.evaluate("document.activeElement.className + '|' + document.activeElement.dataset.run")
     check(where == "createResumableItem|run-focus-b", f"a redraw dropped the focus of the card itself: {where}")
     # The same for the card of the creation that blocks.
     browser.evaluate("document.querySelector('#createRuns .createUnsettled').focus(); true")
+    # Only an uncertain install keeps the promise of never opening a second installer.
+    control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "pending-restart",
+                                      "code": "elevation-ambiguous", "canResume": True, "canSettle": True,
+                                      "needsRemoval": False, "elevationUncertain": True})
+    check(browser.wait("create.unsettled.elevationUncertain && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueChecksOnly"),
+          "an uncertain install does not say that no second installer is opened")
     control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "interrupted",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": False})
     check(browser.wait("create.unsettled.state === 'interrupted' && document.querySelector('#createRuns .createContinueHint').textContent === TEXTS[lang].createContinueGoesOn"),
           "the unsettled card was not redrawn again")
@@ -4341,7 +4349,7 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
     check(where == "createCard createUnsettled|run-focus-u", f"a redraw dropped the focus of the unsettled card: {where}")
     # A focused confirm button that turns disabled moves to the tick of its own card.
     control(browser, createResumable=[], createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U",
-                                                          "state": "interrupted", "canResume": True,
+                                                          "state": "interrupted", "code": None, "canResume": True,
                                                           "canSettle": True, "needsRemoval": False,
                                                           "elevationUncertain": False})
     check(browser.wait("!!document.querySelector('#createRuns button[data-create-action=\"open-close\"]')"),
@@ -4353,7 +4361,7 @@ def c_create_focus_fallback_stays_in_same_card(browser, lang):
           "the tick did not enable the confirm button")
     browser.evaluate("document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').focus()")
     control(browser, createUnsettled={"run": "run-focus-u", "distro": "Env-Focus-U", "state": "pending-restart",
-                                      "canResume": True, "canSettle": True, "needsRemoval": False,
+                                      "code": None, "canResume": True, "canSettle": True, "needsRemoval": False,
                                       "elevationUncertain": True})
     check(browser.wait("document.querySelector('#createRuns button[data-create-action=\"confirm-close\"]').disabled && "
                        "document.activeElement && document.activeElement.dataset && document.activeElement.dataset.createTick === 'run-focus-u'"),
@@ -4368,7 +4376,7 @@ def c_create_fake_strict_like_backend(browser, lang):
     true, and resuming a non-blocking creation while another blocks, like the backend."""
     control(browser, reset=True, createPhase="idle",
             createUnsettled={"run": "run-block", "distro": "Ubuntu-Block", "state": "removal-incomplete",
-                             "canResume": False, "canSettle": True, "needsRemoval": True,
+                             "code": None, "canResume": False, "canSettle": True, "needsRemoval": True,
                              "elevationUncertain": False},
             createResumable=[{"run": "run-other", "distro": "Env-Other", "state": "partial",
                               "step": "distro", "code": "command-failed"}],
@@ -4417,7 +4425,7 @@ def c_create_fake_strict_like_backend(browser, lang):
 def c_create_card_details(browser, lang):
     """The confirm button looks disabled until the tick, a warning that appears later clears
     the tick, every Continue names its environment, and a refused Continue keeps the form."""
-    base = {"run": "run-detail", "distro": "Ubuntu-Test", "state": "interrupted", "canResume": True,
+    base = {"run": "run-detail", "distro": "Ubuntu-Test", "state": "interrupted", "code": None, "canResume": True,
             "canSettle": True, "needsRemoval": False, "elevationUncertain": False}
     control(browser, reset=True, createUnsettled=base)
     reload_page(browser, lang)
@@ -4476,6 +4484,294 @@ def c_create_card_details(browser, lang):
           "a refused Continue brought an old result back")
     control(browser, reset=True)
     reload_page(browser, lang)
+
+
+
+# --- New WSL2 platform results (T4 / P8) ---------------------------------------
+# Fake shapes here match the real backend: preview app/src/create_ui.rs:134-186,
+# progress/finished/unsettled/resumable app/src/create_ui.rs:1302-1405
+# (unsettled fields at 1349-1373 include `code`).
+
+
+NEW_PLATFORM_CODES = [
+    "platform-not-enabled", "virtualization-off", "platform-unproven",
+    "distro-install-failed", "distro-missing",
+]
+
+LIVE_PLACES = {
+    "platform-not-enabled": ("partial", [{"id": "wsl2", "state": "failed", "code": "platform-not-enabled"}]),
+    "virtualization-off": ("partial", [{"id": "wsl2", "state": "failed", "code": "virtualization-off"}]),
+    "platform-unproven": ("pending-restart", [{"id": "wsl2", "state": "waiting", "code": "platform-unproven"}]),
+    "distro-install-failed": ("partial", [{"id": "distro", "state": "failed", "code": "distro-install-failed"}]),
+    "distro-missing": ("partial", [{"id": "distro", "state": "failed", "code": "distro-missing"}]),
+}
+
+
+def new_code_pieces(lang, code):
+    """The plain meaning each new code must carry: cause and what to do."""
+    if lang == "es":
+        return {
+            "platform-not-enabled": ["Windows no pudo activar", "WSL2", "entornos", "Plataforma de máquina virtual", "vuelve a intentarlo"],
+            "virtualization-off": ["virtualización", "desactivada", "Reinicia Windows", "BIOS", "UEFI"],
+            "platform-unproven": ["No se pudo confirmar", "WSL2", "arrancar", "vuelve a comprobarlo"],
+            "distro-install-failed": ["El entorno no llegó a crearse", "No se borró nada", "intentarlo otra vez"],
+            "distro-missing": ["existía", "ya no está"],
+        }[code]
+    return {
+        "platform-not-enabled": ["Windows could not turn on", "WSL2", "environments", "Virtual Machine Platform", "try again"],
+        "virtualization-off": ["Virtualization is off", "Restart Windows", "BIOS", "UEFI settings"],
+        "platform-unproven": ["could not be confirmed", "WSL2", "start", "check again"],
+        "distro-install-failed": ["environment was not created", "Nothing you already had was deleted", "try again"],
+        "distro-missing": ["existed", "gone"],
+    }[code]
+
+
+def c_create_start_page_says_installed_not_ready(browser, lang):
+    """P8: with WSL answering and no environments the start page says WSL is installed,
+    never "listo"/"ready", and still points to creating one below."""
+    control(browser, reset=True, noDistros=True)
+    reload_page(browser, lang)
+    expected = TEXTS(browser, "nextEmpty")
+    check(browser.wait("document.getElementById('next').textContent === " + repr(expected)),
+          "the no-environments start sentence did not show")
+    text = browser.evaluate("document.getElementById('next').textContent")
+    if lang == "es":
+        check("WSL está instalado" in text, f"the start page does not say WSL is installed: {text}")
+        check("listo" not in text.lower(), f"the start page still says ready: {text}")
+        check("aquí abajo" in text.lower(), f"the start page does not point below: {text}")
+        check("WSL está listo" not in body(browser), "the start page still says WSL está listo")
+    else:
+        check("WSL is installed" in text, f"the start page does not say WSL is installed: {text}")
+        check("ready" not in text.lower(), f"the start page still says ready: {text}")
+        check("below" in text.lower(), f"the start page does not point below: {text}")
+        check("WSL is ready" not in body(browser), "the start page still says WSL is ready")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("document.getElementById('next').textContent === TEXTS[document.documentElement.lang].nextSome"),
+          "the start page did not return to its normal state")
+
+
+def c_create_new_codes_in_live_result_and_preview(browser, lang):
+    """T4/P8: every new code has its own plain cause and action in both languages, shows in
+    the live result and as a preview blocker (plus pending-restart), and pending-restart as
+    a partial failure tells the user to restart without promising a run is waiting."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    fallback_reason = create_reason_words(browser, "future-platform-xyz")
+    fallback_problem = create_problem_words(browser, "future-platform-xyz")
+    for code in NEW_PLATFORM_CODES:
+        reason = create_reason_words(browser, code)
+        problem = create_problem_words(browser, code)
+        check(isinstance(reason, str) and reason.endswith(".") and ".." not in reason,
+              f"{code} has no plain reason sentence: {reason!r}")
+        check(isinstance(problem, str) and problem.endswith(".") and ".." not in problem,
+              f"{code} has no plain preview sentence: {problem!r}")
+        check(reason != fallback_reason and problem != fallback_problem,
+              f"{code} falls back to the unknown-code sentence")
+        for text in (reason, problem):
+            check(code not in text, f"the raw code {code} reached its words: {text}")
+            if lang == "es":
+                for bad in ("distro", "ejecución", "ejecucion", "run"):
+                    check(bad not in text.lower(), f"the Spanish words for {code} say {bad}: {text}")
+            else:
+                for bad in ("distro", "execution"):
+                    check(bad not in text.lower(), f"the English words for {code} say {bad}: {text}")
+        for piece in new_code_pieces(lang, code):
+            check(piece in reason, f"the reason for {code} lacks {piece!r}: {reason}")
+            check(piece in problem, f"the preview words for {code} lack {piece!r}: {problem}")
+        # Live result: each code appears with its state and step, never raw.
+        state, progress = LIVE_PLACES[code]
+        control(browser, createPhase="finished", createPreview=None, createUnsettled=None,
+                createResumable=[], createJournalError=None, createFreshPreviewRequired=False,
+                createFinished={"run": f"run-{code}", "state": state, "code": code},
+                createProgress=progress)
+        check(browser.wait("create && create.phase === 'finished' && create.finished && "
+                           "create.finished.code === " + repr(code) + " && "
+                           "!document.getElementById('createResult').hidden"),
+              f"the live result for {code} did not show")
+        result_text = browser.evaluate("document.getElementById('createResult').textContent")
+        check(reason in result_text, f"the live result for {code} lacks its reason: {result_text!r}")
+        check(code not in result_text and code not in body(browser),
+              f"the raw code {code} reached the live result")
+        if state == "partial":
+            check(browser.evaluate("document.getElementById('createResultState').textContent") ==
+                  browser.evaluate("TEXTS[document.documentElement.lang].createResultStates.partial"),
+                  f"the partial live result for {code} lost its state words")
+            check(browser.evaluate("document.getElementById('createResultReason').textContent") == reason,
+                  f"the partial live result for {code} lost its reason sentence")
+        # Preview blocker: plain reason, no Start, never the raw code.
+        plan = create_plan(name="Ubuntu-Test", blocked=True, problems=[code],
+                           plan_id=f"create-plan-preview-{code}")
+        control(browser, createPhase="ready", createPreview=plan, createFinished=None,
+                createProgress=None, createUnsettled=None, createResumable=[],
+                createJournalError=None, createFreshPreviewRequired=False)
+        check(browser.wait("!document.getElementById('createPlan').hidden && "
+                           "document.getElementById('createPlanRefusal').textContent === " + repr(problem)),
+              f"the blocked preview for {code} did not show its plain reason")
+        check(browser.evaluate("document.getElementById('createGo').hidden && "
+                               "document.getElementById('createStart').getClientRects().length === 0"),
+              f"the blocked preview for {code} offered Start")
+        check(code not in body(browser), f"the raw preview code {code} reached the reader")
+    # pending-restart is also a preview blocker and says WSL is installed, to restart and
+    # reopen the application.
+    pending_words = create_problem_words(browser, "pending-restart")
+    pending_problem_pieces = (["WSL está instalado", "reinici", "vuelve a abrir"] if lang == "es"
+                              else ["WSL is installed", "restart", "open the application again"])
+    for piece in pending_problem_pieces:
+        check(piece in pending_words, f"the pending-restart preview words lack {piece!r}: {pending_words}")
+    for piece in (["WSL está instalado"] if lang == "es" else ["WSL is installed"]):
+        check(piece in pending_words, f"the pending-restart preview words lack {piece!r}: {pending_words}")
+    plan = create_plan(name="Ubuntu-Test", blocked=True, problems=["pending-restart"],
+                       plan_id="create-plan-preview-pending-restart")
+    control(browser, createPhase="ready", createPreview=plan, createFinished=None,
+            createProgress=None, createUnsettled=None, createResumable=[],
+            createJournalError=None, createFreshPreviewRequired=False)
+    check(browser.wait("!document.getElementById('createPlan').hidden && "
+                       "document.getElementById('createPlanRefusal').textContent === " + repr(pending_words)),
+          "the pending-restart preview blocker did not show its plain words")
+    check("pending-restart" not in body(browser), "the raw pending-restart code reached the preview")
+    # A partial run with problem code pending-restart tells the user to restart and does not
+    # promise that a run is waiting.
+    partial_reason = create_reason_words(browser, "pending-restart")
+    restart_word = "reinici" if lang == "es" else "restart"
+    check(restart_word in partial_reason.lower(),
+          f"the pending-restart reason does not tell the user to restart: {partial_reason}")
+    for bad in (["en espera", "esperando"] if lang == "es" else ["waiting"]):
+        check(bad not in partial_reason.lower(),
+              f"the pending-restart reason promises a waiting run: {partial_reason}")
+    control(browser, createPhase="finished", createPreview=None, createUnsettled=None,
+            createResumable=[], createJournalError=None, createFreshPreviewRequired=False,
+            createFinished={"run": "run-partial-restart", "state": "partial", "code": "pending-restart"},
+            createProgress=[{"id": "wsl2", "state": "failed", "code": "pending-restart"}])
+    check(browser.wait("create && create.phase === 'finished' && create.finished && "
+                       "create.finished.code === 'pending-restart' && !document.getElementById('createResult').hidden"),
+          "the partial pending-restart result did not show")
+    check(browser.evaluate("document.getElementById('createResultState').textContent") ==
+          browser.evaluate("TEXTS[document.documentElement.lang].createResultStates.partial") and
+          browser.evaluate("document.getElementById('createResultReason').textContent") == partial_reason,
+          "a partial pending-restart result lost its state or its restart reason")
+    result_text = browser.evaluate("document.getElementById('createResult').textContent")
+    check(restart_word in result_text.lower(), f"the partial pending-restart result does not say restart: {result_text}")
+    for bad in (["en espera", "esperando"] if lang == "es" else ["waiting"]):
+        check(bad not in result_text.lower(),
+              f"the partial pending-restart result promises a waiting run: {result_text}")
+    for claim in (["WSL2 está instalado"] if lang == "es" else ["WSL2 is installed"]):
+        check(claim not in result_text, f"a partial pending-restart result claims the pending state: {result_text}")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
+
+
+def c_create_new_codes_in_cards_and_headlines(browser, lang):
+    """T4/P8: new codes show plainly in the resumable and unfinished cards where they can
+    appear; a pending-restart state whose problem is virtualization-off or platform-unproven
+    shows the cause, not only a restart headline or note."""
+    control(browser, reset=True)
+    reload_create_idle(browser, lang)
+    # Resumable (partial) cards: the codes the engine records when a run stops partial.
+    resumable_codes = [
+        ("pending-restart", "wsl2"), ("platform-not-enabled", "wsl2"),
+        ("virtualization-off", "wsl2"), ("distro-install-failed", "distro"),
+        ("distro-missing", "distro"),
+    ]
+    resumable = [
+        {"run": f"run-new-{index}", "distro": f"Env-New-{index}", "state": "partial",
+         "step": step, "code": code}
+        for index, (code, step) in enumerate(resumable_codes)
+    ]
+    control(browser, createPhase="idle", createPreview=None, createUnsettled=None,
+            createResumable=resumable, createJournalError=None, createFinished=None,
+            createProgress=None)
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 3"),
+          "the resumable cards with the new codes did not show")
+    clicked(browser, '#createRuns button[data-create-action="toggle-resumable"]')
+    check(browser.wait("document.querySelectorAll('#createRuns .createResumableItem').length === 5"),
+          "show more did not show every new-code resumable card")
+    for index, (code, step) in enumerate(resumable_codes):
+        item = browser.evaluate(
+            "(() => { const li = document.querySelector('#createRuns .createResumableItem[data-run=\"run-new-" + str(index) + "\"]');"
+            " return li ? li.textContent : null; })()")
+        expected = create_reason_words(browser, code)
+        check(item is not None and expected in item,
+              f"the resumable card for {code} lacks its reason: {item!r} vs {expected!r}")
+        check(code not in item, f"the raw code {code} reached its resumable card")
+        if code == "pending-restart":
+            restart_word = "reinici" if lang == "es" else "restart"
+            check(restart_word in item.lower(), f"the pending-restart resumable card does not say restart: {item}")
+            for bad in (["en espera", "esperando"] if lang == "es" else ["waiting"]):
+                check(bad not in item.lower(), f"the pending-restart resumable card promises a waiting run: {item}")
+    # Unsettled (pending-restart) cards: pending-restart keeps its restart words; the two
+    # caused cases show their cause and never only a restart note.
+    unsettled_cases = [
+        ("pending-restart", TEXTS(browser, "createResultStates")["pending-restart"]),
+        ("virtualization-off", create_reason_words(browser, "virtualization-off")),
+        ("platform-unproven", create_reason_words(browser, "platform-unproven")),
+    ]
+    for code, expected_sentence in unsettled_cases:
+        unsettled = {"run": f"run-unsettled-{code}", "distro": "Env-Pending", "state": "pending-restart",
+                     "code": code, "canResume": True, "canSettle": True, "needsRemoval": False,
+                     "elevationUncertain": False}
+        control(browser, createPhase="idle", createPreview=None, createResumable=[],
+                createJournalError=None, createFinished=None, createProgress=None,
+                createUnsettled=unsettled)
+        check(browser.wait("!!document.querySelector('#createRuns .createUnsettled') && "
+                           "create.unsettled && create.unsettled.code === " + repr(code)),
+              f"the unfinished card for {code} did not show")
+        card_text = browser.evaluate("document.querySelector('#createRuns .createUnsettled .createCardText').textContent")
+        expected = browser.evaluate("TEXTS[document.documentElement.lang].createUnsettled('Env-Pending') + ' ' + " + repr(expected_sentence))
+        check(card_text == expected, f"the unfinished card for {code} is not the plain one: {card_text!r} vs {expected!r}")
+        check(code not in card_text and ".." not in card_text,
+              f"the unfinished card for {code} has a raw code or doubled punctuation: {card_text}")
+        if code in ("virtualization-off", "platform-unproven"):
+            for piece in new_code_pieces(lang, code):
+                check(piece in card_text, f"the unfinished card for {code} lacks {piece!r}: {card_text}")
+            generic = browser.evaluate("TEXTS[document.documentElement.lang].createResultStates['pending-restart']")
+            check(generic not in card_text,
+                  f"the unfinished card for {code} only says to restart: {card_text}")
+    # Live result headlines: pending-restart state with those two problem codes shows the
+    # cause in the headline, never only the restart-only pending-restart sentence.
+    for code in ("virtualization-off", "platform-unproven"):
+        control(browser, createPhase="finished", createPreview=None, createUnsettled=None,
+                createResumable=[], createJournalError=None, createFreshPreviewRequired=False,
+                createFinished={"run": f"run-headline-{code}", "state": "pending-restart", "code": code},
+                createProgress=[{"id": "wsl2", "state": "waiting", "code": code}])
+        check(browser.wait("create && create.phase === 'finished' && create.finished && "
+                           "create.finished.code === " + repr(code) + " && "
+                           "!document.getElementById('createResult').hidden"),
+              f"the pending-restart result for {code} did not show")
+        headline = browser.evaluate("document.getElementById('createResultState').textContent")
+        reason_text = browser.evaluate("document.getElementById('createResultReason').textContent")
+        combined = headline + " " + reason_text
+        marker = "virtualizaci" if (lang == "es" and code == "virtualization-off") else (
+            "virtualization" if lang == "en" and code == "virtualization-off" else (
+                "No se pudo confirmar" if lang == "es" else "could not be confirmed"))
+        check(marker.lower() in headline.lower(), f"the pending-restart headline for {code} hides the cause: {headline!r}")
+        for piece in new_code_pieces(lang, code):
+            check(piece in combined, f"the pending-restart result for {code} lacks {piece!r}: {combined!r}")
+        generic = browser.evaluate("TEXTS[document.documentElement.lang].createResultStates['pending-restart']")
+        check(headline != generic and generic not in headline,
+              f"the pending-restart headline for {code} only says to restart: {headline!r}")
+        check(code not in combined, f"the raw code {code} reached the pending-restart result")
+    # While waiting on a step with either cause, the current note also shows the cause and
+    # never asks for the administrator permission.
+    for code in ("virtualization-off", "platform-unproven"):
+        control(browser, createPhase="running", createPreview=None, createUnsettled=None,
+                createResumable=[], createJournalError=None, createFinished=None,
+                createProgress=[{"id": "wsl2", "state": "waiting", "code": code}])
+        expected_now = create_reason_words(browser, code)
+        check(browser.wait("create && create.phase === 'running' && "
+                           "document.getElementById('createNow').textContent === " + repr(expected_now)),
+              f"the running note for {code} does not show the cause")
+        run_text = browser.evaluate("document.getElementById('createRun').textContent")
+        for piece in new_code_pieces(lang, code):
+            check(piece in run_text, f"the running view for {code} lacks {piece!r}: {run_text}")
+        for wrong in (["administrador"] if lang == "es" else ["administrator"]):
+            check(wrong not in browser.evaluate("document.getElementById('createNow').textContent").lower(),
+                  f"the running note for {code} still asks for admin permission")
+        check(code not in run_text, f"the raw code {code} reached the running view")
+    control(browser, reset=True)
+    clicked(browser, "#again")
+    check(browser.wait("create && create.phase === 'idle'"), "the page did not go back to idle")
 
 
 CHECKS = [
@@ -4555,6 +4851,9 @@ CHECKS = [
     (c_create_keyboard_only_card_and_close, "create card and close confirmation by keyboard alone"),
     (c_create_fake_strict_like_backend, "create fake refuses wrong bodies and duplicate keys"),
     (c_create_card_details, "create card details: disabled look, late warning, names and refused Continue"),
+    (c_create_start_page_says_installed_not_ready, "create start page says WSL is installed, not ready"),
+    (c_create_new_codes_in_live_result_and_preview, "create new WSL2 codes in live result and preview"),
+    (c_create_new_codes_in_cards_and_headlines, "create new WSL2 codes in cards and truthful headlines"),
 ]
 
 
